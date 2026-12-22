@@ -1,0 +1,11 @@
+#!/bin/sh
+# Runs the one-persona CLI with the project's virtual environment, from any directory.
+source="$0"
+while [ -h "$source" ]; do
+  target="$(readlink "$source")"
+  case "$target" in /*) source="$target" ;; *) source="$(dirname "$source")/$target" ;; esac
+done
+root="$(cd "$(dirname "$source")/.." && pwd)"
+python="$root/.venv/bin/python"
+[ -x "$python" ] || python=python3
+exec "$python" "$root/persona.py" "$@"
