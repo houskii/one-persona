@@ -1,0 +1,60 @@
+"""Core domain models, plugin protocols, configuration, and errors for one-persona."""
+
+from .config import ConfigPaths, default_state_dir, discover_imshadow_root, repo_root, web_root
+from .errors import OnePersonaError, PluginError, PolicyDeniedError, ApprovalRequiredError
+from .models import (
+    ActionPreview,
+    ActionResult,
+    ActionSpec,
+    ApprovalRecord,
+    AttachmentRef,
+    Contact,
+    ContextEvent,
+    Conversation,
+    HealthStatus,
+    MemoryHit,
+    MemoryItem,
+    Message,
+    PluginManifest,
+    SourceRef,
+)
+from .protocols import (
+    AgentRuntime,
+    ContextPlugin,
+    EventStreamCapability,
+    MemoryCapability,
+    ReadCapability,
+    WriteCapability,
+)
+
+__all__ = [
+    "ActionPreview",
+    "ActionResult",
+    "ActionSpec",
+    "AgentRuntime",
+    "ApprovalRecord",
+    "ApprovalRequiredError",
+    "AttachmentRef",
+    "ConfigPaths",
+    "Contact",
+    "ContextEvent",
+    "ContextPlugin",
+    "Conversation",
+    "EventStreamCapability",
+    "HealthStatus",
+    "MemoryCapability",
+    "MemoryHit",
+    "MemoryItem",
+    "Message",
+    "OnePersonaError",
+    "PluginError",
+    "PluginManifest",
+    "PolicyDeniedError",
+    "ReadCapability",
+    "SourceRef",
+    "WriteCapability",
+    "default_state_dir",
+    "discover_imshadow_root",
+    "repo_root",
+    "web_root",
+]

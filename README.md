@@ -15,29 +15,34 @@ One Persona 直接运行在本机，读取你当前登录账号可见的私聊�
 
 ## 架构概览
 
+One Persona 采用**双进程分离 + 双网关（上下文网关 + 互联网关）+ 全插件化**的五层架构，详见 [docs/architecture.md](docs/architecture.md)：
+
 ```mermaid
-flowchart LR
-    Lark["飞书桌面端 DB (SQLCipher WAL) / 网页版"] --> Source["LocalLarkSource (im-shadow) / Playwright Worker"]
-    Source --> Service["one-persona serve (Unix Socket)"]
-    Service --> CLI["one-persona CLI"]
-    Service --> Hub["hub.py + dashboard.py (SQLite + SSE)"]
-    Hub --> UI["本机 Web 看板 (127.0.0.1:8765)"]
-    Hub --> Agent["agent.py (话题分析 & 聚类图)"]
-    Hub --> AMA["ama.py + ama_flow / ama_sessions / ama_tools"]
-    Hub --> Hooks["webhooks.py (HMAC 签名推送)"]
+flowchart TD
+    UI["L1 · 前端页面 (web/ 原生 ESM) / 手机 PWA / Headless CLI"] --> IG["L2 · 互联网关 (Interaction Gateway · :8765)<br/>REST /api/v1/* · SSE 事件流 · 鉴权 · 写操作确认门禁"]
+    IG --> Agents["L3 · Agent 集群<br/>codex / claude / orca / agy / dsh / cli"]
+    IG --> Scenarios["L3 · 上下文场景<br/>定时任务 / 上下文整理 / Webhook / 自动回复"]
+    Scenarios --> Agents
+    Agents <--> CG["L4 · 上下文网关 (Context Gateway · contextd Unix Socket)<br/>统一数据模型 · 跨源查询 · 事件总线 · 外发幂等账本"]
+    Scenarios <--> CG
+    CG <--> P1["L5 · im-shadow-lark 插件"]
+    CG <--> P2["L5 · im-shadow-wechat 插件 (严格只读)"]
+    CG <--> P3["L5 · lark-web 插件 (可选兜底)"]
+    CG <--> Mem["L5 · memory-local 用户记忆插件"]
 ```
 
-主要模块职责如下：
+核心工程目录如下：
 
-| 模块 | 职责 |
+| 目录 / 模块 | 职责 |
 | --- | --- |
-| `persona.py` / `commands.py` / `bin/one-persona` | 统一 CLI 入口与 Unix Socket 服务 |
-| `local_lark_source.py` / `local_content.py` / `local_media.py` / `local_events.py` / `local_receipts.py` | macOS 本地镜像读库、元素解析、媒体/表情缓存、推送补拉与 5 秒写回执核验 |
-| `playwright_worker.py` / `browser_worker.py` / `web_bridge.js` | Playwright 网页兼容后端与浏览器内存回收管理 |
-| `hub.py` / `dashboard.py` / `prototypes/persona-dashboard.html` | 本地事件中心、SQLite 缓存、SSE 推送与 Web 看板前端 |
-| `agent.py` / `graph.py` | 静默聚批消息分析、模型提供方管理与人物-话题聚类图 |
-| `ama.py` / `ama_flow.py` / `ama_sessions.py` / `ama_tools.py` / `ama_mr.py` | 自动回复规则引擎、有序步骤编排、原生多轮 Agent 会话与 Persona 内置工具 |
-| `history_archive.py` / `history_watch.py` / `account_watch.py` / `webhooks.py` | 断点续传归档、全账号/单会话监听、缺口补拉与签名 Webhook 投递 |
+| `src/one_persona/core/` | 零外部依赖的统一数据模型（`Conversation`/`Message`/`ContextEvent`/`MemoryItem`）与插件协议 |
+| `src/one_persona/context_gateway/` | 进程 1（`one-persona contextd`）：插件注册表、跨源聚合、写门禁策略与 Unix Socket 服务 |
+| `src/one_persona/plugins/` | 数据源与记忆插件：`im_shadow_lark`、`im_shadow_wechat`、`lark_web`（可选）、`memory_local` |
+| `src/one_persona/orchestration/` | 编排层：左侧 `agents/`（Agent 集群与快捷指令）+ 右侧 `scenarios/`（定时任务/分析整理/Webhook/自动回复） |
+| `src/one_persona/interaction_gateway/` | 进程 2（`one-persona server`）：`/api/v1/*` 互联网关、兼容 `/api/*` 路由、SSE 推送与静态前端托管 |
+| `src/one_persona/storage/` & `cli/` | 本地 SQLite WAL 基础设施、外发幂等账本、统一 CLI（`bin/one-persona`）与远程部署 |
+| `web/` | 零构建原生 ES Modules 前端（`index.html` + `styles/*.css` + `src/*.mjs` + `assets/`） |
+| `tests/` | 单元测试、双网关契约测试（`test_context_gateway.py`）与 JS 桥接测试（`test_web_bridge.js`） |
 
 ## 快速开始
 
@@ -63,25 +68,36 @@ ln -sf "$(pwd)/bin/one-persona" /opt/homebrew/bin/one-persona
 
 ### 登录、启动服务与打开看板
 
-1. **一次性登录**：拉起登录窗口并导出飞书 Web Cookie，用于后续发送、回复、表情回应与标为已读操作。使用自部署或企业专属域名时，通过 `--url` 或 `ONE_PERSONA_LARK_URL` 指定入口地址。
+1. **一键提取本地密钥 / 一次性登录**：
+   - 飞书 / 微信本地镜像一键授权（完成后自动清理临时影子目录与 Keychain 项）：
+     ```sh
+     one-persona auth lark
+     one-persona auth wechat
+     ```
+   - 如需飞书受控发消息 / 回复，可执行一次网页登录导出 Cookie（企业专属域名通过 `--url` 或 `ONE_PERSONA_LARK_URL` 指定）：
+     ```sh
+     one-persona login --url "https://www.feishu.cn/next/messenger/"
+     ```
+
+2. **启动进程 1 — 底层上下文网关与数据源守护进程（`contextd`）**：
 
 ```sh
-one-persona login --url "https://www.feishu.cn/next/messenger/"
+one-persona contextd
 ```
 
-2. **启动底层消息服务**：macOS 默认启用 `--backend local`，其他平台默认 `--backend auto`（本地源不可用时回退 Playwright）。
+3. **启动进程 2 — 编排层与互联网关 / Web 看板（`server`）**：
 
 ```sh
-one-persona serve
+one-persona server --port 8765
 ```
 
-3. **启动本机看板与事件中心**：看板进程同时负责接收监听事件、触发消息分析、执行自动回复与投递 Webhook，建议常驻运行。
+4. **查看所有已接入插件健康状态**：
 
 ```sh
-.venv/bin/python dashboard.py --port 8765
+one-persona plugins
 ```
 
-打开 `http://127.0.0.1:8765/` 即可使用收件看板。如果只想先预览界面，也可以直接用浏览器打开 `prototypes/persona-dashboard.html`（无后端时自动载入演示数据）。
+打开 `http://127.0.0.1:8765/` 即可使用收件看板，并通过左上角通道切换器在「飞书」「微信」「全渠道融合」之间实时切换。
 
 ## 数据源与运行模式
 
@@ -95,7 +111,7 @@ one-persona serve
 
 ### Playwright 兼容模式（`--backend playwright`）
 
-Playwright 模式由独立子进程托管一个专用 Chromium 配置目录（`~/.persona/browser/default`），经网页消息 SDK 读写完整历史、附件、合并转发与 `mark_unread`。由于网页 SDK 会把消息持续写入 IndexedDB，服务会自动监控渲染进程物理内存（`phys_footprint`）和 IndexedDB 体积：启动时库超 512 MB 或运行中渲染进程超 3 GB / 库超 2 GB 时，自动在请求空闲期清空 IndexedDB 并重载页面（两次清理间隔至少 30 分钟），随后由监听进程按检查点补拉增量。
+Playwright 模式由独立子进程托管一个专用 Chromium 配置目录（`~/.one-persona/browser/default`），经网页消息 SDK 读写完整历史、附件、合并转发与 `mark_unread`。由于网页 SDK 会把消息持续写入 IndexedDB，服务会自动监控渲染进程物理内存（`phys_footprint`）和 IndexedDB 体积：启动时库超 512 MB 或运行中渲染进程超 3 GB / 库超 2 GB 时，自动在请求空闲期清空 IndexedDB 并重载页面（两次清理间隔至少 30 分钟），随后由监听进程按检查点补拉增量。
 
 ## 收件看板与消息分析
 
@@ -112,7 +128,7 @@ one-persona graph --chat "$CHAT_ID" --range week --date 2026-12-03 --output clus
 one-persona graph --chat "$CHAT_ID" --json
 ```
 
-分析提供方配置位于 `~/.persona/dashboard/agent.json`，支持 Anthropic 兼容网关、`codex exec` 只读沙箱或自定义 `command` 提供方，改动后在下一次分析生效。
+分析提供方配置位于 `~/.one-persona/dashboard/agent.json`，支持 Anthropic 兼容网关、`codex exec` 只读沙箱或自定义 `command` 提供方，改动后在下一次分析生效。
 
 ## 自动回复与快捷指令
 
@@ -177,9 +193,9 @@ one-persona mark-unread --chat "$CHAT_ID"           # Playwright 模式支持
 ### 归档与增量监听
 
 ```sh
-one-persona messages --chat "$CHAT_ID" --all --archive ~/.persona/history/"$CHAT_ID".sqlite3
-one-persona archive-account --directory ~/.persona/account-history --jobs 4
-one-persona archive-account --directory ~/.persona/account-history --refresh
+one-persona messages --chat "$CHAT_ID" --all --archive ~/.one-persona/history/"$CHAT_ID".sqlite3
+one-persona archive-account --directory ~/.one-persona/account-history --jobs 4
+one-persona archive-account --directory ~/.one-persona/account-history --refresh
 one-persona watch --chat "$CHAT_ID" --callback http://127.0.0.1:8080/updates
 one-persona watch --account --include-message --callback http://127.0.0.1:8080/updates
 one-persona watch-status [--chat "$CHAT_ID"] [--unread]
@@ -235,7 +251,7 @@ one-persona reset-storage --yes                          # 清空 Playwright 网
 | `ONE_PERSONA_DEFAULT_MODEL` | 默认消息分析模型标识（默认 `claude-sonnet-4-5`） |
 | `PERSONA_WORKER_PYTHON` | Playwright worker 使用的 Python 解释器路径 |
 
-本地状态默认存放在 `~/.persona/`，Socket、凭据文件与归档 SQLite 均使用 `0600` 权限，私有目录使用 `0700` 权限。
+本地状态默认存放在 `~/.one-persona/`，Socket、凭据文件与归档 SQLite 均使用 `0600` 权限，私有目录使用 `0700` 权限。
 
 ## 开发与测试
 

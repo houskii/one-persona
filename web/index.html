@@ -1,0 +1,1513 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Persona · 智能消息工作台</title>
+  <link rel="stylesheet" href="/styles/dashboard.css">
+  <link rel="stylesheet" href="/styles/channels.css">
+</head>
+<body data-mode="light" data-channel="lark">
+<div class="aurora-bg" aria-hidden="true">
+  <div class="aurora-orb o1"></div>
+  <div class="aurora-orb o2"></div>
+  <div class="aurora-orb o3"></div>
+</div>
+
+<div class="shell-root">
+  <header class="topbar">
+    <div class="top-left">
+      <div class="channel-anchor">
+        <button type="button" class="brand-switcher" id="channel-switcher-btn" aria-haspopup="menu" aria-expanded="false" title="切换接入的 IM 产品通道">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span class="brand-stack">
+            <span class="brand-name">Persona</span>
+            <span class="brand-channel-tag" id="brand-channel-tag"><span class="ch-dot"></span>飞书 Lark ▾</span>
+          </span>
+        </button>
+        <div class="channel-popover" id="channel-popover" role="menu" aria-label="切换 IM 产品通道">
+          <div class="channel-popover-title">IM 产品通道</div>
+          <button type="button" class="ch-option active" data-channel-option="lark" role="menuitem">
+            <span class="ch-icon" style="background:linear-gradient(135deg,#1a8cff,#0052d9)">飞</span>
+            <div>
+              <div class="ch-title">飞书 · Lark</div>
+              <div class="ch-sub" id="ch-lark-sub">本地数据源实时连接</div>
+            </div>
+            <span class="tag pinned num" id="ch-lark-badge">已连接</span>
+          </button>
+          <button type="button" class="ch-option" data-channel-option="wechat" role="menuitem">
+            <span class="ch-icon" style="background:linear-gradient(135deg,#07c160,#059669)">微</span>
+            <div>
+              <div class="ch-title">微信 · WeChat</div>
+              <div class="ch-sub">独立分身通道与本地镜像扩展位</div>
+            </div>
+            <span class="tag">待接入</span>
+          </button>
+          <button type="button" class="ch-option" data-channel-option="all" role="menuitem">
+            <span class="ch-icon" style="background:linear-gradient(135deg,#6366f1,#10b981)">全</span>
+            <div>
+              <div class="ch-title">全渠道融合 · Unified</div>
+              <div class="ch-sub">跨 IM 统一收件与智能洞察</div>
+            </div>
+            <span class="tag">聚合</span>
+          </button>
+        </div>
+      </div>
+
+      <nav class="tabs" id="space-switcher" role="tablist" aria-label="工作台核心空间">
+        <div class="space-indicator" id="space-indicator" aria-hidden="true"></div>
+        <button type="button" role="tab" id="chat-tab" aria-selected="true" aria-controls="chat-view">
+          <span>消息空间</span><span class="space-unread-badge" id="space-unread-badge" hidden>0</span>
+        </button>
+        <button type="button" role="tab" id="analysis-tab" aria-selected="false" aria-controls="analysis-view">情报中心</button>
+        <button type="button" role="tab" id="autopilot-tab" aria-selected="false" aria-controls="autopilot-shell">分身引擎</button>
+      </nav>
+    </div>
+
+    <div class="island-anchor">
+      <div class="dynamic-island" id="dynamic-island" role="button" tabindex="0" aria-label="展开系统健康中枢" title="点击展开系统健康中枢（运行状态与回调明细）">
+        <div class="demo" id="connection"><span id="mode-label">演示数据</span></div>
+        <span class="island-sep" aria-hidden="true"></span>
+        <div class="stats" id="stats" aria-label="运行概览">
+          <button type="button" class="stat" data-stat="received" title="最近 1 小时收件量"><span>1h</span><b id="stat-received">—</b></button>
+          <button type="button" class="stat" data-stat="latency" title="回调到看板入库的 P95 时延"><span>P95</span><b id="stat-latency">—</b></button>
+          <button type="button" class="stat" data-stat="login" title="数据源状态"><span id="stat-login-label">登录</span><b id="stat-login">—</b></button>
+          <button type="button" class="stat" data-stat="memory" title="服务常驻内存"><span id="stat-memory-label">内存</span><b id="stat-memory">—</b></button>
+        </div>
+        <span class="tab-flag num" id="gap-flag" title="近 1 小时有重试的会话">1</span>
+        <span class="island-chevron" aria-hidden="true">▾</span>
+      </div>
+      <!-- 保持原有 tab id 的隐藏无障碍映射 -->
+      <button type="button" role="tab" id="runtime-tab" aria-selected="false" aria-controls="runtime-view" hidden>运行状态</button>
+      <button type="button" role="tab" id="settings-tab" aria-selected="false" aria-controls="settings-view" hidden>设置</button>
+    </div>
+
+    <div class="top-right">
+      <button type="button" class="chrome-btn" id="open-cmd-btn" title="全局快捷指令 (⌘K)">
+        <span>指令</span><span class="kbd">⌘K</span>
+      </button>
+      <button type="button" class="chrome-btn" id="theme-toggle-btn" title="切换浅色 / 深色外观（默认跟随系统）">
+        <span id="theme-toggle-icon" aria-hidden="true">☀</span><span id="theme-toggle-label">浅色</span>
+      </button>
+      <button type="button" class="chrome-btn" id="open-prefs-btn" title="打开全局偏好设置">偏好</button>
+    </div>
+  </header>
+
+  <div class="app">
+    <section class="workspace space-anim-enter" id="chat-view" role="tabpanel" aria-labelledby="chat-tab">
+      <div class="side-island-shell left" id="left-island-shell">
+        <aside class="roster side-island-inner" aria-label="会话列表">
+          <div class="roster-head">
+            <div class="roster-title-row">
+              <h1 id="roster-heading">消息空间</h1>
+              <button type="button" class="collapse-icon-btn" id="collapse-left-btn" title="收起左侧会话列表 (⌘[)" aria-label="收起左侧会话列表">⇤</button>
+            </div>
+            <div class="scope" role="group" aria-label="会话范围">
+          <button type="button" id="scope-watch" aria-pressed="true">重点监控<span class="count num" id="watched-count"></span></button>
+          <button type="button" id="scope-all" aria-pressed="false">全部来信<span class="count num" id="inbox-count" title="已加载会话数"></span></button>
+        </div>
+        <div class="find">
+          <label class="searchbox"><input id="search" type="search" autocomplete="off" aria-label="搜索会话" placeholder="搜索会话"></label>
+          <div class="kind-menu-wrap" id="kind-menu-wrap" hidden>
+            <button type="button" class="chip kind-trigger" id="kind-trigger" aria-haspopup="menu" aria-expanded="false" title="筛选会话类型">
+              <span id="kind-trigger-label">精选</span><span aria-hidden="true">▾</span>
+            </button>
+            <div class="kinds kind-popover" id="feed-kinds" role="group" aria-label="会话类型" hidden>
+              <button type="button" data-kind="focus" aria-pressed="true" title="私聊和开启消息提醒的群">精选（私聊+提醒群）</button>
+              <button type="button" data-kind="all" aria-pressed="false">全部会话</button>
+              <button type="button" data-kind="p2p" aria-pressed="false" title="未设免打扰的私聊">仅私聊</button>
+              <button type="button" data-kind="groups" aria-pressed="false" title="开启消息提醒的普通群和话题群">仅提醒群</button>
+              <button type="button" data-kind="muted" aria-pressed="false" title="设了免打扰的群和私聊">已免打扰</button>
+            </div>
+          </div>
+          <button type="button" class="chip unread-chip" id="filter-new" aria-pressed="false" title="只看未读会话">未读</button>
+        </div>
+        <p class="sync-note num" id="feed-synced" hidden></p>
+        <p class="login-banner" id="login-banner" hidden>飞书登录已失效。在终端运行 <code>one-persona login</code>，登录后看板自动恢复。</p>
+      </div>
+      <ul class="chat-list" id="chat-list"></ul>
+      <div class="roster-unified-foot">
+        <div class="feed-nav" id="feed-nav" hidden>
+          <select id="feed-source" aria-label="会话列表位置"><option value="inbox">收件箱</option><option value="done">已完成</option></select>
+          <button type="button" id="feed-more">加载更多</button>
+        </div>
+        <div class="roster-footer-bar">
+          <span class="roster-sync-dot" aria-hidden="true"></span>
+          <span id="roster-footer-state">本地镜像实时守护中</span>
+          <button type="button" id="roster-open-runtime" title="打开系统健康中枢">运行态 ›</button>
+        </div>
+      </div>
+        </aside>
+      </div>
+
+      <section class="thread" aria-label="对话">
+        <header class="thread-head">
+          <button type="button" class="back" id="back" aria-label="返回会话列表">‹</button>
+          <button type="button" class="dock-reveal-btn left-reveal" id="reveal-left-btn" title="展开左侧会话列表 (⌘[)">⇥ 会话列表</button>
+          <span class="avatar" id="current-avatar" aria-hidden="true"></span>
+          <div class="thread-title">
+            <h2 id="current-title"></h2>
+            <p class="thread-meta" id="current-meta"></p>
+          </div>
+          <div class="thread-actions">
+            <span class="status" id="current-status"></span>
+          <button type="button" class="head-action" id="analyze-toggle" title="分析最近收到的消息" aria-label="分析最近收到的消息" hidden></button>
+          <button type="button" class="head-action" id="backfill-toggle" title="按时间范围历史补分析" aria-label="按时间范围历史补分析" hidden></button>
+          <button type="button" class="head-action" id="read-toggle" hidden></button>
+          <button type="button" class="head-action" id="mute-toggle" aria-pressed="false" hidden></button>
+          <button type="button" class="pin-toggle" id="pin-toggle" aria-pressed="false" hidden>Pin</button>
+        
+            <button type="button" class="workbench-action" id="chat-zen-btn" title="一键收起左右双岛进入专注阅读模式">专注模式</button>
+            <button type="button" class="dock-reveal-btn right-reveal" id="reveal-right-btn" title="展开右侧 AI 脉络岛 (⌘])">✦ AI 脉络 ⇤</button>
+          </div>
+        </header>
+        <div class="transcript" id="transcript" tabindex="0" aria-label="最近来信"><div class="transcript-inner" id="transcript-inner"></div></div>
+      <form class="composer" id="composer">
+        <div class="composer-box">
+          <div class="reply-quote" id="reply-quote" hidden><span id="reply-quote-text"></span><button type="button" id="reply-cancel" aria-label="取消引用">×</button></div>
+          <textarea id="reply-text" rows="1" aria-label="回复" placeholder="写一条回复…" maxlength="260"></textarea>
+          <div class="composer-foot">
+            <span id="composer-note">回复只在原型内模拟</span>
+            <select id="send-key" aria-label="发送快捷键" title="Shift + Enter 始终换行">
+              <option value="ctrl">Ctrl/⌘ + Enter 发送</option>
+              <option value="enter">Enter 发送</option>
+            </select>
+            <button type="submit" class="send" id="send" disabled>模拟发送</button>
+          </div>
+        </div>
+      </form>
+    
+      </section>
+
+      <div class="side-island-shell right" id="right-island-shell">
+        <aside class="context-island side-island-inner" id="chat-context-island" aria-label="本会话 AI 脉络">
+          <div class="context-head">
+            <h3>本会话 AI 脉络</h3>
+            <div class="context-head-actions">
+              <button type="button" class="ctx-more-link" id="ctx-open-intel" title="在情报中心查看完整脉络">查看更多 ›</button>
+              <button type="button" class="collapse-icon-btn" id="collapse-right-btn" title="收起右侧 AI 脉络岛 (⌘])" aria-label="收起右侧 AI 脉络岛">⇥</button>
+            </div>
+          </div>
+          <div class="ctx-card" id="ctx-analysis-card">
+            <div class="ctx-card-head">
+              <div>
+                <span class="ctx-card-title">本会话最新话题</span>
+                <div class="ctx-period-sub num" id="ctx-period-sub">点击下方话题直接原地展开</div>
+              </div>
+              <span class="tag" id="ctx-analysis-badge">等待分析</span>
+            </div>
+            <div class="ctx-action-alert" id="ctx-action-alert" hidden></div>
+            <p class="ctx-summary" id="ctx-analysis-summary" hidden></p>
+            <div class="ctx-topic-list" id="ctx-analysis-topics"></div>
+            <div class="ctx-actions">
+              <button type="button" class="workbench-action primary" id="ctx-run-analyze">立即分析本会话</button>
+            </div>
+          </div>
+          <span id="ctx-channel-name" hidden>飞书 Lark</span>
+          <span id="ctx-watch-state" hidden>—</span>
+          <span id="ctx-mute-state" hidden>—</span>
+          <div class="ctx-card" style="margin-top:auto">
+            <span class="ctx-card-title">快捷协同</span>
+            <div class="ctx-actions">
+              <button type="button" class="workbench-action share-agent-btn" id="ctx-share-agent">✦ 分享上下文到 Agent</button>
+              <button type="button" class="workbench-action" id="ctx-backfill-btn">按时间范围历史补分析</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- 微信通道专属引导态（切换到微信时展示，绝不混淆飞书真实数据） -->
+      <div class="wechat-panel" id="wechat-channel-panel" hidden>
+        <div class="wechat-card">
+          <div class="wechat-emblem" aria-hidden="true">微</div>
+          <h2>微信 · WeChat 通道已就绪于产品框架</h2>
+          <p>Persona 已在顶层完成跨 IM 通道隔离与独立视觉氛围（温润翠绿防误发），当前后端服务绑定为飞书本地镜像（<code>im-shadow</code>）。接入微信本地数据源后，微信会话、情报图谱与独立分身规则将自动在此空间生效。</p>
+          <div class="wechat-meta-row">
+            <span class="tag">独立会话与联系人隔离</span>
+            <span class="tag">专属翠绿防跨端误发</span>
+            <span class="tag">共用分身引擎与情报中心</span>
+          </div>
+          <div class="workbench-actions" style="margin-top:8px">
+            <button type="button" class="workbench-action primary" id="wechat-back-lark">切回飞书 Lark 工作台</button>
+            <button type="button" class="workbench-action" id="wechat-try-unified">查看全渠道融合视图</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="analysis-view" id="analysis-view" role="tabpanel" aria-labelledby="analysis-tab" hidden>
+    <div class="analysis-inner">
+      <div class="analysis-top-island">
+        <div class="intel-bar-left">
+          <div class="intel-title-block">
+            <h1>情报中心</h1>
+            <p class="analysis-meta num" id="analysis-count"></p>
+          </div>
+          <div class="analysis-segments" role="tablist" aria-label="分析视图" id="analysis-subviews">
+            <button type="button" id="analysis-topics-tab" role="tab" data-analysis-view="topics" aria-selected="true" aria-controls="analysis-topics-view">话题纪要</button>
+            <button type="button" id="analysis-graph-tab" role="tab" data-analysis-view="graph" aria-selected="false" aria-controls="analysis-graph-view">聚类关系图</button>
+          </div>
+        </div>
+        <div class="analysis-date-bar" id="analysis-date-bar" aria-label="按日期查看分析">
+          <div class="analysis-date-pills" id="analysis-date-pills" role="group" aria-label="快捷日期"></div>
+          <div class="analysis-date-nav">
+            <button class="workbench-action icon-sq" type="button" id="analysis-day-prev" aria-label="更早一天">‹</button>
+            <input type="date" id="analysis-day-input" aria-label="选择分析日期">
+            <button class="workbench-action icon-sq" type="button" id="analysis-day-next" aria-label="更新一天">›</button>
+          </div>
+        </div>
+        <div class="workbench-actions">
+          <div class="analysis-clear-wrap" id="analysis-clear-wrap">
+            <button class="workbench-action" type="button" id="analysis-clear" aria-controls="analysis-clear-options" aria-expanded="false" disabled>清空 ▾</button>
+            <div class="analysis-clear-options" id="analysis-clear-options" hidden>
+              <button class="workbench-action danger" type="button" id="analysis-clear-chat">清空当前会话</button>
+              <button class="workbench-action danger" type="button" id="analysis-clear-all">清空所有会话</button>
+            </div>
+          </div>
+          <button class="workbench-action primary" type="button" id="open-analysis-strategy">分析策略 ⚙</button>
+        </div>
+      </div>
+      <div class="analysis-layout">
+        <aside class="analysis-sidebar" aria-labelledby="analysis-sidebar-title">
+          <div class="analysis-sidebar-head">
+            <div class="analysis-sidebar-title"><h2 id="analysis-sidebar-title">按会话聚合</h2><span class="card-tag num" id="analysis-roster-count"></span></div>
+            <input type="search" class="workbench-input" id="analysis-search" autocomplete="off" maxlength="256" aria-label="搜索分析会话" placeholder="搜索会话、摘要、话题或发言人">
+            <div class="workbench-actions" id="analysis-filters" role="group" aria-label="筛选会话">
+              <button type="button" class="chip" data-analysis-filter="all" aria-pressed="true">全部<span class="num"></span></button>
+              <button type="button" class="chip" data-analysis-filter="reply" aria-pressed="false">需要回复<span class="num"></span></button>
+              <button type="button" class="chip" data-analysis-filter="high" aria-pressed="false">高优先级<span class="num"></span></button>
+              <button type="button" class="chip" data-analysis-filter="failed" aria-pressed="false">分析失败<span class="num"></span></button>
+            </div>
+          </div>
+          <ul class="analysis-chat-list" id="analysis-chat-list"></ul>
+          <p class="empty" id="analysis-roster-status" role="status" hidden></p>
+          <div class="analysis-roster-empty-actions" id="analysis-roster-empty-actions" hidden></div>
+          <div class="history-more"><button type="button" id="analysis-roster-retry" hidden>重试</button></div>
+        </aside>
+        <section class="analysis-workspace" aria-label="会话分析">
+          <p class="empty" id="analysis-workspace-empty">选择会话查看分析。</p>
+          <header class="analysis-workspace-head" id="analysis-workspace-head" hidden>
+            <div class="analysis-workspace-chat" id="analysis-workspace-chat"></div>
+            <div class="workbench-actions">
+              <button class="workbench-action primary" type="button" id="analysis-flush-chat" hidden>分析已攒队列</button>
+              <button class="workbench-action" type="button" id="analysis-run-chat">立即分析</button>
+              <button class="workbench-action share-agent-btn" type="button" id="analysis-share-chat">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 2 7.6 5.4 11 6.5 7.6 7.6 6.5 11 5.4 7.6 2 6.5 5.4 5.4zM10 13.5 14 9.5M10.8 9.5H14v3.2" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>分享到 Agent</span>
+              </button>
+              <button class="workbench-action" type="button" id="analysis-open-chat">打开会话</button>
+              <div class="ws-more-wrap" id="ws-more-wrap">
+                <button class="workbench-action" type="button" id="ws-more-btn" aria-haspopup="menu" aria-expanded="false">更多 ⋯</button>
+                <div class="ws-more-menu" id="ws-more-menu" hidden>
+                  <button class="workbench-action" type="button" id="analysis-backfill-chat">历史补分析</button>
+                  <button class="workbench-action" type="button" id="analysis-merge-chat" hidden>合并分析</button>
+                </div>
+              </div>
+            </div>
+          </header>
+          <div class="backfill-panel" id="analysis-backfill-panel" hidden>
+            <div class="backfill-row">
+              <div class="backfill-presets" id="backfill-presets" role="group" aria-label="补分析时间范围">
+                <button type="button" data-preset="today" aria-pressed="true">今天</button>
+                <button type="button" data-preset="yesterday" aria-pressed="false">昨天</button>
+                <button type="button" data-preset="3d" aria-pressed="false">近 3 天</button>
+                <button type="button" data-preset="7d" aria-pressed="false">近 7 天</button>
+                <button type="button" data-preset="custom" aria-pressed="false">自定义</button>
+              </div>
+              <span class="backfill-dates" id="backfill-dates" hidden>
+                <input type="date" id="backfill-start" aria-label="开始日期">
+                <span>至</span>
+                <input type="date" id="backfill-end" aria-label="结束日期">
+              </span>
+              <label class="backfill-opt"><input type="checkbox" id="backfill-skip" checked>跳过已分析消息</label>
+            </div>
+            <div class="backfill-row">
+              <button class="workbench-action primary" type="button" id="backfill-submit">开始补分析</button>
+              <button class="workbench-action" type="button" id="backfill-cancel">收起</button>
+            </div>
+          </div>
+          <div class="backfill-progress" id="analysis-backfill-progress" role="status" hidden></div>
+          <div class="analysis-subview" id="analysis-topics-view" role="tabpanel" aria-labelledby="analysis-topics-tab" hidden>
+            <p class="empty" id="analysis-status" role="status" hidden></p>
+            <div class="analysis-list" id="analysis-list"></div>
+            <div class="history-more"><button type="button" id="analysis-more" hidden>加载更早的分析</button></div>
+          </div>
+          <div class="analysis-subview" id="analysis-graph-view" role="tabpanel" aria-labelledby="analysis-graph-tab" hidden>
+            <div class="analysis-graph-toolbar">
+              <div class="workbench-actions">
+                <div class="analysis-segments" role="group" aria-label="时间维度" id="analysis-graph-ranges">
+                  <button type="button" data-range="day" aria-pressed="true">按天</button>
+                  <button type="button" data-range="week" aria-pressed="false">按周</button>
+                </div>
+                <button class="workbench-action" type="button" id="analysis-date-prev" aria-label="更早的日期">‹</button>
+                <output class="num" id="analysis-graph-date" aria-live="polite"></output>
+                <button class="workbench-action" type="button" id="analysis-date-next" aria-label="更新的日期">›</button>
+              </div>
+              <div class="workbench-actions">
+                <select class="workbench-action" id="analysis-graph-limit" aria-label="显示话题数量">
+                  <option value="10" selected>Top 10 话题</option>
+                  <option value="8">Top 8 话题</option>
+                  <option value="0">全部话题</option>
+                </select>
+                <label><input type="checkbox" id="analysis-graph-hide-casual" checked>隐藏闲聊</label>
+                <label><input type="checkbox" id="analysis-graph-overlap" checked>高亮跨话题重叠人物</label>
+                <span class="card-tag">脚本直出 · 0 Token</span>
+                <button class="workbench-action" type="button" id="analysis-graph-export-png">导出 PNG</button>
+                <button class="workbench-action" type="button" id="analysis-graph-export-svg">导出 SVG</button>
+                <button class="workbench-action" type="button" id="analysis-graph-export">导出 HTML</button>
+              </div>
+            </div>
+            <p class="empty" id="analysis-graph-status" role="status" hidden></p>
+            <button class="workbench-action" type="button" id="analysis-graph-retry" hidden>重试</button>
+            <div id="analysis-graph-canvas"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+
+    <section class="autopilot-shell" id="autopilot-shell" hidden>
+      <header class="autopilot-header">
+        <div class="autopilot-header-title">
+          <h1>分身引擎</h1>
+          <div class="autopilot-seg" role="tablist" aria-label="分身引擎子模块">
+            <button type="button" role="tab" id="ama-tools-tab" aria-selected="false">执行历史</button>
+            <button type="button" role="tab" id="ama-tab" aria-selected="false" aria-controls="ama-view">快捷指令 · AMA</button>
+            <button type="button" role="tab" id="auto-tab" aria-selected="false" aria-controls="auto-view">自动回复策略</button>
+          </div>
+        </div>
+        <div class="workbench-actions">
+          <span class="tag pinned" id="autopilot-channel-tag">生效通道：飞书 Lark</span>
+        </div>
+      </header>
+      <div class="autopilot-body">
+        <section class="settings-view" id="auto-view" role="tabpanel" aria-labelledby="auto-tab" hidden>
+    <div class="ama-full-shell">
+      <div class="ama-load-banner">
+        <p class="settings-helper" id="auto-load-status" role="status"></p>
+      </div>
+      <form id="auto-form" hidden>
+        <fieldset class="settings-fields" id="auto-fields">
+          <div class="ama-dual-islands">
+            <!-- 左岛：自动回复总开关 + 限流 + 场景规则列表 -->
+            <aside class="ama-rail-island" aria-label="自动回复规则列表">
+              <div class="ama-rail-top">
+                <div class="ama-rail-title-row">
+                  <div class="ama-rail-title-group">
+                    <h2>自动回复</h2>
+                    <span class="ama-count-pill num" id="auto-rule-count-pill">0 / 0</span>
+                  </div>
+                  <label class="ama-toggle is-ok" title="自动回复总开关">
+                    <input type="checkbox" id="auto-enabled" aria-label="开启自动回复">
+                  </label>
+                </div>
+                <label class="auto-limit-row">
+                  <span>每小时最多处理</span>
+                  <input class="workbench-input" type="number" id="auto-limit" required min="1" max="3600">
+                </label>
+                <p class="settings-helper" id="auto-summary" style="margin:0;font-size:11px"></p>
+              </div>
+              <div id="auto-list" class="ama-rule-list" role="group" aria-label="场景规则"></div>
+              <div class="ama-rail-foot-split">
+                <button type="button" class="workbench-action" id="auto-mention">+ 群聊 @我</button>
+                <button type="button" class="workbench-action" id="auto-private">+ 私聊</button>
+              </div>
+            </aside>
+
+            <!-- 右岛：自动回复规则编辑工作区 -->
+            <div class="ama-workspace-island">
+              <div id="auto-empty" class="auto-empty-state">
+                <div class="auto-empty-card">
+                  <h3>还没有自动回复规则</h3>
+                  <p>可为同事单独设置私聊自动回复，或只在指定群有人直接 @ 你时让 AI 判断是否回复。指定对象优先于通用规则，独立于快捷指令。</p>
+                  <div class="workbench-actions">
+                    <button type="button" class="workbench-action primary" id="auto-empty-private">+ 新建私聊规则</button>
+                    <button type="button" class="workbench-action" id="auto-empty-mention">+ 新建群聊 @我</button>
+                  </div>
+                </div>
+              </div>
+
+              <fieldset class="settings-fields" id="auto-editor" hidden>
+                <header class="ama-ws-head">
+                  <div class="ama-ws-ident">
+                    <span class="ama-trigger-badge" id="auto-editor-scene">私聊</span>
+                    <span class="ama-editor-title" id="auto-editor-name">私聊回复</span>
+                    <span class="ama-ws-summary-chip" id="auto-editor-scope-chip">指定人</span>
+                  </div>
+                  <div class="ama-ws-actions">
+                    <label class="ama-toggle is-ok">
+                      <input type="checkbox" data-auto="enabled">
+                      <span>启用</span>
+                    </label>
+                    <button type="button" class="workbench-action" id="auto-history">查看执行历史</button>
+                    <button type="button" class="workbench-action" id="auto-copy">复制</button>
+                    <button type="button" class="workbench-action danger" id="auto-delete">删除</button>
+                  </div>
+                </header>
+
+                <div class="ama-ws-body">
+                  <!-- P0-1: 基础身份与匹配范围 -->
+                  <section class="ama-core-card">
+                    <div class="ama-grid-2">
+                      <label class="settings-field">规则名称
+                        <input class="workbench-input" data-auto="name" maxlength="100" required placeholder="例如：同事私聊自动回复">
+                      </label>
+                      <label class="settings-field"><span id="auto-scope-title">私聊范围</span>
+                        <select class="workbench-input" data-auto="scope"></select>
+                      </label>
+                      <div id="auto-targets" class="wide">
+                        <label class="settings-field"><span id="auto-target-title">指定对象</span>
+                          <input class="workbench-input" id="auto-search" type="search" maxlength="100" placeholder="搜索名称或 ID">
+                        </label>
+                        <div class="ama-chat-checks" id="auto-choices"></div>
+                        <p class="settings-helper" id="auto-search-status" role="status" hidden></p>
+                        <div class="ama-grid-2" style="margin-top:6px">
+                          <label class="settings-field wide"><span id="auto-id-title">ID 列表</span>
+                            <input class="workbench-input" id="auto-ids" placeholder="多个数字 ID 用逗号或空格分隔">
+                            <small id="auto-count"></small>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <!-- P0-2: 处理方式与判断条件 -->
+                  <section class="ama-core-card">
+                    <div class="ama-card-head">
+                      <h3>回复策略与触发逻辑</h3>
+                    </div>
+                    <div class="ama-grid-2">
+                      <label class="settings-field">处理方式
+                        <select class="workbench-input" data-auto="mode">
+                          <option value="smart">AI 判断是否需要回复</option>
+                          <option value="always">每次由 AI 回答</option>
+                          <option value="fixed">固定回复</option>
+                        </select>
+                      </label>
+                      <label class="settings-field">回复形式
+                        <select class="workbench-input" data-auto="response">
+                          <option value="full">完整回复</option>
+                          <option value="brief">简略回复</option>
+                          <option value="react">仅回应表情</option>
+                        </select>
+                      </label>
+                      <label class="settings-field wide" id="auto-fixed">固定内容
+                        <textarea class="workbench-input" data-auto="fixed_text" rows="3" maxlength="4000"></textarea>
+                      </label>
+                      <label class="settings-field" id="auto-emoji">表情代码
+                        <input class="workbench-input" data-auto="response_emoji" maxlength="64" placeholder="OK">
+                      </label>
+                      <label class="settings-field" id="auto-location">文字回复位置
+                        <select class="workbench-input" data-auto="reply_mode">
+                          <option value="reply">引用原消息</option>
+                          <option value="chat">直接发到会话</option>
+                          <option value="thread">新建话题回复</option>
+                        </select>
+                      </label>
+                      <label class="settings-field">冷却秒数（同会话同人）
+                        <input type="number" class="workbench-input" data-auto="cooldown" min="0" max="86400" required>
+                        <small>0 为关闭；AI 跳过的消息不占冷却。</small>
+                      </label>
+                      <label class="settings-field">未自主回复等待（秒）
+                        <input type="number" class="workbench-input" data-auto="reply_delay" min="0" max="86400" required>
+                        <small>默认 300 秒（5 分钟）；期间你一旦主动发言即自动取消，不抢答。</small>
+                      </label>
+                    </div>
+                    <div id="auto-ai" class="ama-grid-2">
+                      <label class="settings-field wide">判断条件与回复要求
+                        <textarea class="workbench-input" data-auto="system_prompt" rows="4" maxlength="8000"></textarea>
+                        <small>选择自动判断时，无需回复或输出无效均不发送。只处理新收到的文字和链接，独立只读会话运行。</small>
+                      </label>
+                    </div>
+                  </section>
+
+                  <!-- 次级折叠 1：AI 引擎与后缀参数 -->
+                  <details class="ama-disclosure" id="auto-fold-engine">
+                    <summary>
+                      <span class="ama-disclosure-left">
+                        <svg class="ama-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                        <span class="ama-disclosure-title">AI 引擎与回复后缀</span>
+                      </span>
+                      <span class="ama-disclosure-summary num" id="auto-summary-engine">Codex · 默认模型 · 6 条上下文</span>
+                    </summary>
+                    <div class="ama-disclosure-body">
+                      <div class="ama-grid-2">
+                        <label class="settings-field">本机 Agent
+                          <select class="workbench-input" data-auto="harness"></select>
+                        </label>
+                        <label class="settings-field">模型
+                          <input class="workbench-input" data-auto="model" placeholder="使用工具默认值" maxlength="200">
+                        </label>
+                        <label class="settings-field">推理强度
+                          <select class="workbench-input" data-auto="effort">
+                            <option value="">默认</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
+                          </select>
+                        </label>
+                        <label class="settings-field">上下文条数
+                          <input class="workbench-input" data-auto="context_messages" type="number" min="0" max="100" required>
+                        </label>
+                        <label class="settings-field wide" id="auto-suffix">AI 回复后缀
+                          <textarea class="workbench-input" data-auto="reply_suffix" rows="2" maxlength="4000"></textarea>
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+
+                  <!-- 次级折叠 2：模拟试跑 -->
+                  <details class="ama-disclosure" id="auto-fold-test">
+                    <summary>
+                      <span class="ama-disclosure-left">
+                        <svg class="ama-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                        <span class="ama-disclosure-title">试跑当前规则（不发送到聊天）</span>
+                      </span>
+                      <span class="ama-disclosure-summary">只读模拟</span>
+                    </summary>
+                    <div class="ama-disclosure-body">
+                      <textarea id="auto-test-query" rows="2" maxlength="8000" class="workbench-input" placeholder="输入一条模拟来信"></textarea>
+                      <div class="workbench-actions">
+                        <button type="button" class="workbench-action primary" id="auto-test">模拟回复</button>
+                        <span class="settings-helper" role="status" id="auto-test-status" style="margin:0"></span>
+                      </div>
+                      <pre class="command-preview" id="auto-test-result" hidden></pre>
+                    </div>
+                  </details>
+                </div>
+
+                <!-- 悬浮保存条：有修改时才出现 -->
+                <footer class="ama-save-bar" id="auto-save-bar" hidden>
+                  <div class="ama-save-bar-left">
+                    <span class="ama-save-dot" id="auto-dirty-dot" hidden></span>
+                    <span id="auto-dirty" hidden>有未保存的修改</span>
+                    <span role="status" id="auto-status"></span>
+                  </div>
+                  <div class="workbench-actions">
+                    <button type="button" class="workbench-action" id="auto-discard" hidden>放弃修改</button>
+                    <button type="submit" class="workbench-action primary" id="auto-save">保存自动回复</button>
+                  </div>
+                </footer>
+              </fieldset>
+            </div>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+  </section>
+        <section class="settings-view" id="ama-view" role="tabpanel" aria-labelledby="ama-tab" data-ama-mode="tools" hidden>
+    <div class="ama-full-shell">
+      <div class="ama-load-banner">
+        <p class="settings-helper" id="ama-load-status" role="status"></p>
+        <button type="button" class="workbench-action" id="ama-load-retry" hidden>重新加载</button>
+      </div>
+
+      <div class="ama-stack" id="ama-content" hidden>
+        <div id="ama-configuration" class="ama-stack">
+          <!-- 执行历史三悬浮玻璃岛（左岛会话聚合 + 中岛选中会话脉络 + 右岛纵向本机执行引擎） -->
+          <div class="ama-history-hub" id="ama-history-hub">
+            <!-- 左岛：按会话聚合列表（对齐情报中心） -->
+            <aside class="ama-hist-sidebar" aria-label="按会话聚合的执行记录">
+              <div class="ama-hist-side-head">
+                <div class="ama-hist-side-title">
+                  <h2>按会话聚合</h2>
+                  <span class="ama-count-pill num" id="ama-history-badge" hidden>0</span>
+                </div>
+                <input id="ama-history-search" class="workbench-input" type="search" aria-label="搜索执行历史" placeholder="搜索会话、唤醒词、提问或回复" maxlength="200">
+                <div class="ama-hist-filters" id="ama-hist-status-chips" role="group" aria-label="按状态筛选">
+                  <button type="button" class="ama-hist-chip" data-hist-status="" aria-pressed="true"><span>全部</span><b id="ama-stat-all">0</b></button>
+                  <button type="button" class="ama-hist-chip" data-hist-status="running" aria-pressed="false"><span>执行中</span><b id="ama-stat-running">0</b></button>
+                  <button type="button" class="ama-hist-chip" data-hist-status="done" aria-pressed="false"><span>已完成</span><b id="ama-stat-done">0</b></button>
+                  <button type="button" class="ama-hist-chip" data-hist-status="error" aria-pressed="false"><span>异常 / 停止</span><b id="ama-stat-error">0</b></button>
+                </div>
+                <!-- 兼容隐藏原生筛选器 -->
+                <select id="ama-history-chat" hidden aria-hidden="true"><option value="">全部</option></select>
+                <select id="ama-history-status" hidden aria-hidden="true">
+                  <option value="">全部状态</option>
+                  <option value="running">执行中</option>
+                  <option value="done">已完成</option>
+                  <option value="error">失败 / 已停止</option>
+                </select>
+              </div>
+              <div class="ama-hist-chat-list" id="ama-hist-chat-list" role="listbox" aria-label="会话聚合列表"></div>
+            </aside>
+
+            <!-- 中岛：当前选中会话的执行时间线工作区 -->
+            <section class="ama-hist-workspace" id="ama-history" aria-labelledby="ama-history-title">
+              <header class="ama-hist-ws-head">
+                <div class="ama-hist-ws-ident">
+                  <span class="ama-history-avatar" id="ama-hist-ws-avatar">全</span>
+                  <div style="min-width:0">
+                    <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                      <h2 id="ama-history-title">全部执行记录</h2>
+                      <span class="tag" id="ama-hist-ws-kind" hidden>私聊</span>
+                    </div>
+                    <p class="ama-hist-ws-sub" id="ama-history-totals">查看各私聊联系人与群聊的快捷指令执行记录。</p>
+                  </div>
+                </div>
+                <div class="workbench-actions">
+                  <button type="button" class="workbench-action" id="ama-hist-expand-all">展开全部</button>
+                  <button type="button" class="workbench-action" id="ama-hist-open-chat" hidden>打开原会话</button>
+                  <button type="button" class="workbench-action" id="ama-toggle-engines-rail" title="收起或展开右侧本机执行引擎面板">引擎状态 ◫</button>
+                </div>
+              </header>
+              <div class="ama-hist-ws-body">
+                <p class="settings-helper" id="ama-run-status" role="status" style="margin:0"></p>
+                <div class="ama-runs" id="ama-runs"></div>
+                <button class="workbench-action" id="ama-more" type="button" hidden style="align-self:center">加载更多历史</button>
+              </div>
+            </section>
+
+            <!-- 右岛：纵向排布的「本机执行引擎」健康面板 -->
+            <aside class="ama-engines-island" id="ama-tools-section" aria-labelledby="ama-tools-title">
+              <div class="ama-engines-head">
+                <h2 id="ama-tools-title">本机执行引擎</h2>
+                <button type="button" class="workbench-action" id="ama-detect">刷新探测</button>
+              </div>
+              <div class="ama-harnesses-vertical" id="ama-harnesses"></div>
+              <div class="ama-engines-foot">
+                <span id="ama-detect-status" role="status">agy / Codex 同会话自动保持上下文 3 天</span>
+              </div>
+            </aside>
+          </div>
+
+          <!-- 快捷指令规则主表单（全宽双悬浮玻璃岛） -->
+          <form id="ama-form" class="ama-stack" novalidate>
+            <fieldset class="settings-fields" id="ama-fields">
+              <div class="ama-dual-islands">
+                <!-- 左岛：总开关状态 + 全局安全入口 + 唤醒词清单 -->
+                <aside class="ama-rail-island" aria-label="快捷指令列表">
+                  <div class="ama-rail-top">
+                    <div class="ama-rail-title-row">
+                      <div class="ama-rail-title-group">
+                        <h2>唤醒词</h2>
+                        <span class="ama-count-pill num" id="ama-rule-count-pill">0 / 0</span>
+                      </div>
+                      <label class="ama-toggle is-ok" title="快捷指令总开关">
+                        <input type="checkbox" id="ama-master-toggle" data-ama-global="enabled" aria-label="快捷指令总开关">
+                      </label>
+                    </div>
+                    <button type="button" class="ama-global-chip" id="ama-open-global-drawer">
+                      <span class="ama-global-chip-text" id="ama-global-summary-chip">⚙ 全局权限 · 仅自己 · 全部会话</span>
+                      <span class="ama-global-chip-arrow">管理 ›</span>
+                    </button>
+                  </div>
+                  <div class="ama-rule-list" id="ama-rule-list" role="group" aria-label="已配置规则"></div>
+                  <div class="ama-rail-foot">
+                    <button type="button" class="workbench-action" id="ama-rule-add">+ 新增唤醒词</button>
+                  </div>
+                </aside>
+
+                <!-- 右岛：当前规则工作区 -->
+                <div class="ama-workspace-island">
+                  <p class="empty" id="ama-no-rule" hidden style="padding:48px 24px">还没有指令规则，点击左侧「+ 新增唤醒词」开始配置。</p>
+                  <fieldset id="ama-rule-editor" aria-label="当前规则">
+                    <!-- 顶栏：唤醒词身份 + 启停开关 + 一键试跑 + 更多菜单 -->
+                    <header class="ama-ws-head">
+                      <div class="ama-ws-ident">
+                        <span class="ama-trigger-badge" id="ama-editor-trigger">/ama</span>
+                        <span class="ama-editor-title" id="ama-editor-name">问答</span>
+                        <span class="ama-ws-summary-chip" id="ama-ws-summary-chip">Codex · 本机全权限</span>
+                      </div>
+                      <div class="ama-ws-actions">
+                        <label class="ama-toggle is-ok">
+                          <input type="checkbox" data-ama-rule="enabled">
+                          <span>启用</span>
+                        </label>
+                        <button type="button" class="workbench-action share-agent-btn" id="ama-open-test-drawer">▷ 试跑</button>
+                        <div class="ama-ws-more-wrap" id="ama-ws-more-wrap">
+                          <button type="button" class="workbench-action" id="ama-ws-more-btn" aria-haspopup="menu" aria-expanded="false">更多 ⋯</button>
+                          <div class="ama-ws-more-menu" id="ama-ws-more-menu" role="menu" hidden>
+                            <button type="button" class="workbench-action" id="ama-rule-copy" role="menuitem">复制当前规则</button>
+                            <button type="button" class="workbench-action" id="ama-open-global-from-menu" role="menuitem">全局触发权限与限流…</button>
+                            <button type="button" class="workbench-action" id="ama-jump-command" role="menuitem">查看底层调用命令</button>
+                            <div class="ama-menu-sep" role="separator"></div>
+                            <button type="button" class="workbench-action danger" id="ama-rule-delete" role="menuitem">删除此规则</button>
+                          </div>
+                        </div>
+                      </div>
+                    </header>
+
+                    <!-- 主内容区：第一屏只呈现 P0 核心配置，其余渐进折叠 -->
+                    <div class="ama-ws-body">
+                      <!-- P0-1: 触发身份与执行引擎/权限 -->
+                      <section class="ama-core-card">
+                        <div class="ama-grid-2">
+                          <label class="settings-field">唤醒词
+                            <input class="workbench-input ama-trigger-input" data-ama-rule="trigger" required maxlength="80" placeholder="/ama（消息开头匹配，无空格）">
+                          </label>
+                          <label class="settings-field">规则名称
+                            <input class="workbench-input" data-ama-rule="name" required maxlength="100" placeholder="例如：日常问答">
+                          </label>
+                        </div>
+
+                        <div class="ama-grid-2">
+                          <div class="ama-seg-field">
+                            <span class="ama-seg-label"><span>执行引擎</span></span>
+                            <div class="ama-seg-group cols-4" id="ama-engine-pills" role="group" aria-label="执行引擎"></div>
+                            <select class="workbench-input" data-ama-rule="harness" hidden aria-hidden="true"></select>
+                          </div>
+
+                          <div class="ama-seg-field">
+                            <span class="ama-seg-label"><span>安全权限</span></span>
+                            <div class="ama-seg-group cols-3" id="ama-sandbox-pills" role="group" aria-label="沙箱与执行权限">
+                              <button type="button" class="ama-seg-pill" data-sandbox-val="read-only" aria-pressed="false" title="仅问答，禁止写文件、命令和 MCP">只读问答</button>
+                              <button type="button" class="ama-seg-pill" data-sandbox-val="plan" aria-pressed="false" title="仅分析规划，不执行修改">计划分析</button>
+                              <button type="button" class="ama-seg-pill is-warn" data-sandbox-val="auto" aria-pressed="false" title="允许命令与 MCP，仍禁 rm/mv">本机全权限</button>
+                            </div>
+                            <select class="workbench-input" data-ama-rule="sandbox" hidden aria-hidden="true">
+                              <option value="read-only">只读模式</option>
+                              <option value="plan">计划只读</option>
+                              <option value="auto">本机全权限</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div class="ama-risk-alert" id="ama-sandbox-warning" hidden>
+                          安全提示：当前全局允许他人触发，且此规则为「本机全权限」。建议切回「仅自己」触发或改用只读模式。
+                        </div>
+                      </section>
+
+                      <!-- P0-2: 核心任务与回复要求（第一屏视觉主角） -->
+                      <section class="ama-core-card">
+                        <div class="ama-card-head">
+                          <h3 id="ama-task-card-title">指令要求</h3>
+                          <div class="ama-card-head-right">
+                            <select class="workbench-input ama-template-inline" id="ama-template" aria-label="套用任务模板">
+                              <option value="">套用模板…</option>
+                              <option value="agent">自由 Agent 问答</option>
+                              <option value="cli">自定义本机 CLI 命令</option>
+                              <option value="chain">多条 CLI 串联</option>
+                              <option value="branch">Agent 智能分支路由</option>
+                              <option value="status">Bits MR 查评审状态</option>
+                              <option value="approve">Bits MR 点赞并核验</option>
+                              <option value="landing">Bits 自动合入 · 任务 ID</option>
+                              <option value="merge">Codebase 合入 · MR ID</option>
+                            </select>
+                            <button type="button" class="workbench-action" id="ama-toggle-steps">编排多步流程</button>
+                          </div>
+                        </div>
+
+                        <label class="settings-field" id="ama-simple-prompt-box">
+                          <textarea class="workbench-input" data-ama-rule="system_prompt" rows="4" maxlength="8000"
+                                    placeholder="告诉 AI 收到这个唤醒词时应该怎样处理与回复（例如：直接给出结论，控制在 5 行以内，必要时附参考链接）…"></textarea>
+                          <small id="ama-prompt-hint"></small>
+                        </label>
+
+                        <div class="ama-steps-wrap" id="ama-steps-box" hidden>
+                          <span class="ama-step-summary" id="ama-step-preview" aria-live="polite"></span>
+                          <div id="ama-step-list"></div>
+                          <div class="ama-step-toolbar">
+                            <select id="ama-add-kind" class="workbench-input" aria-label="新步骤类型"></select>
+                            <button type="button" class="workbench-action" id="ama-add-step">+ 添加步骤</button>
+                            <span id="ama-step-reuse" class="ama-step-reuse">
+                              <select class="workbench-input" id="ama-step-source" aria-label="复用其他规则的步骤"></select>
+                              <button type="button" class="workbench-action" id="ama-reuse-step">复制</button>
+                            </span>
+                          </div>
+                          <small class="settings-helper" id="ama-local-hint">包含本机 CLI 的规则仅允许本人触发，命令在 Agent 沙箱外执行；试跑会跳过自定义 CLI 并使用模拟输出。</small>
+                          <details class="ama-sub-fold">
+                            <summary>变量与分支写法说明</summary>
+                            <p class="settings-helper" style="margin:0">指令正文 <code>{query}</code>，直接引用消息 <code>{quote}</code>，纯数字 <code>{number}</code>，MR 编号 <code>{mr_id}</code>，上一步输出 <code>{prev}</code>，第一步 <code>{step1}</code>（支持 JSON 字段如 <code>{step1.data.id}</code>），路由分支 <code>{route}</code>。</p>
+                          </details>
+                        </div>
+                      </section>
+
+                      <!-- P0-3: 飞书回复体验（紧凑单条） -->
+                      <section class="ama-core-card">
+                        <div class="ama-card-head">
+                          <h3>飞书回复体验</h3>
+                        </div>
+                        <div class="ama-reply-strip">
+                          <label class="settings-field">回复形式
+                            <select class="workbench-input" data-ama-rule="response">
+                              <option value="full">完整回复</option>
+                              <option value="brief">简略回复（≤120 字）</option>
+                              <option value="react">仅表情回应</option>
+                              <option value="none">静默（仅记历史）</option>
+                            </select>
+                          </label>
+                          <label class="settings-field">发送位置
+                            <select class="workbench-input" data-ama-rule="reply_mode">
+                              <option value="reply">引用原消息</option>
+                              <option value="thread">新建话题回复（群聊）</option>
+                              <option value="chat">直接发到会话</option>
+                            </select>
+                          </label>
+                          <div class="ama-progress-box">
+                            <div class="ama-progress-copy">
+                              <strong>过程发到话题</strong>
+                              <small>不刷屏，话题内 /stop 可中止</small>
+                            </div>
+                            <label class="ama-toggle">
+                              <input type="checkbox" data-ama-rule="send_progress" aria-label="将过程更新发到触发消息的话题">
+                            </label>
+                          </div>
+                        </div>
+                        <label class="settings-field" id="ama-emoji-field" hidden>回应表情名称
+                          <input class="workbench-input" data-ama-rule="response_emoji" required maxlength="64" placeholder="OK" style="max-width:240px">
+                          <small>当回复形式为「仅表情回应」时使用的飞书表情名。</small>
+                        </label>
+                        <small class="settings-helper" id="ama-topic-hint" hidden></small>
+                      </section>
+
+                      <!-- P2 / P3 次级渐进披露区：默认全部收起，摘要胶囊实时可见 -->
+                      <div class="ama-disclosure-stack">
+                        <!-- 次级 1：模型与运行参数 -->
+                        <details class="ama-disclosure" id="ama-fold-model">
+                          <summary>
+                            <span class="ama-disclosure-left">
+                              <svg class="ama-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                              <span class="ama-disclosure-title">模型与运行参数</span>
+                            </span>
+                            <span class="ama-disclosure-summary num" id="ama-summary-model">默认模型 · 上下文 10 条 · 180s</span>
+                          </summary>
+                          <div class="ama-disclosure-body">
+                            <div class="ama-grid-2">
+                              <label class="settings-field">模型覆盖
+                                <input class="workbench-input" data-ama-rule="model" maxlength="200" placeholder="留空使用引擎默认模型" autocomplete="off">
+                              </label>
+                              <label class="settings-field">推理强度
+                                <select class="workbench-input" data-ama-rule="effort">
+                                  <option value="">跟随引擎默认</option>
+                                  <option value="low">低（low · 响应最快）</option>
+                                  <option value="medium">中（medium · 均衡）</option>
+                                  <option value="high">高（high · 深度分析）</option>
+                                  <option value="xhigh">极高（xhigh）</option>
+                                  <option value="max">最大（max）</option>
+                                </select>
+                              </label>
+                              <label class="settings-field">指定 Agent（可选）
+                                <input class="workbench-input" data-ama-rule="agent" maxlength="200" placeholder="留空使用默认 Agent">
+                              </label>
+                              <label class="settings-field">工作目录（可选）
+                                <input class="workbench-input" data-ama-rule="workdir" maxlength="500" placeholder="留空自动使用隔离临时目录">
+                              </label>
+                              <label class="settings-field">附带历史上下文条数
+                                <input type="number" class="workbench-input" data-ama-rule="context_messages" min="0" max="100" required>
+                                <small>除直接引用消息外，额外读取的近期会话条数。</small>
+                              </label>
+                              <label class="settings-field">无进展超时（秒）
+                                <input type="number" class="workbench-input" data-ama-rule="timeout" min="1" max="1800" required>
+                                <small>连续无输出超过该秒数才超时，有进度自动续期。</small>
+                              </label>
+                            </div>
+                          </div>
+                        </details>
+
+                        <!-- 次级 2：会话范围与回复细节 -->
+                        <details class="ama-disclosure" id="ama-fold-reply">
+                          <summary>
+                            <span class="ama-disclosure-left">
+                              <svg class="ama-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                              <span class="ama-disclosure-title">会话范围与回复细节</span>
+                            </span>
+                            <span class="ama-disclosure-summary" id="ama-summary-reply">跟随全局会话 · 失败跟随全局</span>
+                          </summary>
+                          <div class="ama-disclosure-body">
+                            <div class="settings-field">
+                              <label class="settings-field">限定生效会话（留空则遵循全局安全设置中的会话范围）
+                                <input class="workbench-input" id="ama-rule-chat-ids" placeholder="可选：勾选下方会话，或输入会话编号以逗号分隔">
+                              </label>
+                              <div class="ama-chat-checks" id="ama-rule-chat-checks" role="group" aria-label="规则适用会话"></div>
+                            </div>
+                            <div class="ama-grid-2">
+                              <label class="settings-field">执行失败时
+                                <select class="workbench-input" data-ama-rule="error_response">
+                                  <option value="default">跟随全局设置（静默规则不发）</option>
+                                  <option value="none">不发送提示</option>
+                                  <option value="brief">发送简短失败提示</option>
+                                  <option value="full">发送完整失败提示</option>
+                                </select>
+                              </label>
+                              <div class="ama-inline-note" style="align-self:end">
+                                临时覆盖：唤醒词后加 <code>--reply=brief|none|full|react:OK</code> 仅影响当次。
+                              </div>
+                            </div>
+                            <div class="ama-grid-2">
+                              <label class="settings-field">回复前缀
+                                <textarea class="workbench-input" data-ama-rule="reply_prefix" rows="2" maxlength="4000" placeholder="留空不添加前缀"></textarea>
+                              </label>
+                              <label class="settings-field">回复后缀
+                                <textarea class="workbench-input" data-ama-rule="reply_suffix" rows="2" maxlength="4000"></textarea>
+                              </label>
+                            </div>
+                          </div>
+                        </details>
+
+                        <!-- 次级 3：系统提示词与运行边界（可编辑 Prompt 置前，只读边界文档深层折叠） -->
+                        <details class="ama-disclosure" id="ama-fold-prompt">
+                          <summary>
+                            <span class="ama-disclosure-left">
+                              <svg class="ama-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                              <span class="ama-disclosure-title">系统提示词与底层运行边界</span>
+                            </span>
+                            <span class="ama-disclosure-summary" id="ama-summary-prompt">默认模板</span>
+                          </summary>
+                          <div class="ama-disclosure-body">
+                            <div class="settings-field">
+                              <div class="ama-prompt-head">
+                                <span class="ama-prompt-title">Persona System Prompt <span class="card-tag" id="ama-persona-prompt-badge">默认模板</span></span>
+                                <button type="button" class="workbench-action" id="ama-persona-prompt-reset">恢复默认模板</button>
+                              </div>
+                              <textarea class="workbench-input" data-ama-rule="persona_prompt" rows="12" maxlength="24000"></textarea>
+                              <small>每次调用 Agent 时作为系统提示词注入，支持以下运行时动态变量：</small>
+                              <div class="ama-var-chips" id="ama-ctx-placeholders"></div>
+                            </div>
+
+                            <details class="ama-sub-fold" id="ama-command-fold">
+                              <summary>查看底层调用命令预览</summary>
+                              <code class="command-preview" id="ama-command-preview"></code>
+                              <small class="settings-helper" id="ama-command-note" style="display:block;margin-top:6px"></small>
+                            </details>
+
+                            <details class="ama-sub-fold">
+                              <summary>查看运行时自动注入的 IM 边界与本地工具链</summary>
+                              <div class="ama-context-grid" id="ama-context-overview">
+                                <div class="ama-context-panel">
+                                  <h4><span>当前 IM 与数据边界</span><span class="ama-status-badge ok" id="ama-ctx-bound">已绑定账号</span></h4>
+                                  <dl class="ama-kv-list" id="ama-ctx-im-meta"></dl>
+                                </div>
+                                <div class="ama-context-panel">
+                                  <h4><span>外部工具与路由边界</span></h4>
+                                  <div class="ama-ext-list" id="ama-ctx-ext-tools"></div>
+                                </div>
+                                <div class="ama-context-panel wide">
+                                  <h4><span>当前 IM 本地工具链</span><span class="settings-helper" style="margin:0">固定作用于当前账号，默认只读</span></h4>
+                                  <div class="ama-tool-buckets" id="ama-ctx-im-tools"></div>
+                                </div>
+                              </div>
+                            </details>
+                          </div>
+                        </details>
+                      </div>
+                    </div>
+
+                    <!-- 悬浮保存条：仅在有未保存变更或状态反馈时展现，平时零占地 -->
+                    <footer class="ama-save-bar" id="ama-save-bar" hidden>
+                      <div class="ama-save-bar-left">
+                        <span class="ama-save-dot" id="ama-dirty-dot" hidden></span>
+                        <span id="ama-dirty" hidden>有未保存的修改</span>
+                        <span id="ama-save-status" role="status"></span>
+                      </div>
+                      <div class="workbench-actions">
+                        <button type="button" class="workbench-action" id="ama-discard">放弃修改</button>
+                        <button type="submit" class="workbench-action primary" id="ama-save">保存配置</button>
+                      </div>
+                    </footer>
+                  </fieldset>
+                </div>
+              </div>
+            </fieldset>
+          </form>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- 公共景深遮罩 -->
+<div class="overlay-scrim" id="overlay-scrim" aria-hidden="true"></div>
+
+<!-- 系统浮层 1：灵动岛展开的「系统健康中枢」 -->
+<section class="runtime" id="runtime-view" role="tabpanel" aria-labelledby="runtime-tab" hidden>
+    <div class="runtime-inner">
+      <div class="runtime-head">
+        <div>
+          <h1>系统健康中枢</h1>
+          <p class="num" id="callback-time"></p>
+        </div>
+        <div class="runtime-head-right">
+          <button type="button" class="workbench-action" id="simulate">模拟来信</button>
+          <button type="button" class="workbench-action primary" id="close-runtime-sheet">收起</button>
+        </div>
+      </div>
+      <div class="overview" aria-label="运行概览">
+        <h2>运行概览</h2>
+        <section class="metric">
+          <div class="metric-label"><h3>收件量</h3><span class="aside" id="scope-label">全账号</span></div>
+          <p class="figure"><b id="hour-total">42</b><span class="unit">条</span><span class="cap">最近 1 小时</span></p>
+        </section>
+        <section class="metric">
+          <div class="metric-label">
+            <h3>消息时延</h3>
+            <select id="range" aria-label="时延统计时窗">
+              <option value="30m">近 30 分钟</option>
+              <option value="2h">近 2 小时</option>
+            </select>
+          </div>
+          <p class="figure" title="95% 的样本耗时不超过该值"><b id="p95-detail"></b><span class="unit" id="latency-unit">ms</span><span class="cap" id="latency-caption">P95 · 网页收到到回调确认</span></p>
+          <canvas class="chart" id="latency-chart" role="img" aria-label="每条消息从看板收到回调到入库的耗时，虚线为 P95"></canvas>
+          <p class="note" id="sample-note"></p>
+        </section>
+        <section class="metric">
+          <div class="metric-label"><h3 id="login-title">网页登录</h3><span class="login-ok" id="login-status">会话有效</span></div>
+          <p class="figure"><b id="login-checked">14:32:10</b><span class="cap" id="login-checked-caption">最近登录校验</span></p>
+          <dl class="ledger">
+            <div id="login-token-row"><dt>Token 刷新</dt><dd class="missing" title="网页登录态未上报刷新记录">未上报</dd></div>
+            <div id="login-expiry-row"><dt>预计到期</dt><dd class="quiet">未上报</dd></div>
+            <div><dt>最近重连</dt><dd id="login-reconnected">09:12:08</dd></div>
+          </dl>
+        </section>
+        <section class="metric">
+          <div class="metric-label"><h3 id="memory-title">浏览器内存</h3><span class="aside num" id="memory-sampled">14:32:26 采样</span></div>
+          <p class="figure" id="memory-figure" title="浏览器进程树与 Playwright 驱动的物理内存之和"><b id="memory-detail"></b><span class="unit" id="memory-unit">MB</span><span class="cap" id="memory-caption">Playwright + Chromium 进程合计 RSS</span></p>
+          <div class="mem-bar" id="memory-bar" aria-hidden="true"></div>
+          <dl class="ledger" id="memory-rows"></dl>
+        </section>
+      </div>
+      <h2 class="block-title"><span id="gap-title">近 1 小时有重试的会话</span><span class="tab-flag num" id="gap-count">1</span></h2>
+      <div class="gap-item" id="gap-content">
+        <span class="avatar xs sand" aria-hidden="true">验</span>
+        <div><strong>体验反馈</strong><p>有 2 条话题回复正在重新读取</p></div>
+        <button type="button" id="open-gap">打开会话</button>
+      </div>
+      <div class="block-title agent-heading">
+        <h2>分析服务</h2><a class="workbench-action" href="#settings">前往设置</a>
+      </div>
+      <dl class="agent-panel" id="agent-panel"><div><dt>状态</dt><dd>读取中…</dd></div></dl>
+      <h2 class="block-title">Webhook</h2>
+      <div class="table-wrap">
+        <table>
+          <caption>已配置的 webhook</caption>
+          <thead><tr><th scope="col">地址</th><th scope="col">事件</th><th scope="col" class="r">已送达</th><th scope="col" class="r">待重试</th><th scope="col" class="r">失败</th></tr></thead>
+          <tbody id="webhook-rows"></tbody>
+        </table>
+      </div>
+      <h2 class="block-title">最近回调</h2>
+      <div class="table-wrap">
+        <table>
+          <caption>最近消息的回调交付状态</caption>
+          <thead><tr><th scope="col">会话</th><th scope="col">发送人</th><th scope="col" id="receipt-time-title">网页收到</th><th scope="col" class="r">入库耗时</th><th scope="col" class="r" id="callback-duration">回调耗时</th><th scope="col" class="r">结果</th></tr></thead>
+          <tbody id="deliveries"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+
+<!-- 系统浮层 2：右侧滑出的「分析策略与模型」抽屉 -->
+<section class="settings-view" id="settings-view" role="tabpanel" aria-labelledby="settings-tab" hidden>
+    <div class="settings-inner">
+      <div class="settings-drawer-header">
+        <div class="workbench-heading" style="margin:0">
+          <div>
+            <h1>分析策略与模型</h1>
+            <p class="analysis-meta">自动切批规则、分析提供方与系统提示词</p>
+            <p class="analysis-meta" id="settings-demo" hidden>演示设置仅在当前页面生效。</p>
+          </div>
+          <div class="workbench-actions">
+            <div class="workbench-actions" id="settings-load-error" hidden>
+              <p id="settings-load-status" class="analysis-meta" role="status"></p>
+              <button class="workbench-action" id="settings-reload" type="button">重试</button>
+            </div>
+            <button type="button" class="workbench-action" id="close-settings-drawer">完成</button>
+          </div>
+        </div>
+        <div class="settings-subtabs" id="settings-subtabs" role="tablist" aria-label="分析策略分页">
+          <button type="button" data-settings-tab="trigger" aria-selected="true">切批与触发</button>
+          <button type="button" data-settings-tab="provider" aria-selected="false">模型与提供方</button>
+          <button type="button" data-settings-tab="prompt" aria-selected="false">提示词与试跑</button>
+        </div>
+      </div>
+      <form id="settings-form">
+        <fieldset class="settings-fields" id="settings-fields" disabled>
+          <section class="settings-card" data-settings-pane="trigger" aria-labelledby="trigger-title">
+            <h2 id="trigger-title">运行与触发策略</h2>
+            <div class="settings-toggles">
+              <label><input type="checkbox" id="setting-enabled">开启自动分析</label>
+              <label><input type="checkbox" id="setting-include_bots">分析机器人会话</label>
+              <label><input type="checkbox" id="setting-include_muted">分析免打扰会话</label>
+              <label><input type="checkbox" id="setting-bypass_min_for_direct">私聊、@我或回复我无需攒够最少条数</label>
+            </div>
+            <div class="settings-grid trigger-fields">
+              <div class="settings-field">
+                <label for="setting-debounce_seconds">静默等待时长</label>
+                <div class="settings-units">
+                  <input class="workbench-input" id="setting-debounce_seconds" type="number" min="0" max="1440" step="any" aria-describedby="setting-duration-help" required>
+                  <select class="workbench-input" id="setting-duration-unit" aria-label="等待时长单位"><option value="minutes">分钟</option><option value="seconds">秒</option></select>
+                </div>
+                <small id="setting-duration-help">会话没有新消息后，等多久再把这段消息合起来分析。</small>
+              </div>
+              <label class="settings-field">单批最长等待（秒）
+                <input class="workbench-input" id="setting-max_wait_seconds" type="number" min="0" max="86400" step="any" required>
+                <small>从本批首条消息起计时，到时切批。1800 秒是 30 分钟，填 0 则不限。</small>
+              </label>
+              <label class="settings-field">静默衰减步长（条）
+                <input class="workbench-input" id="setting-decay_step_messages" type="number" min="0" max="1000" step="1" required>
+                <small>每攒够这么多条，等待时长缩短 25%。填 0 则不衰减。</small>
+              </label>
+              <label class="settings-field">静默衰减下限（秒）
+                <input class="workbench-input" id="setting-min_debounce_seconds" type="number" min="0" max="86400" step="any" required>
+                <small>缩短后的等待时长最低到这里。</small>
+              </label>
+              <label class="settings-field">单批消息上限
+                <input class="workbench-input" id="setting-max_batch_messages" type="number" min="0" max="1000" step="1" required>
+                <small>满额就切批，无需再等静默期。可填 10 到 1000 条，填 0 则取消上限。</small>
+              </label>
+              <p class="settings-helper wide" id="settings-decay-preview" aria-live="polite"></p>
+              <label class="settings-field">上下文读取条数
+                <input class="workbench-input" id="setting-context_messages" type="number" min="1" max="200" step="1" required>
+                <small>手动分析读取最近的消息。队列分析还会带上本批之前的近期消息，并标出已归类的话题。</small>
+              </label>
+              <label class="settings-field">每小时分析上限
+                <input class="workbench-input" id="setting-max_per_hour" type="number" min="1" max="1000" step="1" required>
+                <small>1–1000 次，超出后自动分析顺延。</small>
+              </label>
+              <label class="settings-field wide">最少积累消息数
+                <input class="workbench-input" id="setting-min_messages" type="number" min="1" max="500" step="1" required>
+                <small>普通群聊攒够这条数后，按上面的规则切批。达到单批上限时直接切批。</small>
+              </label>
+              <label class="settings-field wide">未回复提醒阈值（小时）
+                <input class="workbench-input" id="setting-reply_remind_after_hours" type="number" min="0" max="168" step="0.5" required>
+                <small>被点名或私聊提问超过该时长仍未回复时，才展示「需要回复 / 建议回复」；若在随后 5 条内回复或直接引用回复，则自动忽略。填 0 表示立即提示。</small>
+              </label>
+            </div>
+          </section>
+          <section class="settings-card" data-settings-pane="provider" aria-labelledby="provider-title">
+            <h2 id="provider-title">模型与提供方</h2>
+            <div class="settings-grid">
+              <label class="settings-field">分析提供方<select class="workbench-input" id="setting-provider" required></select></label>
+              <label class="settings-field">超时（秒）<input class="workbench-input" id="setting-timeout" type="number" min="0" max="600" step="any" required></label>
+              <div class="wide" id="settings-catalog">
+                <div class="settings-model-choice">
+                  <label class="settings-field">模型<select class="workbench-input" id="settings-model-choice"></select></label>
+                  <button class="workbench-action" id="settings-refresh-models" type="button">刷新模型列表</button>
+                </div>
+                <p class="settings-helper" id="settings-model-status" role="status" hidden></p>
+              </div>
+              <div class="wide" id="settings-command" hidden>
+                <code class="command-preview" id="settings-command-preview"></code>
+                <p class="settings-helper">命令和参数在 <code>agent.json</code> 里配置。</p>
+              </div>
+              <label class="settings-field wide" id="settings-model-manual" hidden>
+                <span id="settings-model-label">模型 ID</span>
+                <input class="workbench-input" id="setting-model" type="text" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="settings-field" id="settings-base-url">网关地址
+                <input class="workbench-input" id="setting-base_url" type="url" autocomplete="off" spellcheck="false" required>
+                <small>模型列表按已保存的地址读取。</small>
+              </label>
+              <label class="settings-field" id="settings-effort">推理强度
+                <select class="workbench-input" id="setting-effort"><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+                <small>供支持此参数的模型使用。</small>
+              </label>
+            </div>
+          </section>
+          <section class="settings-card" data-settings-pane="prompt" aria-labelledby="prompt-title">
+            <div class="workbench-heading">
+              <h2 id="prompt-title">系统提示词<span class="card-tag" id="settings-prompt-badge" hidden></span></h2>
+              <button class="workbench-action" id="settings-prompt-reset" type="button">恢复默认提示词</button>
+            </div>
+            <textarea class="workbench-input settings-prompt" id="setting-prompt" rows="10" spellcheck="false" aria-labelledby="prompt-title" aria-describedby="settings-prompt-help"></textarea>
+            <p class="settings-helper" id="settings-prompt-help"><code>{me}</code> 会替换成你的名字。模型输出的 JSON 要包含摘要（<code>summary</code>）、类别、优先级、是否需要回复、判断依据、待办和建议回复。</p>
+          </section>
+        </fieldset>
+        <div class="settings-footer">
+          <div class="workbench-actions"><p id="settings-dirty" hidden>有未保存的修改</p><p id="settings-save-status" role="status"></p></div>
+          <button class="workbench-action primary" id="settings-save" type="submit" disabled>保存设置</button>
+        </div>
+      </form>
+      <section class="settings-card settings-test" data-settings-pane="prompt" aria-labelledby="test-title">
+        <h2 id="test-title">试跑一次</h2>
+        <label class="settings-field">示例消息
+          <textarea class="workbench-input settings-sample" id="settings-sample" rows="2" spellcheck="false">明天下午三点评审新架构方案，@我 麻烦准备一下客户端的进展。</textarea>
+        </label>
+        <p class="settings-helper">试跑用已保存的模型和提示词，结果只显示在这里。</p>
+        <div class="workbench-actions">
+          <button class="workbench-action" id="settings-try" type="button" disabled>运行测试</button>
+          <p id="settings-try-status" role="status"></p>
+        </div>
+        <div class="settings-test-result" id="settings-try-result" hidden></div>
+      </section>
+    </div>
+  </section>
+
+
+<!-- 系统浮层 3：纯净「全局偏好」抽屉 -->
+<aside class="prefs-drawer" id="prefs-drawer" aria-label="全局偏好设置">
+  <div class="prefs-head">
+    <div>
+      <strong style="font-size:16.5px">全局偏好设置</strong>
+      <p class="analysis-meta">外观主题、通道管理与系统入口</p>
+    </div>
+    <button type="button" class="workbench-action" id="close-prefs-drawer">完成</button>
+  </div>
+  <div class="prefs-body">
+    <div class="ctx-card">
+      <span class="ctx-card-title">外观模式</span>
+      <div class="scope" style="grid-template-columns:repeat(3,1fr);margin-top:4px" id="prefs-theme-group">
+        <button type="button" data-theme-pref="system" aria-pressed="true">跟随系统</button>
+        <button type="button" data-theme-pref="light" aria-pressed="false">浅色通透</button>
+        <button type="button" data-theme-pref="dark" aria-pressed="false">深色极光</button>
+      </div>
+    </div>
+    <div class="ctx-card">
+      <span class="ctx-card-title">阅读后自动同步已读状态</span>
+      <p class="analysis-meta" style="margin-top:-2px">打开会话阅读最新消息后，是否自动向飞书上报已读。</p>
+      <div class="pref-toggle-row">
+        <div>
+          <strong class="pref-toggle-label">群聊自动同步已读</strong>
+          <small class="analysis-meta">普通群与话题群阅读后自动标为已读</small>
+        </div>
+        <button type="button" class="apple-switch" id="pref-autoread-group" role="switch" aria-checked="true"></button>
+      </div>
+      <div class="pref-toggle-row">
+        <div>
+          <strong class="pref-toggle-label">私聊自动同步已读</strong>
+          <small class="analysis-meta">默认关闭，避免静默查看私聊时触发对方已读</small>
+        </div>
+        <button type="button" class="apple-switch" id="pref-autoread-dm" role="switch" aria-checked="false"></button>
+      </div>
+    </div>
+    <div class="ctx-card">
+      <span class="ctx-card-title">消息发送快捷键</span>
+      <div class="scope" style="grid-template-columns:1fr 1fr;margin-top:4px" id="prefs-sendkey-group">
+        <button type="button" data-sendkey-pref="ctrl" aria-pressed="true">⌘ / Ctrl + Enter</button>
+        <button type="button" data-sendkey-pref="enter" aria-pressed="false">Enter 直接发送</button>
+      </div>
+      <p class="analysis-meta" style="margin-top:2px">Shift + Enter 始终用于换行。</p>
+    </div>
+    <div class="ctx-card">
+      <span class="ctx-card-title">IM 产品通道</span>
+      <div class="ctx-kv"><span>飞书 · Lark</span><b style="color:var(--ok)">已接入（本地源）</b></div>
+      <div class="ctx-kv"><span>微信 · WeChat</span><b>已预留独立通道</b></div>
+    </div>
+    <div class="ctx-card">
+      <span class="ctx-card-title">高级与引擎入口</span>
+      <div class="ctx-actions">
+        <button type="button" class="workbench-action" id="prefs-open-analysis-settings">打开分析策略与模型抽屉 →</button>
+        <button type="button" class="workbench-action" id="prefs-open-runtime">展开灵动状态岛（健康中枢） →</button>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<!-- 系统浮层 3B：快捷指令「试跑验证」抽屉 -->
+<aside class="ama-drawer" id="ama-test-drawer" aria-label="试跑验证">
+  <div class="ama-drawer-head">
+    <div>
+      <h2 id="ama-test-title">试跑验证</h2>
+      <p>在只读沙箱中独立测试当前规则，不会发送真实飞书消息，也不写入执行历史。</p>
+    </div>
+    <button type="button" class="workbench-action" id="close-ama-test-drawer">完成</button>
+  </div>
+  <div class="ama-drawer-body">
+    <div class="ama-drawer-card">
+      <div class="ama-drawer-grid-2">
+        <label class="settings-field">试跑规则
+          <select class="workbench-input" id="ama-test-rule"></select>
+        </label>
+        <label class="settings-field">模拟上下文会话（可选）
+          <select class="workbench-input" id="ama-test-chat"></select>
+        </label>
+      </div>
+      <label class="settings-field">测试提问
+        <textarea class="workbench-input" id="ama-test-query" rows="3" maxlength="8000">今天是几号</textarea>
+      </label>
+      <div class="workbench-actions">
+        <button type="button" class="workbench-action primary" id="ama-test">运行试跑</button>
+        <span class="settings-helper" id="ama-test-status" role="status" style="margin:0"></span>
+      </div>
+    </div>
+    <div class="ama-test-result" id="ama-test-result" hidden>
+      <div class="ama-test-result-box">
+        <div class="ama-card-head">
+          <strong style="font-size:13px">最终将发送到会话的内容</strong>
+          <span class="settings-helper num" id="ama-test-meta" style="margin:0"></span>
+        </div>
+        <pre class="command-preview" id="ama-test-reply"></pre>
+      </div>
+      <details class="ama-sub-fold">
+        <summary>查看模型原文与执行命令</summary>
+        <pre class="command-preview" id="ama-test-raw"></pre>
+        <pre class="command-preview" id="ama-test-command" style="margin-top:8px"></pre>
+      </details>
+    </div>
+  </div>
+</aside>
+
+<!-- 系统浮层 3C：快捷指令「全局安全与限流」抽屉 -->
+<aside class="ama-drawer" id="ama-global-drawer" aria-label="全局触发权限与安全限流">
+  <div class="ama-drawer-head">
+    <div>
+      <h2 id="ama-permissions-title">全局安全与限流</h2>
+      <p>以下设置对全部快捷指令全局生效，控制谁可以触发、生效会话范围与频率保护。</p>
+    </div>
+    <button type="button" class="workbench-action" id="close-ama-global-drawer">完成</button>
+  </div>
+  <fieldset class="ama-drawer-body settings-fields" id="ama-advanced-fields" style="display:flex">
+    <div class="ama-drawer-card">
+      <div class="ama-drawer-toggle-row">
+        <span><strong>收到指令时自动点表情</strong><small>开始处理时点亮反馈表情，结束后自动取消</small></span>
+        <label class="ama-toggle"><input type="checkbox" data-ama-global="react_on_start"></label>
+      </div>
+      <div class="ama-drawer-toggle-row">
+        <span><strong>执行失败时在原消息下提示</strong><small>静默规则默认不发，可在单条规则内单独覆写</small></span>
+        <label class="ama-toggle"><input type="checkbox" data-ama-global="reply_on_error"></label>
+      </div>
+    </div>
+
+    <div class="ama-drawer-card">
+      <span class="ama-drawer-card-title">触发权限与会话边界</span>
+      <div class="ama-drawer-grid-2">
+        <label class="settings-field">谁可以触发指令
+          <select class="workbench-input" data-ama-global="sender_policy">
+            <option value="self_only">仅自己（推荐）</option>
+            <option value="allowlist">指定白名单用户</option>
+            <option value="anyone">会话内所有人</option>
+          </select>
+        </label>
+        <label class="settings-field">全局生效会话范围
+          <select class="workbench-input" data-ama-global="chat_scope">
+            <option value="all">全部飞书会话</option>
+            <option value="allowlist">仅允许指定会话</option>
+            <option value="denylist">排除指定会话</option>
+          </select>
+        </label>
+      </div>
+      <label class="settings-field" id="ama-senders-field" hidden>允许触发的用户
+        <textarea class="workbench-input" data-ama-global="allowed_senders" rows="2"
+                  placeholder="输入飞书姓名或用户编号，用逗号或换行分隔"></textarea>
+      </label>
+      <div id="ama-global-chats" hidden>
+        <label class="settings-field"><span id="ama-global-chat-label">指定会话</span>
+          <input class="workbench-input" id="ama-global-chat-ids" placeholder="可直接勾选下方会话，或输入会话编号以逗号分隔">
+        </label>
+        <div class="ama-chat-checks" id="ama-global-chat-checks" role="group" aria-label="已知会话"></div>
+      </div>
+    </div>
+
+    <div class="ama-drawer-card">
+      <span class="ama-drawer-card-title">反馈与频率保护</span>
+      <div class="ama-drawer-grid-3">
+        <label class="settings-field">接单表情
+          <input class="workbench-input" data-ama-global="react_emoji" required maxlength="64"
+                 pattern="[A-Za-z0-9][A-Za-z0-9_]{0,63}" placeholder="OnIt">
+        </label>
+        <label class="settings-field">每小时上限
+          <input type="number" class="workbench-input" data-ama-global="max_per_hour" min="1" max="3600" required>
+        </label>
+        <label class="settings-field">最大回复字数
+          <input type="number" class="workbench-input" data-ama-global="max_reply_chars" min="1" max="4000" required>
+        </label>
+      </div>
+    </div>
+  </fieldset>
+  <footer class="ama-drawer-foot">
+    <span class="settings-helper" id="ama-global-save-hint" style="margin:0">修改后点击保存立即生效</span>
+    <div class="workbench-actions">
+      <button type="button" class="workbench-action" id="ama-global-discard" hidden>放弃</button>
+      <button type="button" class="workbench-action primary" id="ama-global-save" disabled>保存全局设置</button>
+    </div>
+  </footer>
+</aside>
+
+<!-- 系统浮层 4：AMA 执行详情与上下文轨迹弹窗 -->
+<div class="ama-trace-modal" id="ama-trace-modal" role="dialog" aria-modal="true" aria-labelledby="ama-trace-title">
+  <header class="ama-trace-head">
+    <div class="ama-trace-head-main">
+      <div class="ama-trace-title-row">
+        <span class="ama-run-trigger" id="ama-trace-trigger">执行详情</span>
+        <h3 id="ama-trace-title">Agent 执行上下文与轨迹</h3>
+        <span class="ama-state-pill" id="ama-trace-state"></span>
+      </div>
+      <div class="ama-trace-meta" id="ama-trace-meta"></div>
+    </div>
+    <button type="button" class="collapse-icon-btn" id="ama-trace-close" title="关闭弹窗 (Esc)" aria-label="关闭执行详情">✕</button>
+  </header>
+  <nav class="ama-trace-tabs" id="ama-trace-tabs" role="tablist" aria-label="执行详情分组">
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="prompt" aria-selected="true">输入 Prompt</button>
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="thinking" aria-selected="false">Thinking <b id="ama-trace-count-thinking">0</b></button>
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="tools" aria-selected="false">Tool Calls <b id="ama-trace-count-tools">0</b></button>
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="output" aria-selected="false">模型返回</button>
+  </nav>
+  <div class="ama-trace-body" id="ama-trace-body"></div>
+</div>
+
+<!-- 系统浮层 5：全局 ⌘K 指令舱 -->
+<div class="cmd-modal" id="cmd-modal" role="dialog" aria-modal="true" aria-label="全局快捷指令">
+  <div class="cmd-input-row">
+    <span style="opacity:.55;font-size:16px">⌘</span>
+    <input type="text" id="cmd-search-input" placeholder="输入动作：切空间、切飞书/微信、收放侧岛、看健康中枢...">
+    <span class="kbd">ESC</span>
+  </div>
+  <div class="cmd-list" id="cmd-list">
+    <button type="button" class="cmd-item" data-cmd="space:chat"><span>前往 · 消息空间</span><span class="kbd">1</span></button>
+    <button type="button" class="cmd-item" data-cmd="space:analysis"><span>前往 · 情报中心（话题纪要与关系图）</span><span class="kbd">2</span></button>
+    <button type="button" class="cmd-item" data-cmd="space:auto"><span>前往 · 分身引擎（自动回复）</span><span class="kbd">3</span></button>
+    <button type="button" class="cmd-item" data-cmd="space:ama"><span>前往 · 分身引擎（快捷指令 · AMA）</span><span class="kbd">4</span></button>
+    <button type="button" class="cmd-item" data-cmd="overlay:runtime"><span>展开 · 顶部灵动状态岛（系统健康中枢）</span><span class="kbd">H</span></button>
+    <button type="button" class="cmd-item" data-cmd="overlay:settings"><span>打开 · 分析策略与模型抽屉</span><span class="kbd">S</span></button>
+    <button type="button" class="cmd-item" data-cmd="layout:zen"><span>布局 · 切换消息空间专注模式（双岛收放）</span><span class="kbd">Z</span></button>
+    <button type="button" class="cmd-item" data-cmd="channel:lark"><span>通道 · 切换到 飞书 Lark</span><span class="kbd">L</span></button>
+    <button type="button" class="cmd-item" data-cmd="channel:wechat"><span>通道 · 切换到 微信 WeChat</span><span class="kbd">W</span></button>
+    <button type="button" class="cmd-item" data-cmd="theme:toggle"><span>外观 · 切换浅色 / 深色模式</span><span class="kbd">T</span></button>
+  </div>
+</div>
+
+<dialog id="event-dialog" aria-labelledby="event-title">
+  <div class="dlg-head">
+    <h2 id="event-title">消息时延</h2>
+    <form method="dialog"><button class="close" type="submit" aria-label="关闭">&times;</button></form>
+  </div>
+  <div class="dlg-body">
+    <p class="evt-from" id="event-label"></p>
+    <p class="quote" id="event-quote"></p>
+    <p class="evt-total"><b id="event-total"></b><span id="event-caption">已回调 · 网页收到到 HTTP 2xx</span></p>
+    <ol class="steps" id="event-steps"></ol>
+    <p class="dlg-foot" id="event-foot">以网页收到推送为计时起点。</p>
+  </div>
+</dialog>
+<dialog class="forward-dialog" id="forward-dialog" aria-labelledby="forward-title">
+  <div class="dlg-head">
+    <div><h2 id="forward-title">合并转发的聊天记录</h2><p class="analysis-meta" id="forward-subtitle" hidden></p></div>
+    <form method="dialog"><button class="close" type="submit" aria-label="关闭" autofocus>&times;</button></form>
+  </div>
+  <nav class="forward-crumbs" id="forward-crumbs" aria-label="转发层级" hidden></nav>
+  <div class="dlg-body forward-content" id="forward-content">
+    <p class="empty" id="forward-status" role="status" hidden></p>
+    <button class="workbench-action" id="forward-retry" type="button" hidden>重试</button>
+    <ol class="forward-items" id="forward-items"></ol>
+  </div>
+</dialog>
+<dialog class="share-agent-dialog" id="share-agent-dialog" aria-labelledby="share-agent-title">
+  <div class="dlg-head">
+    <div>
+      <h2 class="share-agent-title-row" id="share-agent-title">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 2 7.6 5.4 11 6.5 7.6 7.6 6.5 11 5.4 7.6 2 6.5 5.4 5.4zM10 13.5 14 9.5M10.8 9.5H14v3.2" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>分享到 Agent</span>
+      </h2>
+      <p class="analysis-meta" id="share-agent-subtitle"></p>
+    </div>
+    <form method="dialog"><button class="close" type="submit" aria-label="关闭">&times;</button></form>
+  </div>
+  <div class="share-agent-body">
+    <textarea class="share-agent-textarea" id="share-agent-text" aria-label="分享给 Agent 的上下文内容" spellcheck="false"></textarea>
+    <div class="share-agent-presets" id="share-agent-presets" role="group" aria-label="Agent 分析目标">
+      <span class="analysis-meta">分析目标：</span>
+      <button type="button" data-share-preset="root_cause" aria-pressed="true">分析根因与解决手段</button>
+      <button type="button" data-share-preset="progress_tasks" aria-pressed="false">总结进展与任务</button>
+      <button type="button" data-share-preset="draft_reply" aria-pressed="false">草拟群回复与跟进</button>
+    </div>
+    <div class="share-agent-foot">
+      <span class="analysis-meta num" id="share-agent-meta"></span>
+      <div class="workbench-actions">
+        <button class="workbench-action" type="button" id="share-agent-reset" hidden>恢复模板</button>
+        <button class="workbench-action primary" type="button" id="share-agent-copy">复制内容</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+
+
+<script src="/assets/cluster-graph.js"></script>
+  <script src="/src/legacy_app.js"></script>
+  <script type="module" src="/src/main.mjs"></script>
+</body>
+</html>

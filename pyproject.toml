@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "one-persona"
+version = "0.2.0"
+description = "Personal IM context gateway, orchestration engine, and workbench."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+im-shadow = [
+    "cryptography>=42.0",
+]
+lark-web = [
+    "playwright>=1.45",
+]
+llm = [
+    "anthropic>=0.40",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+one-persona = "one_persona.cli.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+one_persona = ["plugins/lark_web/js/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
