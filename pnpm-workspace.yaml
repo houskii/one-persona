@@ -3,3 +3,5 @@ packages:
   - "plugins/*"
   - "apps/*"
   - "tests/conformance"
+minimumReleaseAgeExclude:
+  - "@vitejs/plugin-react@6.4.0"

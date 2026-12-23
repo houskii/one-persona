@@ -1,0 +1,222 @@
+/* ============================================================================
+ * One Persona v2 — L1 Web Workbench design tokens
+ *
+ * Inherited VERBATIM from the legacy workbench (`web/styles/dashboard.css`
+ * lines 1–196): Apple Liquid Glass light/dark variables, animated aurora
+ * orb colors, channel auras (wechat emerald / all aurora / default ocean),
+ * island radii, shadows and typography. Component styles live in components.css.
+ * ========================================================================== */
+/* ==================== Apple 悬浮玻璃岛全量设计系统 ==================== */
+:root {
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Plus Jakarta Sans", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --r-island: 28px;
+  --r-card: 20px;
+  --r-ctrl: 13px;
+  --r-sm: 10px;
+  --r-pill: 999px;
+  --bg-base: #edf2fa;
+  --spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --smooth: cubic-bezier(0.22, 1, 0.36, 1);
+  font-family: var(--sans);
+  font-size: 14px;
+}
+
+/* 浅色通透模式 (Light Liquid Glass) */
+:root,
+:root[data-mode="light"],
+body[data-mode="light"] {
+  --bg-base: #edf2fa;
+  --orb-1: rgba(147, 197, 253, 0.68);
+  --orb-2: rgba(216, 180, 254, 0.56);
+  --orb-3: rgba(167, 243, 208, 0.52);
+
+  --glass: rgba(255, 255, 255, 0.66);
+  --glass-elev: rgba(255, 255, 255, 0.88);
+  --glass-soft: rgba(255, 255, 255, 0.48);
+  --glass-hover: rgba(255, 255, 255, 0.92);
+  --glass-border: rgba(255, 255, 255, 0.86);
+  --hairline: rgba(15, 23, 42, 0.08);
+  --hairline-strong: rgba(15, 23, 42, 0.15);
+  --shadow-island: 0 24px 54px -18px rgba(30, 41, 59, 0.16), inset 0 1px 1px rgba(255, 255, 255, 0.96);
+  --shadow-card: 0 8px 24px -12px rgba(30, 41, 59, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-pop: 0 32px 72px -18px rgba(15, 23, 42, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.9);
+
+  --ink: #0f172a;
+  --ink-2: #445168;
+  --ink-3: #76849c;
+  --paper: rgba(241, 245, 252, 0.72);
+  --sheet: rgba(255, 255, 255, 0.56);
+  --white: rgba(255, 255, 255, 0.9);
+  --surface-2: rgba(255, 255, 255, 0.78);
+  --input-bg: rgba(255, 255, 255, 0.84);
+  --rule: rgba(15, 23, 42, 0.1);
+  --rule-soft: rgba(15, 23, 42, 0.065);
+  --graph-bg-radial: #eef4ff;
+
+  --signal: #0071e3;
+  --signal-2: #2a95ff;
+  --signal-soft: rgba(0, 113, 227, 0.11);
+  --signal-ring: rgba(0, 113, 227, 0.28);
+  --unread: #e11d48;
+  --unread-rule: rgba(225, 29, 72, 0.28);
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.12);
+  --warn: #c77006;
+  --warn-soft: rgba(217, 119, 6, 0.13);
+  --island-dark: rgba(15, 18, 28, 0.88);
+  --island-dark-text: #ffffff;
+  --code-bg: rgba(15, 23, 42, 0.045);
+  --bubble-me-bg: linear-gradient(180deg, var(--signal-2) 0%, var(--signal) 100%);
+  --bubble-me-ink: #ffffff;
+}
+
+/* 深色极光模式 (Dark Liquid Glass) */
+:root[data-mode="dark"],
+body[data-mode="dark"] {
+  --bg-base: #0a0d16;
+  --orb-1: rgba(37, 99, 235, 0.35);
+  --orb-2: rgba(139, 92, 246, 0.28);
+  --orb-3: rgba(16, 185, 129, 0.22);
+
+  --glass: rgba(22, 26, 40, 0.62);
+  --glass-elev: rgba(32, 38, 56, 0.84);
+  --glass-soft: rgba(255, 255, 255, 0.048);
+  --glass-hover: rgba(255, 255, 255, 0.095);
+  --glass-border: rgba(255, 255, 255, 0.13);
+  --hairline: rgba(255, 255, 255, 0.085);
+  --hairline-strong: rgba(255, 255, 255, 0.17);
+  --shadow-island: 0 28px 66px -18px rgba(0, 0, 0, 0.74), inset 0 1px 1px rgba(255, 255, 255, 0.14);
+  --shadow-card: 0 10px 26px -12px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-pop: 0 36px 84px -18px rgba(0, 0, 0, 0.78), inset 0 1px 1px rgba(255, 255, 255, 0.15);
+
+  --ink: #f4f7fc;
+  --ink-2: #bac5d8;
+  --ink-3: #7d8ba3;
+  --paper: rgba(255, 255, 255, 0.045);
+  --sheet: rgba(20, 24, 36, 0.55);
+  --white: rgba(34, 40, 58, 0.82);
+  --surface-2: rgba(42, 49, 70, 0.72);
+  --input-bg: rgba(14, 18, 28, 0.74);
+  --rule: rgba(255, 255, 255, 0.11);
+  --rule-soft: rgba(255, 255, 255, 0.065);
+  --graph-bg-radial: #141c2f;
+
+  --signal: #3898ff;
+  --signal-2: #5fb0ff;
+  --signal-soft: rgba(56, 152, 255, 0.18);
+  --signal-ring: rgba(56, 152, 255, 0.36);
+  --unread: #fb7185;
+  --unread-rule: rgba(251, 113, 133, 0.34);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.16);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.17);
+  --island-dark: rgba(10, 12, 18, 0.92);
+  --island-dark-text: #ffffff;
+  --code-bg: rgba(255, 255, 255, 0.06);
+  --bubble-me-bg: linear-gradient(180deg, var(--signal-2) 0%, var(--signal) 100%);
+  --bubble-me-ink: #ffffff;
+}
+
+/* 微信渠道温润翠绿氛围微调 */
+:root[data-channel="wechat"][data-mode="light"],
+body[data-channel="wechat"][data-mode="light"] {
+  --orb-1: rgba(110, 231, 183, 0.62);
+  --orb-2: rgba(167, 243, 208, 0.54);
+  --orb-3: rgba(147, 197, 253, 0.45);
+  --signal: #07a855;
+  --signal-2: #12c468;
+  --signal-soft: rgba(7, 168, 85, 0.12);
+  --signal-ring: rgba(7, 168, 85, 0.28);
+}
+:root[data-channel="wechat"][data-mode="dark"],
+body[data-channel="wechat"][data-mode="dark"] {
+  --orb-1: rgba(16, 185, 129, 0.34);
+  --orb-2: rgba(20, 184, 166, 0.26);
+  --orb-3: rgba(59, 130, 246, 0.18);
+  --signal: #10c86d;
+  --signal-2: #34d987;
+  --signal-soft: rgba(16, 200, 109, 0.18);
+  --signal-ring: rgba(16, 200, 109, 0.34);
+}
+
+/* 全渠道融合极光紫蓝氛围微调 */
+:root[data-channel="all"][data-mode="light"],
+body[data-channel="all"][data-mode="light"] {
+  --orb-1: rgba(165, 180, 252, 0.64);
+  --orb-2: rgba(167, 243, 208, 0.56);
+  --orb-3: rgba(196, 181, 253, 0.56);
+  --signal: #5850ec;
+  --signal-2: #766df4;
+  --signal-soft: rgba(88, 80, 236, 0.12);
+  --signal-ring: rgba(88, 80, 236, 0.28);
+}
+:root[data-channel="all"][data-mode="dark"],
+body[data-channel="all"][data-mode="dark"] {
+  --orb-1: rgba(99, 102, 241, 0.34);
+  --orb-2: rgba(16, 185, 129, 0.24);
+  --orb-3: rgba(168, 85, 247, 0.26);
+  --signal: #818cf8;
+  --signal-2: #a5b4fc;
+  --signal-soft: rgba(129, 140, 248, 0.19);
+  --signal-ring: rgba(129, 140, 248, 0.35);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; overflow: hidden; }
+body {
+  margin: 0;
+  background: var(--bg-base);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  transition: background 0.45s ease, color 0.3s ease;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button:disabled { cursor: default; opacity: 0.52; }
+:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+h1, h2, h3, h4, p, ol, ul, dl, dd { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+.num { font-variant-numeric: tabular-nums; font-family: var(--mono); }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.24); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.42); }
+
+/* 流动极光氛围背景 */
+.aurora-bg {
+  position: fixed;
+  inset: -18%;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.aurora-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(88px);
+  animation: orbDrift 20s ease-in-out infinite alternate;
+  transition: background 0.7s ease;
+}
+.aurora-orb.o1 { width: 54vw; height: 54vw; left: -8%; top: -14%; background: var(--orb-1); }
+.aurora-orb.o2 { width: 48vw; height: 48vw; right: -8%; top: 8%; background: var(--orb-2); animation-delay: -6s; }
+.aurora-orb.o3 { width: 46vw; height: 46vw; left: 26%; bottom: -18%; background: var(--orb-3); animation-delay: -12s; }
+@keyframes orbDrift {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(36px, -24px) scale(1.07); }
+}
+
+/* 通用 IM 来源（非 wechat、非 all）海蓝默认氛围 */
+:root[data-channel]:not([data-channel="all"]):not([data-channel="wechat"])[data-mode="light"],
+body[data-channel]:not([data-channel="all"]):not([data-channel="wechat"])[data-mode="light"] {
+  --orb-2: rgba(125, 211, 252, 0.58);
+  --orb-3: rgba(196, 181, 253, 0.42);
+}
+:root[data-channel]:not([data-channel="all"]):not([data-channel="wechat"])[data-mode="dark"],
+body[data-channel]:not([data-channel="all"]):not([data-channel="wechat"])[data-mode="dark"] {
+  --orb-2: rgba(14, 165, 233, 0.28);
+  --orb-3: rgba(56, 189, 248, 0.2);
+}

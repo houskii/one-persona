@@ -1,0 +1,4 @@
+# vite build output (generated; served by op-server staticDir)
+dist/
+# vite cache
+.vite/

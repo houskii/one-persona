@@ -1,0 +1,793 @@
+/**
+ * Unified 3-column Messages Workbench.
+ *
+ * ONE layout serves every source (`all` and every specific `source_id`) — there
+ * is no per-platform "island panel". Read-only enforcement is driven purely by
+ * the selected conversation's `capabilities.can_write` / `write_mode`:
+ *
+ *   canWrite = conv.capabilities.can_write === true && conv.capabilities.write_mode !== "none"
+ *
+ * When read-only, the composer is PHYSICALLY disabled: the textarea is
+ * disabled, the send button is disabled, and no `actions/request` can be
+ * issued (the handler refuses before any network call).
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { api, ApiError } from "../api/client";
+import { dayLabel, fullTime, hhmm } from "../lib/copy";
+import { initialOf } from "../lib/security";
+import type { ApprovalRecord, ContextItem, Conversation, Message } from "../api/types";
+import { LockIcon, PinIcon, SendIcon, SparkIcon } from "./Icons";
+import { SafeLinkifiedText } from "./SafeText";
+
+export interface WorkbenchProps {
+  /** `"all"` or a specific `source_id`. */
+  channel: string;
+  sources: string[];
+  selectedUrn: string | null;
+  onSelectConversation: (urn: string | null) => void;
+  /** Called when the gateway asks for approval after a send proposal. */
+  onApprovalRequired: (approval: ApprovalRecord) => void;
+  onToast: (message: string) => void;
+  /** Incremented by the parent when a live stream event signals refresh. */
+  refreshTick: number;
+  leftCollapsed?: boolean;
+  rightCollapsed?: boolean;
+  onToggleLeft?: () => void;
+  onToggleRight?: () => void;
+}
+
+const AVATAR_TONES = ["ocean", "violet", "sand", "rose", ""];
+
+function avatarTone(seed: string): string {
+  let h = 0;
+  for (let i = 0; i < seed.length; i += 1) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return AVATAR_TONES[h % AVATAR_TONES.length] ?? "";
+}
+
+function sourceLabel(sourceId: string): string {
+  return sourceId.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function isConversationWritable(conv: Conversation | null | undefined): boolean {
+  if (!conv) return false;
+  return conv.capabilities?.can_write === true && conv.capabilities?.write_mode !== "none";
+}
+
+export function writeModeLabel(conv: Conversation | null | undefined): string {
+  if (!conv) return "—";
+  const mode = conv.capabilities?.write_mode ?? "none";
+  if (mode === "none" || !conv.capabilities?.can_write) return "read-only";
+  if (mode === "confirm") return "confirm before send";
+  if (mode === "whitelist") return "whitelist";
+  return mode;
+}
+
+type KindFilter = "all" | "dm" | "group";
+
+export function Workbench(props: WorkbenchProps) {
+  const {
+    channel,
+    sources,
+    selectedUrn,
+    onSelectConversation,
+    onApprovalRequired,
+    onToast,
+    refreshTick,
+    leftCollapsed,
+    rightCollapsed,
+    onToggleLeft,
+    onToggleRight,
+  } = props;
+
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [convLoading, setConvLoading] = useState(false);
+  const [convError, setConvError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [msgLoading, setMsgLoading] = useState(false);
+  const [msgError, setMsgError] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  const [memories, setMemories] = useState<ContextItem[]>([]);
+  const [askOpen, setAskOpen] = useState(false);
+  const [askPrompt, setAskPrompt] = useState("");
+  const [askBusy, setAskBusy] = useState(false);
+  const [askReply, setAskReply] = useState<string | null>(null);
+  const [askError, setAskError] = useState<string | null>(null);
+  const [agent, setAgent] = useState("llm-api");
+
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+
+  // ---- Load conversations (server-side filter by channel) ----------------
+  const loadConversations = useCallback(async () => {
+    setConvLoading(true);
+    setConvError(null);
+    try {
+      const params: { source_id?: string; query?: string; kind?: string; limit?: number } = { limit: 200 };
+      if (channel !== "all") params.source_id = channel;
+      if (search.trim()) params.query = search.trim();
+      if (kindFilter !== "all") params.kind = kindFilter;
+      const page = await api.conversations(params);
+      setConversations(page.items);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      setConvError(err instanceof Error ? err.message : "Failed to load conversations");
+    } finally {
+      setConvLoading(false);
+    }
+  }, [channel, search, kindFilter]);
+
+  useEffect(() => {
+    void loadConversations();
+  }, [loadConversations, refreshTick]);
+
+  // Keep the selected conversation valid when the channel filter changes.
+  const selectedConversation = useMemo(
+    () => conversations.find((c) => c.urn === selectedUrn) ?? null,
+    [conversations, selectedUrn],
+  );
+  useEffect(() => {
+    if (convLoading) return;
+    if (selectedUrn && !selectedConversation) {
+      // The selection is not in the current filtered roster — pick the first
+      // visible conversation (or clear it) so the layout never points at a
+      // conversation from another channel.
+      onSelectConversation(conversations[0]?.urn ?? null);
+    } else if (!selectedUrn && conversations.length > 0) {
+      // Nothing selected: auto-select the first visible conversation so the
+      // unified 3-column layout is always populated.
+      onSelectConversation(conversations[0]!.urn);
+    }
+  }, [conversations, convLoading, selectedUrn, selectedConversation, onSelectConversation]);
+
+  // ---- Load messages when the conversation changes -----------------------
+  const loadMessages = useCallback(
+    async (urn: string, append: boolean, beforeCursor?: string | null) => {
+      setMsgLoading(true);
+      setMsgError(null);
+      try {
+        const page = await api.messages(urn, {
+          ...(beforeCursor ? { before_cursor: beforeCursor } : {}),
+          limit: 60,
+        });
+        setMessages((prev) => {
+          if (!append) return page.items;
+          const seen = new Set(prev.map((m) => m.urn));
+          const older = page.items.filter((m) => !seen.has(m.urn));
+          return [...older, ...prev];
+        });
+        setHasMore(page.has_more === true);
+        setNextCursor(page.next_cursor ?? null);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return;
+        setMsgError(err instanceof Error ? err.message : "Failed to load messages");
+      } finally {
+        setMsgLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setMessages([]);
+    setNextCursor(null);
+    setHasMore(false);
+    setSendError(null);
+    if (selectedUrn) void loadMessages(selectedUrn, false);
+  }, [selectedUrn, loadMessages]);
+
+  useEffect(() => {
+    if (selectedUrn && refreshTick > 0) {
+      // A live event arrived — refresh the visible thread without losing the
+      // loaded "older" pages: fetch the latest page and merge.
+      void loadMessages(selectedUrn, true);
+    }
+  }, [refreshTick, selectedUrn, loadMessages]);
+
+  // Scroll to bottom when the conversation changes or new messages arrive.
+  useEffect(() => {
+    const el = transcriptRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [selectedUrn, messages.length]);
+
+  // ---- Load memories for the right island ---------------------------------
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const page = await api.memories({ limit: 30 });
+        if (!cancelled) setMemories(page.items);
+      } catch {
+        if (!cancelled) setMemories([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick]);
+
+  const canWrite = isConversationWritable(selectedConversation);
+
+  const topicChips = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of memories) {
+      for (const t of m.tags ?? []) if (t.trim()) set.add(t.trim());
+    }
+    for (const c of conversations) {
+      const native = c.ext?.native as Record<string, unknown> | undefined;
+      const rawTags = Array.isArray(native?.tags) ? native?.tags : [];
+      for (const tag of rawTags) {
+        if (typeof tag === "string" && tag.trim()) set.add(tag.trim());
+      }
+    }
+    return [...set].slice(0, 12);
+  }, [memories, conversations]);
+
+  const relatedMemories = useMemo(() => {
+    if (!selectedConversation) return memories.slice(0, 5);
+    const urn = selectedConversation.urn;
+    const titleWords = selectedConversation.title.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
+    const relevant = memories.filter((m) => {
+      if (m.parent_urn === urn) return true;
+      const hay = `${m.title ?? ""} ${m.text}`.toLowerCase();
+      return titleWords.some((w) => hay.includes(w));
+    });
+    return (relevant.length > 0 ? relevant : memories).slice(0, 6);
+  }, [memories, selectedConversation]);
+
+  // ---- Send proposal (capability-aware) -----------------------------------
+  const submit = async () => {
+    if (!selectedConversation) return;
+    // Hard client-side lock: never issue actions/request for a read-only source.
+    if (!canWrite) {
+      setSendError("This source is read-only — outbound sending is disabled by L4 policy.");
+      return;
+    }
+    const text = draft.trim();
+    if (!text || sending) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      const idempotencyKey = crypto.randomUUID();
+      const result = await api.requestAction({
+        source_id: selectedConversation.source_id,
+        action: "send_message",
+        args: { conversation_urn: selectedConversation.urn, text, reply_to: null },
+        idempotency_key: idempotencyKey,
+      });
+      if (result.outcome === "approval_required") {
+        setDraft("");
+        if (result.approval_id) {
+          try {
+            const approval = await api.approval(result.approval_id);
+            onApprovalRequired(approval);
+          } catch {
+            // Fall back to a minimal record if the approval fetch races.
+            onApprovalRequired({
+              id: result.approval_id,
+              source_id: selectedConversation.source_id,
+              action: "send_message",
+              args: { text, conversation_urn: selectedConversation.urn },
+              risk_level: "medium",
+              transport: "http",
+              state: "pending_approval",
+              idempotency_key: idempotencyKey,
+              requested_by: "web:session",
+              created_at_ms: Date.now(),
+              updated_at_ms: Date.now(),
+              history: [],
+            });
+          }
+        }
+        onToast("Approval requested — review the confirmation dialog.");
+      } else if (result.outcome === "accepted") {
+        setDraft("");
+        onToast("Message accepted by the source.");
+        void loadMessages(selectedConversation.urn, true);
+      } else if (result.outcome === "denied") {
+        setSendError(result.error?.message ?? "Denied by L4 policy.");
+      } else {
+        setSendError(result.error?.message ?? "The gateway rejected the request.");
+      }
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Failed to request the action");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const askAgent = async () => {
+    const prompt = askPrompt.trim();
+    if (!prompt || askBusy) return;
+    setAskBusy(true);
+    setAskError(null);
+    setAskReply(null);
+    try {
+      const ctx = selectedConversation
+        ? `Conversation: ${selectedConversation.title} (${selectedConversation.urn})`
+        : "General workbench question";
+      const res = await api.runAgent({
+        agent,
+        prompt: `${ctx}\n\n${prompt}`,
+      });
+      const out = res.output ?? res.text;
+      setAskReply(typeof out === "string" ? out : JSON.stringify(out ?? res));
+    } catch (err) {
+      setAskError(err instanceof Error ? err.message : "Agent request failed");
+    } finally {
+      setAskBusy(false);
+    }
+  };
+
+  // Group messages by compact divider (first message per day).
+  const renderedMessages = useMemo(() => {
+    const out: Array<{ type: "divider"; label: string } | { type: "msg"; m: Message; showAvatar: boolean }> = [];
+    let lastDay = "";
+    let lastSender: string | null = null;
+    for (const m of messages) {
+      const day = dayLabel(m.timestamp_ms);
+      if (day && day !== lastDay) {
+        out.push({ type: "divider", label: day });
+        lastDay = day;
+        lastSender = null;
+      }
+      const sameAuthor = lastSender === m.sender.id;
+      out.push({ type: "msg", m, showAvatar: !sameAuthor });
+      lastSender = m.sender.id;
+    }
+    return out;
+  }, [messages]);
+
+  return (
+    <div className="wb-workspace" data-testid="workbench">
+      {/* ---------------- Left island: conversation roster ---------------- */}
+      <aside
+        className={`wb-side-shell left${leftCollapsed ? " collapsed" : ""}`}
+        aria-label="Conversation roster"
+        data-testid="roster-island"
+      >
+        <div className="wb-side-inner">
+          <div className="wb-island">
+            <div className="wb-roster-head">
+              <div className="wb-roster-title-row">
+                <h1>Messages</h1>
+                <button
+                  type="button"
+                  className="wb-icon-btn"
+                  onClick={onToggleLeft}
+                  title="Collapse roster"
+                  aria-label="Collapse roster"
+                >
+                  ‹
+                </button>
+              </div>
+              <div className="wb-scope" role="group" aria-label="Conversation kind filter">
+                {(["all", "dm", "group"] as KindFilter[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    aria-pressed={kindFilter === k}
+                    onClick={() => setKindFilter(k)}
+                    data-testid={`kind-filter-${k}`}
+                  >
+                    {k === "all" ? "All" : k === "dm" ? "DM" : "Group"}
+                    <span className="count">{k === "all" ? conversations.length : ""}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="wb-searchbox">
+                <input
+                  type="search"
+                  placeholder={`Search conversations${channel !== "all" ? ` in ${sourceLabel(channel)}` : ""}…`}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  aria-label="Search conversations"
+                  data-testid="conversation-search"
+                />
+              </div>
+            </div>
+
+            <div className="wb-chat-list" role="listbox" aria-label="Conversations">
+              {convError ? <div className="wb-empty">{convError}</div> : null}
+              {!convError && !convLoading && conversations.length === 0 ? (
+                <div className="wb-empty">
+                  No conversations{channel !== "all" ? ` in ${sourceLabel(channel)}` : ""}.
+                </div>
+              ) : null}
+              {conversations.map((conv) => {
+                const writable = isConversationWritable(conv);
+                const active = conv.urn === selectedUrn;
+                return (
+                  <button
+                    key={conv.urn}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    aria-current={active}
+                    className={`wb-chat-item${conv.unread_count > 0 ? " unread" : ""}`}
+                    onClick={() => onSelectConversation(conv.urn)}
+                    data-testid={`conversation-${conv.urn}`}
+                    data-source={conv.source_id}
+                  >
+                    <span className={`wb-avatar sm ${avatarTone(conv.urn)}`} aria-hidden="true">
+                      {initialOf(conv.title)}
+                    </span>
+                    <span style={{ minWidth: 0 }}>
+                      <span className="wb-chat-top">
+                        <span className="wb-chat-title">{conv.title}</span>
+                        {conv.pinned ? (
+                          <span className="wb-tag pinned" title="Pinned">
+                            <PinIcon size={10} />
+                          </span>
+                        ) : null}
+                        <span className="wb-chat-time">{hhmm(conv.updated_at_ms)}</span>
+                      </span>
+                      <span className="wb-chat-sub">
+                        <span className="wb-chat-preview">{conv.last_message_preview ?? conv.native_id}</span>
+                        {conv.unread_count > 0 ? (
+                          <span className="wb-count-badge" data-testid="unread-badge">
+                            {conv.unread_count > 99 ? "99+" : conv.unread_count}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="wb-chat-sub" style={{ marginTop: 4 }}>
+                        <span className="wb-tag">{sourceLabel(conv.source_id)}</span>
+                        {!writable ? (
+                          <span className="wb-tag warn" title="Read-only source" data-testid="readonly-badge">
+                            <LockIcon size={10} /> read-only
+                          </span>
+                        ) : null}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="wb-roster-foot">
+              <span>
+                {conversations.length} conversation{conversations.length === 1 ? "" : "s"}
+                {channel !== "all" ? ` · ${sourceLabel(channel)}` : ""}
+              </span>
+              {convLoading ? <span>Syncing…</span> : null}
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* ---------------- Center island: thread + composer ---------------- */}
+      <section className="wb-island wb-thread" aria-label="Message timeline" data-testid="thread-island">
+        {selectedConversation ? (
+          <>
+            <header className="wb-thread-head">
+              <span className={`wb-avatar ${avatarTone(selectedConversation.urn)}`} aria-hidden="true">
+                {initialOf(selectedConversation.title)}
+              </span>
+              <div className="wb-thread-title">
+                <h2 data-testid="thread-title">{selectedConversation.title}</h2>
+                <div className="wb-thread-meta">
+                  <span className="wb-tag">{sourceLabel(selectedConversation.source_id)}</span>
+                  <span className="wb-tag">{selectedConversation.kind}</span>
+                  <span className="wb-tag muted" data-testid="thread-urn">
+                    {selectedConversation.urn}
+                  </span>
+                </div>
+              </div>
+              <div className="wb-thread-actions">
+                {onToggleRight ? (
+                  <button
+                    type="button"
+                    className="wb-icon-btn"
+                    onClick={onToggleRight}
+                    title="Toggle context sidebar"
+                    aria-label="Toggle context sidebar"
+                  >
+                    ›
+                  </button>
+                ) : null}
+              </div>
+            </header>
+
+            <div className="wb-transcript" ref={transcriptRef} data-testid="message-timeline">
+              <div className="wb-transcript-inner">
+                {hasMore ? (
+                  <div className="wb-load-more">
+                    <button
+                      type="button"
+                      className="wb-btn sm"
+                      disabled={msgLoading}
+                      onClick={() => void loadMessages(selectedConversation.urn, true, nextCursor)}
+                      data-testid="load-older"
+                    >
+                      {msgLoading ? "Loading…" : "Load older"}
+                    </button>
+                  </div>
+                ) : null}
+                {msgError ? <div className="wb-empty">{msgError}</div> : null}
+                {!msgError && !msgLoading && messages.length === 0 ? (
+                  <div className="wb-empty">No messages in this conversation yet.</div>
+                ) : null}
+                {renderedMessages.map((item, idx) => {
+                  if (item.type === "divider") {
+                    return (
+                      <div className="wb-divider" key={`d-${idx}`}>
+                        {item.label}
+                      </div>
+                    );
+                  }
+                  const m = item.m;
+                  const replied = m.reply_to_urn
+                    ? messages.find((x) => x.urn === m.reply_to_urn)
+                    : undefined;
+                  return (
+                    <div
+                      key={m.urn}
+                      className={`wb-msg${m.is_mine ? " mine" : ""}`}
+                      data-testid="message"
+                      data-message-urn={m.urn}
+                    >
+                      {!m.is_mine && item.showAvatar ? (
+                        <span className={`wb-avatar sm ${avatarTone(m.sender.id)}`} aria-hidden="true">
+                          {initialOf(m.sender.name)}
+                        </span>
+                      ) : null}
+                      <div className="wb-msg-body">
+                        <div className="wb-msg-meta">
+                          {!m.is_mine ? <span className="who">{m.sender.name || "Unknown"}</span> : null}
+                          <span className="num">{hhmm(m.timestamp_ms)}</span>
+                          {m.content_type !== "text" ? (
+                            <span className="wb-tag" data-testid="content-type-badge">
+                              {m.content_type}
+                            </span>
+                          ) : null}
+                        </div>
+                        {m.reply_to_urn ? (
+                          <div className="wb-quote-ref" data-testid="reply-quote">
+                            ↪ {replied ? replied.text : m.reply_to_urn}
+                          </div>
+                        ) : null}
+                        <div className="wb-bubble" data-testid="message-text">
+                          <SafeLinkifiedText text={m.text} />
+                        </div>
+                        {(m.attachments ?? []).length > 0 ? (
+                          <div className="wb-bubble-attachments">
+                            {(m.attachments ?? []).map((a) => (
+                              <span className="wb-tag" key={a.id}>
+                                📎 {a.name ?? a.kind}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="wb-composer">
+              {!canWrite ? (
+                <div className="wb-readonly-banner" role="status" data-testid="readonly-banner">
+                  Read-only source — outbound sending is disabled by L4 policy
+                </div>
+              ) : null}
+              {sendError ? (
+                <div className="wb-login-error" role="alert" data-testid="composer-error">
+                  {sendError}
+                </div>
+              ) : null}
+              <div className={`wb-composer-box${!canWrite ? " locked" : ""}`}>
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  placeholder={
+                    canWrite
+                      ? "Write a message. Sending creates an approval proposal first…"
+                      : "This source is read-only. Outbound sending is disabled by L4 policy."
+                  }
+                  disabled={!canWrite || sending}
+                  aria-label="Message draft"
+                  data-testid="composer-input"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      e.preventDefault();
+                      void submit();
+                    }
+                  }}
+                />
+                <div className="wb-composer-foot">
+                  <span data-testid="composer-hint">
+                    {canWrite
+                      ? "⌘↵ send · creates an L4 approval proposal"
+                      : "Locked — write_mode: none"}
+                  </span>
+                  <button
+                    type="button"
+                    className="wb-send"
+                    disabled={!canWrite || sending || draft.trim().length === 0}
+                    onClick={() => void submit()}
+                    data-testid="send-button"
+                  >
+                    <SendIcon size={13} /> {sending ? "Proposing…" : "Send"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="wb-empty" style={{ margin: "auto", padding: 40 }}>
+            Select a conversation to open the unified timeline.
+            {convLoading ? <div style={{ marginTop: 8 }}>Loading…</div> : null}
+          </div>
+        )}
+      </section>
+
+      {/* ---------------- Right island: context & intelligence ---------------- */}
+      <aside
+        className={`wb-side-shell right${rightCollapsed ? " collapsed" : ""}`}
+        aria-label="Conversation context"
+        data-testid="context-island"
+      >
+        <div className="wb-side-inner">
+          <div className="wb-island wb-context">
+            <div className="wb-context-head">
+              <h3>Context &amp; Intelligence</h3>
+              {onToggleRight ? (
+                <button
+                  type="button"
+                  className="wb-icon-btn"
+                  onClick={onToggleRight}
+                  title="Collapse context sidebar"
+                  aria-label="Collapse context sidebar"
+                >
+                  ›
+                </button>
+              ) : null}
+            </div>
+
+            {selectedConversation ? (
+              <div className="wb-card">
+                <div className="wb-card-title">Conversation metadata</div>
+                <div className="wb-kv">
+                  <span>URN</span>
+                  <b title={selectedConversation.urn}>{selectedConversation.urn}</b>
+                </div>
+                <div className="wb-kv">
+                  <span>Source</span>
+                  <b>{selectedConversation.source_id}</b>
+                </div>
+                <div className="wb-kv">
+                  <span>Write mode</span>
+                  <b data-testid="context-write-mode">{writeModeLabel(selectedConversation)}</b>
+                </div>
+                <div className="wb-kv">
+                  <span>Capabilities</span>
+                  <b>
+                    read {String(selectedConversation.capabilities?.can_read)} · write{" "}
+                    {String(selectedConversation.capabilities?.can_write)}
+                  </b>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="wb-card">
+              <div className="wb-card-title">Related memories</div>
+              {relatedMemories.length === 0 ? (
+                <div className="wb-empty" style={{ padding: "8px 0" }}>
+                  No memories yet.
+                </div>
+              ) : (
+                relatedMemories.map((m) => (
+                  <div className="wb-memory-item" key={m.urn}>
+                    <strong>{m.title ?? m.kind}</strong>
+                    {m.text}
+                  </div>
+                ))
+              )}
+            </div>
+
+            {topicChips.length > 0 ? (
+              <div className="wb-card">
+                <div className="wb-card-title">Topics</div>
+                <div className="wb-topic-chips">
+                  {topicChips.map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      className="wb-topic-chip"
+                      onClick={() => {
+                        setAskPrompt(`Tell me about the topic "${t}" in this conversation.`);
+                        setAskOpen(true);
+                      }}
+                    >
+                      #{t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="wb-card">
+              <div className="wb-card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <SparkIcon /> Ask Agent
+                <button
+                  type="button"
+                  className="wb-btn sm ghost"
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => setAskOpen((v) => !v)}
+                  aria-expanded={askOpen}
+                  data-testid="ask-agent-toggle"
+                >
+                  {askOpen ? "Hide" : "Open"}
+                </button>
+              </div>
+              {askOpen ? (
+                <>
+                  <div className="wb-form-row">
+                    <label className="wb-field" style={{ flex: "1 1 100px" }}>
+                      <span>Agent</span>
+                      <select className="wb-select" value={agent} onChange={(e) => setAgent(e.target.value)}>
+                        <option value="llm-api">llm-api</option>
+                        <option value="codex">codex</option>
+                        <option value="claude">claude</option>
+                        <option value="orca">orca</option>
+                        <option value="dsh">dsh</option>
+                      </select>
+                    </label>
+                  </div>
+                  <textarea
+                    className="wb-textarea"
+                    value={askPrompt}
+                    onChange={(e) => setAskPrompt(e.target.value)}
+                    placeholder="Ask the agent about this conversation…"
+                    aria-label="Ask agent prompt"
+                    data-testid="ask-agent-input"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn primary"
+                    onClick={() => void askAgent()}
+                    disabled={askBusy || askPrompt.trim().length === 0}
+                    data-testid="ask-agent-submit"
+                  >
+                    {askBusy ? "Running…" : "Run Agent"}
+                  </button>
+                  {askError ? (
+                    <div className="wb-agent-error" role="alert">
+                      {askError}
+                    </div>
+                  ) : null}
+                  {askReply ? (
+                    <div className="wb-agent-reply" data-testid="ask-agent-reply">
+                      {askReply}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+
+            {sources.length > 0 && channel === "all" ? (
+              <div className="wb-card">
+                <div className="wb-card-title">Sources in scope</div>
+                <div className="wb-topic-chips">
+                  {sources.map((s) => (
+                    <span key={s} className="wb-tag">
+                      {sourceLabel(s)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </aside>
+    </div>
+  );
+}
