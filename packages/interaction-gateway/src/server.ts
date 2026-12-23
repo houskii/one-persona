@@ -1,0 +1,1296 @@
+/**
+ * `InteractionGatewayServer` — the L2 interaction gateway (`op-server`).
+ *
+ * Built on Node's `http` server with zero framework dependencies:
+ *  - REST `/api/v1/*` endpoints with the unified response envelope
+ *  - three-client auth (Web cookie+CSRF, Mobile bearer pairing, Headless API keys)
+ *  - multiplexed `/api/v1/stream` over SSE and WebSocket (native upgrade)
+ *  - optional static web bundle hosting (`staticDir`)
+ */
+import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
+import { randomBytes } from "node:crypto";
+import type { Socket } from "node:net";
+
+import {
+  GATEWAY_ERROR_CODES,
+  parseStreamSubscription,
+  TOKEN_SCOPES,
+  type ActionResult,
+  type ApprovalRecord,
+  type ContextItem,
+  type TokenScope,
+} from "@one-persona/protocol";
+import type { Orchestrator } from "@one-persona/orchestration";
+import type { ContextdClient } from "@one-persona/plugin-sdk";
+
+import { Authenticator, requireScopes, type Principal } from "./auth/authenticator.js";
+import { AuthStore, dedupeScopes } from "./auth/auth-store.js";
+import { randomToken, safeEqual, sha256Hex } from "./auth/crypto.js";
+import { ApiError, mapUpstreamError, toEnvelopeError } from "./errors.js";
+import {
+  compileRoute,
+  getHeader,
+  matchRoute,
+  qs,
+  qsBool,
+  qsInt,
+  readJsonObject,
+  sendJson,
+  sendSuccess,
+  type HttpContext,
+  type RouteSpec,
+} from "./http.js";
+import { serveStatic } from "./static.js";
+import { StreamHub, resolveAfterSeq } from "./stream.js";
+import {
+  MAX_WS_MESSAGE_BYTES,
+  acceptWebSocket,
+  type WsConnection,
+} from "./ws.js";
+
+export interface InteractionGatewayOptions {
+  /** Socket path of `op-contextd` (used to build a ContextdClient when `contextd` is omitted). */
+  socketPath?: string;
+  /** Pre-built L4 client (tests / CLI). */
+  contextd?: ContextdClient;
+  /** L3 orchestrator mounted behind the gateway. */
+  orchestrator?: Orchestrator;
+  /** State directory for auth.json + orchestration state. */
+  stateDir: string;
+  host?: string;
+  port?: number;
+  /** Optional static web bundle directory (Phase 5 apps/web). */
+  staticDir?: string;
+  /** Extra allowed `Origin`s for mutating cookie-auth requests. */
+  allowedOrigins?: string[];
+  /** Force `Secure` on session cookies. */
+  secureCookies?: boolean;
+  /** Trust `X-Forwarded-Proto` behind a TLS proxy. */
+  trustProxy?: boolean;
+  /** Web session TTL (default 12h). */
+  webSessionTtlMs?: number;
+  /** Access token TTL (default 1h). */
+  accessTokenTtlMs?: number;
+  /** Refresh token TTL (default 30d). */
+  refreshTokenTtlMs?: number;
+  /** One-time pairing code TTL (default 5 min). */
+  pairingCodeTtlMs?: number;
+  /** Context event poll interval for the stream (default 100ms). */
+  streamPollIntervalMs?: number;
+  /** Stream ring buffer capacity (default 1024). */
+  streamRingCapacity?: number;
+  /** Stream heartbeat interval (default 15s). */
+  streamHeartbeatMs?: number;
+  /** Reject `POST /auth/web/login` entirely (pairing-only deployments). */
+  disableWebLogin?: boolean;
+  /**
+   * Optional shared passcode/bootstrap secret for `POST /auth/web/login`.
+   * When set, the request body must carry the matching `passcode`. When unset,
+   * login is open to callers that can reach the gateway (loopback workbench).
+   */
+  webLoginPasscode?: string;
+  /** Clock injection (tests). */
+  now?: () => number;
+  /** Contextd RPC timeout (default 10s). */
+  contextdTimeoutMs?: number;
+}
+
+export interface GatewayAddress {
+  host: string;
+  port: number;
+  url: string;
+}
+
+/** Token scopes — everything a full user session / pairing code gets by default. */
+export const DEFAULT_USER_SCOPES: readonly TokenScope[] = [
+  "context:read",
+  "memory:read",
+  "memory:write",
+  "action:propose",
+  "action:approve",
+  "action:policy",
+];
+
+type Handler = (ctx: HttpContext, principal: Principal | null) => Promise<void> | void;
+
+interface InternalRoute extends RouteSpec {
+  handler: Handler;
+}
+
+export class InteractionGatewayServer {
+  readonly authStore: AuthStore;
+  readonly auth: Authenticator;
+  readonly streamHub: StreamHub;
+  readonly contextd: ContextdClient;
+  readonly orchestrator: Orchestrator | undefined;
+  readonly stateDir: string;
+  private readonly options: InteractionGatewayOptions;
+  private readonly host: string;
+  private readonly port: number;
+  private readonly staticDir: string | undefined;
+  private readonly routes: InternalRoute[] = [];
+  private readonly now: () => number;
+  private server: Server | null = null;
+  private listening = false;
+  private startedAtMs = 0;
+  private contextPollTimer: NodeJS.Timeout | null = null;
+  private lastPumpedContextSeq = 0;
+  private contextPollInFlight = false;
+  private wsConnections = new Set<WsConnection>();
+  private closing = false;
+
+  constructor(options: InteractionGatewayOptions) {
+    this.options = options;
+    this.stateDir = options.stateDir;
+    this.host = options.host ?? "127.0.0.1";
+    this.port = options.port ?? 8765;
+    this.staticDir = options.staticDir;
+    this.now = options.now ?? (() => Date.now());
+    this.orchestrator = options.orchestrator;
+
+    this.authStore = new AuthStore({
+      stateDir: options.stateDir,
+      ...(options.webSessionTtlMs !== undefined ? { webSessionTtlMs: options.webSessionTtlMs } : {}),
+      ...(options.accessTokenTtlMs !== undefined ? { accessTokenTtlMs: options.accessTokenTtlMs } : {}),
+      ...(options.refreshTokenTtlMs !== undefined ? { refreshTokenTtlMs: options.refreshTokenTtlMs } : {}),
+      ...(options.pairingCodeTtlMs !== undefined ? { pairingCodeTtlMs: options.pairingCodeTtlMs } : {}),
+      now: this.now,
+    });
+    this.auth = new Authenticator({
+      store: this.authStore,
+      ...(options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
+      trustProxy: options.trustProxy ?? false,
+      secureCookies: options.secureCookies ?? false,
+    });
+
+    if (options.contextd) {
+      this.contextd = options.contextd;
+    } else if (options.socketPath) {
+      // Deferred construction so the server module does not hard-depend on the
+      // plugin-sdk at import time; contextd is passed by the CLI/tests.
+      throw new Error("InteractionGatewayServer requires either `contextd` or `socketPath` (use createGateway)");
+    } else {
+      throw new Error("InteractionGatewayServer requires `contextd`");
+    }
+
+    this.streamHub = new StreamHub({
+      ...(options.streamRingCapacity !== undefined ? { ringCapacity: options.streamRingCapacity } : {}),
+      ...(options.streamHeartbeatMs !== undefined ? { heartbeatIntervalMs: options.streamHeartbeatMs } : {}),
+      now: this.now,
+    });
+    this.registerRoutes();
+  }
+
+  // =========================================================================
+  // Lifecycle
+  // =========================================================================
+
+  async start(): Promise<GatewayAddress> {
+    if (this.listening && this.server) return this.address();
+    this.closing = false;
+    this.startedAtMs = this.now();
+    const server = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    server.on("upgrade", (req, socket, head) => {
+      this.handleUpgrade(req, socket as Socket, head);
+    });
+    server.keepAliveTimeout = 5_000;
+    server.headersTimeout = 10_000;
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(this.port, this.host, () => {
+        server.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+    this.server = server;
+    this.listening = true;
+    if (this.orchestrator) {
+      this.streamHub.attachBus(this.orchestrator.bus);
+    }
+    this.startContextPolling();
+    return this.address();
+  }
+
+  address(): GatewayAddress {
+    const addr = this.server?.address();
+    const port = addr && typeof addr === "object" ? addr.port : this.port;
+    const host = this.host;
+    return { host, port, url: `http://${host}:${port}` };
+  }
+
+  /** Stop accepting new connections, close all streams + timers. */
+  async close(): Promise<void> {
+    this.closing = true;
+    this.streamHub.closeAll("server closing");
+    if (this.contextPollTimer) {
+      clearInterval(this.contextPollTimer);
+      this.contextPollTimer = null;
+    }
+    for (const ws of [...this.wsConnections]) {
+      try {
+        ws.close(1001, "server closing");
+      } catch {
+        /* ignore */
+      }
+    }
+    this.wsConnections.clear();
+    const server = this.server;
+    this.server = null;
+    this.listening = false;
+    if (!server) return;
+    await new Promise<void>((resolveClose) => {
+      server.close(() => resolveClose());
+      // Force-close lingering keep-alive sockets so close() resolves promptly.
+      server.closeAllConnections?.();
+    });
+  }
+
+  /** Number of active stream connections (leak verification). */
+  activeStreamCount(): number {
+    return this.streamHub.activeStreamCount();
+  }
+
+  private startContextPolling(): void {
+    const interval = Math.max(10, this.options.streamPollIntervalMs ?? 100);
+    // Prime the context watermark so a late subscriber does NOT receive the
+    // whole backlog unless it explicitly asked for `after_seq`.
+    void this.primeContextWatermark();
+    this.contextPollTimer = setInterval(() => {
+      void this.pollContextEvents();
+    }, interval);
+    this.contextPollTimer.unref?.();
+  }
+
+  private async primeContextWatermark(): Promise<void> {
+    try {
+      if (this.contextd && typeof this.contextd.pullEvents === "function") {
+        // Use the gateway's own event store head from gateway.health.
+        const health = (await this.contextd.gatewayHealth()) as { last_seq?: number };
+        if (typeof health.last_seq === "number" && health.last_seq > this.lastPumpedContextSeq) {
+          this.lastPumpedContextSeq = health.last_seq;
+        }
+      }
+    } catch {
+      /* contextd may not be reachable yet; polling retries */
+    }
+  }
+
+  private async pollContextEvents(): Promise<void> {
+    if (this.contextPollInFlight || this.closing) return;
+    this.contextPollInFlight = true;
+    try {
+      let events: Array<{
+        seq: number;
+        event_id: string;
+        source_id: string;
+        driver_id: string;
+        type: string;
+        timestamp_ms: number;
+        payload: Record<string, unknown>;
+      }> = [];
+      try {
+        events = await this.contextd.pullEvents({ after_cursor: String(this.lastPumpedContextSeq), limit: 200 });
+      } catch {
+        return; // transient upstream failure; retry next tick
+      }
+      // Handle paging if there are more than 200 events.
+      for (const ev of events) {
+        if (ev.seq <= this.lastPumpedContextSeq) continue;
+        this.lastPumpedContextSeq = ev.seq;
+        this.streamHub.publishContextEvent(ev);
+      }
+      if (events.length >= 200) {
+        // Drain again on the next tick; keep cursor advanced.
+      }
+    } finally {
+      this.contextPollInFlight = false;
+    }
+  }
+
+  // =========================================================================
+  // Routing
+  // =========================================================================
+
+  private route(method: string, pattern: string, handler: Handler, isPublic = false): void {
+    this.routes.push({ ...compileRoute(method, pattern, isPublic), handler });
+  }
+
+  private registerRoutes(): void {
+    // ---- Public / health -------------------------------------------------
+    this.route("GET", "/api/v1/health", (ctx, principal) => this.handleHealth(ctx, principal), true);
+    this.route("GET", "/api/v1/auth/session", (ctx, principal) => this.handleSession(ctx, principal), true);
+    this.route("POST", "/api/v1/auth/web/login", (ctx) => this.handleWebLogin(ctx), true);
+    this.route("POST", "/api/v1/auth/web/logout", (ctx) => this.handleWebLogout(ctx), true);
+    this.route("POST", "/api/v1/auth/pair/exchange", (ctx) => this.handlePairExchange(ctx), true);
+    this.route("POST", "/api/v1/auth/token/refresh", (ctx) => this.handleTokenRefresh(ctx), true);
+    this.route("POST", "/api/v1/auth/token/revoke", (ctx) => this.handleTokenRevoke(ctx), true);
+
+    // ---- Auth management (action:policy) --------------------------------
+    this.route("POST", "/api/v1/auth/keys", (ctx, p) => this.handleCreateKey(ctx, p));
+    this.route("GET", "/api/v1/auth/keys", (ctx, p) => this.handleListKeys(ctx, p));
+    this.route("DELETE", "/api/v1/auth/keys/:id", (ctx, p) => this.handleRevokeKey(ctx, p));
+    this.route("POST", "/api/v1/auth/pair/create", (ctx, p) => this.handleCreatePairingCode(ctx, p));
+
+    // ---- Context read (context:read) ------------------------------------
+    this.route("GET", "/api/v1/sources", (ctx, p) => this.handleSources(ctx, p));
+    this.route("GET", "/api/v1/plugins", (ctx, p) => this.handlePlugins(ctx, p));
+    this.route("GET", "/api/v1/conversations", (ctx, p) => this.handleConversations(ctx, p));
+    this.route("GET", "/api/v1/conversations/:urn/messages", (ctx, p) => this.handleMessages(ctx, p));
+    this.route("GET", "/api/v1/actors/search", (ctx, p) => this.handleActorsSearch(ctx, p));
+    this.route("GET", "/api/v1/graph", (ctx, p) => this.handleGraph(ctx, p));
+
+    // ---- Memory ----------------------------------------------------------
+    this.route("GET", "/api/v1/memories", (ctx, p) => this.handleListMemories(ctx, p));
+    this.route("POST", "/api/v1/memories", (ctx, p) => this.handleCreateMemory(ctx, p));
+
+    // ---- Approvals / actions ---------------------------------------------
+    this.route("GET", "/api/v1/approvals", (ctx, p) => this.handleListApprovals(ctx, p));
+    this.route("GET", "/api/v1/approvals/:id", (ctx, p) => this.handleGetApproval(ctx, p));
+    this.route("POST", "/api/v1/approvals/:id/approve", (ctx, p) => this.handleApprove(ctx, p));
+    this.route("POST", "/api/v1/approvals/:id/reject", (ctx, p) => this.handleReject(ctx, p));
+    this.route("GET", "/api/v1/actions", (ctx, p) => this.handleListActions(ctx, p));
+    this.route("POST", "/api/v1/actions/request", (ctx, p) => this.handleActionRequest(ctx, p));
+
+    // ---- Scheduler -------------------------------------------------------
+    this.route("GET", "/api/v1/scheduler/jobs", (ctx, p) => this.handleListJobs(ctx, p));
+    this.route("POST", "/api/v1/scheduler/jobs", (ctx, p) => this.handleCreateJob(ctx, p));
+    this.route("GET", "/api/v1/scheduler/jobs/:id", (ctx, p) => this.handleGetJob(ctx, p));
+    this.route("PATCH", "/api/v1/scheduler/jobs/:id", (ctx, p) => this.handleUpdateJob(ctx, p));
+    this.route("DELETE", "/api/v1/scheduler/jobs/:id", (ctx, p) => this.handleDeleteJob(ctx, p));
+    this.route("POST", "/api/v1/scheduler/jobs/:id/trigger", (ctx, p) => this.handleTriggerJob(ctx, p));
+    this.route("GET", "/api/v1/scheduler/history", (ctx, p) => this.handleSchedulerHistory(ctx, p));
+    this.route("POST", "/api/v1/curator/flush", (ctx, p) => this.handleCuratorFlush(ctx, p));
+
+    // ---- Webhooks --------------------------------------------------------
+    this.route("GET", "/api/v1/webhooks", (ctx, p) => this.handleListWebhooks(ctx, p));
+    this.route("POST", "/api/v1/webhooks", (ctx, p) => this.handleCreateWebhook(ctx, p));
+    this.route("GET", "/api/v1/webhooks/:id", (ctx, p) => this.handleGetWebhook(ctx, p));
+    this.route("PATCH", "/api/v1/webhooks/:id", (ctx, p) => this.handleUpdateWebhook(ctx, p));
+    this.route("DELETE", "/api/v1/webhooks/:id", (ctx, p) => this.handleDeleteWebhook(ctx, p));
+    this.route("GET", "/api/v1/webhooks/deliveries", (ctx, p) => this.handleListWebhookDeliveries(ctx, p));
+
+    // ---- Agents ----------------------------------------------------------
+    this.route("GET", "/api/v1/agents", (ctx, p) => this.handleListAgents(ctx, p));
+    this.route("POST", "/api/v1/agents/run", (ctx, p) => this.handleRunAgent(ctx, p));
+    this.route("GET", "/api/v1/agents/runs", (ctx, p) => this.handleListAgentRuns(ctx, p));
+  }
+
+  // =========================================================================
+  // Request pipeline
+  // =========================================================================
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    } catch {
+      this.sendError(res, ApiError.invalidRequest("malformed url"));
+      return;
+    }
+    const method = (req.method ?? "GET").toUpperCase();
+    const pathname = url.pathname;
+
+    try {
+      // CORS preflight (not needed for same-origin, but simple + safe).
+      if (method === "OPTIONS" && pathname.startsWith("/api/")) {
+        const origin = getHeader(req, "origin");
+        const headers: Record<string, string> = {
+          "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+          "Access-Control-Allow-Headers": "Authorization,Content-Type,X-CSRF-Token,X-API-Key,Last-Event-ID",
+          "Access-Control-Max-Age": "600",
+          Vary: "Origin",
+        };
+        if (origin && this.auth.isAllowedOrigin(req, origin)) headers["Access-Control-Allow-Origin"] = origin;
+        res.writeHead(204, headers);
+        res.end();
+        return;
+      }
+
+      if (pathname === "/api/v1/stream" && method === "GET") {
+        await this.handleStreamSse(req, res, url);
+        return;
+      }
+
+      // Match API route.
+      if (pathname.startsWith("/api/")) {
+        const match = matchRoute(this.routes, method, pathname);
+        if (!match) {
+          // Distinguish 404 vs 405.
+          const anyMethod = this.routes.some((r) => r.regex.test(pathname));
+          if (anyMethod) throw new ApiError(405, GATEWAY_ERROR_CODES.invalidRequest, "method not allowed");
+          throw ApiError.notFound("route not found");
+        }
+        const { route, params } = match;
+        let principal: Principal | null = null;
+        // Authentication: Bearer (mobile / API key) or Web cookie (+ CSRF on
+        // mutating methods). NEVER query-string tokens.
+        if (!route.public) {
+          principal = this.auth.authenticate(req);
+          if (principal) {
+            // Attach origin check for browser-originated mutating requests too.
+            if (principal.client_type === "web" && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+              // already validated in authenticate(); nothing more.
+            }
+          }
+        } else {
+          // Public routes may still carry a session (e.g. /health with context:read).
+          try {
+            principal = this.auth.authenticate(req);
+          } catch {
+            // A failing CSRF on a public route should not block public access;
+            // treat as anonymous.
+            principal = null;
+          }
+        }
+        const ctx: HttpContext = { req, res, url, method, params, query: url.searchParams };
+        await route.handler(ctx, principal);
+        return;
+      }
+
+      // Static hosting hook (Phase 5 apps/web).
+      if (this.staticDir && (method === "GET" || method === "HEAD")) {
+        if (serveStatic(this.staticDir, req, res, pathname, req.url ?? pathname)) return;
+      }
+
+      throw ApiError.notFound("not found");
+    } catch (err) {
+      this.sendError(res, err);
+    }
+  }
+
+  private sendError(res: ServerResponse, err: unknown): void {
+    const { status, body } = toEnvelopeError(err);
+    sendJson(res, status, body);
+  }
+
+  // =========================================================================
+  // Auth endpoints
+  // =========================================================================
+
+  private handleHealth(ctx: HttpContext, principal: Principal | null): void {
+    // Public minimal health (no sensitive details).
+    if (!principal) {
+      sendSuccess(ctx.res, { status: "ok" });
+      return;
+    }
+    // Authenticated but requires context:read for the full plugin health view.
+    if (principal.scopes.includes("context:read")) {
+      void this.sendFullHealth(ctx);
+      return;
+    }
+    sendSuccess(ctx.res, { status: "ok" });
+  }
+
+  private async sendFullHealth(ctx: HttpContext): Promise<void> {
+    try {
+      const [health, plugins] = await Promise.all([
+        this.contextd.gatewayHealth(),
+        this.contextd.listPlugins(),
+      ]);
+      sendSuccess(ctx.res, {
+        status: "ok",
+        server_ts_ms: health.server_ts_ms ?? this.now(),
+        last_seq: health.last_seq ?? 0,
+        sources: health.sources ?? 0,
+        plugins: health.plugins ?? plugins.items.length,
+        plugin_items: plugins.items.map((p) => ({
+          id: (p.manifest as { id?: string }).id ?? "unknown",
+          running: p.running,
+          health: p.health,
+        })),
+        active_streams: this.streamHub.activeStreamCount(),
+      });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private handleSession(ctx: HttpContext, principal: Principal | null): void {
+    if (!principal) throw ApiError.unauthorized();
+    const data: Record<string, unknown> = {
+      client_type: principal.client_type,
+      scopes: principal.scopes,
+      ...(principal.expires_at_ms !== undefined ? { expires_at_ms: principal.expires_at_ms } : {}),
+      ...(principal.session_id ? { session_id: principal.session_id } : {}),
+      ...(principal.device_id ? { device_id: principal.device_id } : {}),
+      ...(principal.key_id ? { key_id: principal.key_id } : {}),
+    };
+    if (principal.client_type === "web" && principal.session_id) {
+      // Mirror the session-bound CSRF token. It is not an authentication
+      // secret (useless without the HttpOnly cookie), so returning it to the
+      // already-authenticated web session is safe and keeps the token stable
+      // across page reloads.
+      const token = this.authStore.csrfTokenForSession(principal.session_id);
+      if (token) data.csrf_token = token;
+    }
+    sendSuccess(ctx.res, data);
+  }
+
+  private sessionTokenFromRequest(req: IncomingMessage): string | null {
+    const cookies = req.headers.cookie;
+    if (!cookies) return null;
+    for (const part of cookies.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const name = part.slice(0, idx).trim();
+      if (name === "op_session") return part.slice(idx + 1).trim();
+    }
+    return null;
+  }
+
+  private async handleWebLogin(ctx: HttpContext): Promise<void> {
+    if (this.options.disableWebLogin) throw ApiError.forbidden("web login is disabled");
+    const body = await readJsonObject(ctx.req);
+    // Optional shared passcode gate (constant-time comparison).
+    if (this.options.webLoginPasscode !== undefined) {
+      const provided = typeof body.passcode === "string" ? body.passcode : "";
+      if (!provided || !safeEqual(sha256Hex(provided), sha256Hex(this.options.webLoginPasscode))) {
+        throw ApiError.unauthorized("invalid passcode");
+      }
+    }
+    // Local workbench login: any request that arrives over loopback (or with a
+    // valid bootstrap secret when configured) can establish a session. The
+    // body may optionally carry `pairing_code` to log in with a mobile pairing
+    // code's scopes instead.
+    let scopes: readonly TokenScope[] = DEFAULT_USER_SCOPES;
+    if (typeof body.pairing_code === "string" && body.pairing_code.trim() !== "") {
+      const exchanged = this.authStore.exchangePairingCode(body.pairing_code.trim());
+      if (!exchanged) throw ApiError.unauthorized("invalid or expired pairing code");
+      scopes = exchanged.scopes;
+    }
+    const created = this.authStore.createWebSession(scopes);
+    const ttlMs = created.record.expires_at_ms - created.record.created_at_ms;
+    const cookie = this.auth.sessionCookie(ctx.req, created.sessionToken, Math.floor(ttlMs / 1000));
+    sendJson(
+      ctx.res,
+      200,
+      {
+        ok: true,
+        data: {
+          csrf_token: created.csrfToken,
+          expires_at_ms: created.record.expires_at_ms,
+          scopes: created.record.scopes,
+        },
+        meta: { server_ts_ms: this.now() },
+      },
+      { "Set-Cookie": cookie },
+    );
+    void body;
+  }
+
+  private async handleWebLogout(ctx: HttpContext): Promise<void> {
+    const sessionToken = this.sessionTokenFromRequest(ctx.req);
+    if (sessionToken) this.authStore.revokeWebSession(sessionToken);
+    sendJson(
+      ctx.res,
+      200,
+      { ok: true, data: { logged_out: true }, meta: { server_ts_ms: this.now() } },
+      { "Set-Cookie": this.auth.clearSessionCookie(ctx.req) },
+    );
+  }
+
+  private async handleCreatePairingCode(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const body = await readJsonObject(ctx.req);
+    const rawScopes = body.scopes;
+    let scopes: TokenScope[];
+    if (rawScopes === undefined) {
+      scopes = [...DEFAULT_USER_SCOPES];
+    } else {
+      if (!Array.isArray(rawScopes)) throw ApiError.invalidRequest("scopes must be an array");
+      const invalid = rawScopes.filter((s) => typeof s !== "string" || !(TOKEN_SCOPES as readonly string[]).includes(s));
+      if (invalid.length > 0) throw ApiError.invalidRequest("unknown scope in scopes");
+      scopes = dedupeScopes(rawScopes as TokenScope[]);
+      if (scopes.length === 0) throw ApiError.invalidRequest("scopes must contain at least one valid scope");
+    }
+    const label = typeof body.label === "string" ? body.label.slice(0, 64) : undefined;
+    const issued = this.authStore.createPairingCode(scopes, label);
+    sendSuccess(ctx.res, {
+      pair_id: issued.record.id,
+      pairing_code: issued.code,
+      expires_at_ms: issued.expires_at_ms,
+      scopes: issued.record.scopes,
+    });
+  }
+
+  private async handlePairExchange(ctx: HttpContext): Promise<void> {
+    const body = await readJsonObject(ctx.req);
+    const code = typeof body.pairing_code === "string" ? body.pairing_code : typeof body.code === "string" ? body.code : "";
+    if (!code) throw ApiError.invalidRequest("pairing_code is required");
+    const deviceId = typeof body.device_id === "string" ? body.device_id.slice(0, 128) : undefined;
+    const exchanged = this.authStore.exchangePairingCode(code, deviceId);
+    if (!exchanged) throw ApiError.unauthorized("invalid or expired pairing code");
+    sendSuccess(ctx.res, {
+      access_token: exchanged.access_token,
+      refresh_token: exchanged.refresh_token,
+      access_expires_at_ms: exchanged.access_expires_at_ms,
+      refresh_expires_at_ms: exchanged.refresh_expires_at_ms,
+      scopes: exchanged.scopes,
+      device_id: exchanged.device_id,
+    });
+  }
+
+  private async handleTokenRefresh(ctx: HttpContext): Promise<void> {
+    const body = await readJsonObject(ctx.req);
+    const refresh = typeof body.refresh_token === "string" ? body.refresh_token : "";
+    if (!refresh) throw ApiError.invalidRequest("refresh_token is required");
+    const rotated = this.authStore.rotateRefreshToken(refresh);
+    if (!rotated) throw ApiError.unauthorized("invalid or revoked refresh token");
+    sendSuccess(ctx.res, {
+      access_token: rotated.access_token,
+      refresh_token: rotated.refresh_token,
+      access_expires_at_ms: rotated.access_expires_at_ms,
+      refresh_expires_at_ms: rotated.refresh_expires_at_ms,
+      scopes: rotated.scopes,
+      device_id: rotated.device_id,
+    });
+  }
+
+  private async handleTokenRevoke(ctx: HttpContext): Promise<void> {
+    const body = await readJsonObject(ctx.req);
+    const token = typeof body.refresh_token === "string" ? body.refresh_token : typeof body.token === "string" ? body.token : typeof body.access_token === "string" ? body.access_token : "";
+    if (!token) throw ApiError.invalidRequest("refresh_token is required");
+    // Bearer-protected OR session-protected: revoking requires authentication
+    // unless it is the token owner presenting their own token.
+    const principal = this.auth.authenticate(ctx.req);
+    if (principal) {
+      // Authenticated callers can revoke any of their own tokens; admin can revoke all.
+    }
+    const revoked = this.authStore.revokeMobileSession(token);
+    if (!revoked && !principal) throw ApiError.unauthorized("invalid token");
+    sendSuccess(ctx.res, { revoked });
+  }
+
+  private async handleCreateKey(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const body = await readJsonObject(ctx.req);
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 128) : undefined;
+    if (!name) throw ApiError.invalidRequest("name is required");
+    const rawScopes = body.scopes;
+    if (!Array.isArray(rawScopes) || rawScopes.length === 0) {
+      throw ApiError.invalidRequest("scopes must be a non-empty array");
+    }
+    const invalid = rawScopes.filter((s) => typeof s !== "string" || !(TOKEN_SCOPES as readonly string[]).includes(s));
+    if (invalid.length > 0) throw ApiError.invalidRequest("unknown scope in scopes");
+    const scopes = dedupeScopes(rawScopes as TokenScope[]);
+    if (scopes.length === 0) throw ApiError.invalidRequest("scopes must contain at least one valid scope");
+    const created = this.authStore.createApiKey(name, scopes);
+    // Return the plaintext key ONCE. Only the hash is persisted.
+    sendSuccess(ctx.res, {
+      id: created.record.id,
+      name: created.record.name,
+      key: created.key,
+      prefix: created.record.prefix,
+      scopes: created.record.scopes,
+      created_at_ms: created.record.created_at_ms,
+    });
+  }
+
+  private handleListKeys(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const items = this.authStore.listApiKeys().map((k) => ({
+      id: k.id,
+      name: k.name,
+      prefix: k.prefix,
+      scopes: k.scopes,
+      created_at_ms: k.created_at_ms,
+      revoked_at_ms: k.revoked_at_ms,
+    }));
+    sendSuccess(ctx.res, { items });
+  }
+
+  private handleRevokeKey(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const id = ctx.params.id!;
+    const revoked = this.authStore.revokeApiKey(id);
+    if (!revoked) throw ApiError.notFound("api key not found");
+    sendSuccess(ctx.res, { id, revoked: true });
+  }
+
+  // =========================================================================
+  // Context read endpoints
+  // =========================================================================
+
+  private async handleSources(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    try {
+      const result = await this.contextd.listSources();
+      sendSuccess(ctx.res, { items: result.items ?? [] });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handlePlugins(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    try {
+      const result = await this.contextd.listPlugins();
+      sendSuccess(ctx.res, {
+        items: (result.items ?? []).map((p) => ({
+          id: (p.manifest as { id?: string }).id ?? "unknown",
+          manifest: p.manifest,
+          running: p.running,
+          health: p.health,
+          state: (p.health as { status?: string } | undefined)?.status ?? (p.running ? "ok" : "starting"),
+        })),
+      });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleConversations(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    try {
+      const page = await this.contextd.listConversations({
+        ...(qs(ctx.query, "source_id") ? { source_id: qs(ctx.query, "source_id")! } : {}),
+        ...(qs(ctx.query, "query") ? { query: qs(ctx.query, "query")! } : {}),
+        ...(qs(ctx.query, "kind") ? { kind: qs(ctx.query, "kind")! } : {}),
+        ...(qs(ctx.query, "cursor") ? { cursor: qs(ctx.query, "cursor")! } : {}),
+        ...(qsInt(ctx.query, "limit", { min: 1, max: 500 }) !== undefined ? { limit: qsInt(ctx.query, "limit")! } : {}),
+      });
+      sendSuccess(ctx.res, { items: page.items, has_more: page.has_more }, { next_cursor: page.next_cursor ?? null });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleMessages(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    const urn = ctx.params.urn!;
+    try {
+      const page = await this.contextd.listMessages({
+        conversation_id: urn,
+        ...(qs(ctx.query, "source_id") ? { source_id: qs(ctx.query, "source_id")! } : {}),
+        ...(qs(ctx.query, "before_cursor") ? { before_cursor: qs(ctx.query, "before_cursor")! } : {}),
+        ...(qs(ctx.query, "after_cursor") ? { after_cursor: qs(ctx.query, "after_cursor")! } : {}),
+        ...(qsInt(ctx.query, "limit", { min: 1, max: 500 }) !== undefined ? { limit: qsInt(ctx.query, "limit")! } : {}),
+      });
+      sendSuccess(ctx.res, { items: page.items, has_more: page.has_more }, { next_cursor: page.next_cursor ?? null });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleActorsSearch(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    const query = qs(ctx.query, "query") ?? "";
+    if (!query) throw ApiError.invalidRequest("query is required");
+    try {
+      const result = await this.contextd.searchActors({
+        query,
+        ...(qs(ctx.query, "source_id") ? { source_id: qs(ctx.query, "source_id")! } : {}),
+        ...(qsInt(ctx.query, "limit", { min: 1, max: 200 }) !== undefined ? { limit: qsInt(ctx.query, "limit")! } : {}),
+      });
+      sendSuccess(ctx.res, { items: result.items ?? [] });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private handleGraph(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const graph = this.orchestrator?.curator.getGraph() ?? { nodes: [], edges: [], updatedAtMs: 0 };
+    sendSuccess(ctx.res, graph);
+  }
+
+  // =========================================================================
+  // Memory endpoints
+  // =========================================================================
+
+  private async handleListMemories(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["memory:read"]]);
+    try {
+      const page = await this.contextd.queryMemory({
+        ...(qs(ctx.query, "query") ? { query: qs(ctx.query, "query")! } : {}),
+        ...(qs(ctx.query, "kinds") ? { kinds: qs(ctx.query, "kinds")!.split(",").filter(Boolean) } : {}),
+        ...(qs(ctx.query, "cursor") ? { cursor: qs(ctx.query, "cursor")! } : {}),
+        ...(qsInt(ctx.query, "limit", { min: 1, max: 500 }) !== undefined ? { limit: qsInt(ctx.query, "limit")! } : {}),
+      });
+      sendSuccess(ctx.res, { items: page.items, has_more: page.has_more }, { next_cursor: page.next_cursor ?? null });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleCreateMemory(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["memory:write"]]);
+    const body = await readJsonObject(ctx.req);
+    const raw = (body.item && typeof body.item === "object" ? body.item : body) as Record<string, unknown>;
+    // Validate via the protocol schema; reject malformed items with 400.
+    let item: ContextItem;
+    try {
+      // Lazy import avoids a top-level zod dependency in this module path.
+      const { ContextItemSchema } = await import("@one-persona/protocol");
+      item = ContextItemSchema.parse(raw) as ContextItem;
+    } catch {
+      throw ApiError.invalidRequest("invalid memory item");
+    }
+    try {
+      const result = await this.contextd.upsertMemory(item);
+      sendSuccess(ctx.res, result);
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  // =========================================================================
+  // Approvals / actions
+  // =========================================================================
+
+  private async handleListApprovals(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read", "action:propose", "action:approve"], ["action:approve"], ["action:propose"]]);
+    const state = qs(ctx.query, "state");
+    try {
+      const result = await this.contextd.listApprovals(state ? ({ state } as never) : {});
+      sendSuccess(ctx.res, { items: result.items });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleGetApproval(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read", "action:propose", "action:approve"], ["action:approve"], ["action:propose"]]);
+    const id = ctx.params.id!;
+    try {
+      const result = await this.contextd.listApprovals({});
+      const found = result.items.find((a) => a.id === id);
+      if (!found) throw ApiError.notFound("approval not found");
+      sendSuccess(ctx.res, found);
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleApprove(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    const p = requireScopes(principal, [["action:approve"]]);
+    const id = ctx.params.id!;
+    try {
+      const result = await this.contextd.approveAction({ approval_id: id, actor: actorFor(p) });
+      this.emitApprovalBusEvent("approval.approved", { approval_id: id, actor: actorFor(p), outcome: result.outcome });
+      sendSuccess(ctx.res, result);
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleReject(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    const p = requireScopes(principal, [["action:approve"]]);
+    const id = ctx.params.id!;
+    try {
+      const result = await this.contextd.rejectAction({ approval_id: id, actor: actorFor(p) });
+      this.emitApprovalBusEvent("approval.rejected", { approval_id: id, actor: actorFor(p), outcome: result.outcome });
+      sendSuccess(ctx.res, result);
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleListActions(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read", "action:propose", "action:approve"], ["action:approve"], ["action:propose"]]);
+    try {
+      const result = await this.contextd.listActions({
+        ...(qs(ctx.query, "source_id") ? { source_id: qs(ctx.query, "source_id")! } : {}),
+      });
+      sendSuccess(ctx.res, result);
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private async handleActionRequest(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    const p = requireScopes(principal, [["action:propose"]]);
+    const body = await readJsonObject(ctx.req);
+    const sourceId = typeof body.source_id === "string" ? body.source_id : "";
+    const action = typeof body.action === "string" ? body.action : "";
+    const idempotencyKey = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
+    if (!sourceId || !action || !idempotencyKey) {
+      throw ApiError.invalidRequest("source_id, action, idempotency_key are required");
+    }
+    const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
+    try {
+      const result: ActionResult = await this.contextd.requestAction({
+        source_id: sourceId,
+        action,
+        args,
+        idempotency_key: idempotencyKey,
+        requested_by: typeof body.requested_by === "string" && body.requested_by ? body.requested_by : actorFor(p),
+        ...(typeof body.approval_id === "string" ? { approval_id: body.approval_id } : {}),
+      });
+      this.emitApprovalBusEvent("approval.requested", {
+        source_id: sourceId,
+        action,
+        outcome: result.outcome,
+        approval_id: result.approval_id,
+        state: result.state,
+      });
+      sendSuccess(ctx.res, result);
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+  }
+
+  private emitApprovalBusEvent(type: string, payload: Record<string, unknown>): void {
+    try {
+      this.orchestrator?.bus.emit(type, "approval", payload);
+    } catch {
+      /* bus emission is best-effort */
+    }
+  }
+
+  // =========================================================================
+  // Scheduler / curator
+  // =========================================================================
+
+  private requireOrchestrator(): Orchestrator {
+    if (!this.orchestrator) throw ApiError.notFound("orchestration is not mounted");
+    return this.orchestrator;
+  }
+
+  private handleListJobs(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    sendSuccess(ctx.res, { items: orch.scheduler.listJobs() });
+  }
+
+  private async handleCreateJob(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    try {
+      const job = orch.scheduler.addJob({
+        id: typeof body.id === "string" && body.id ? body.id : `job_${randomBytes(4).toString("hex")}`,
+        ...(typeof body.name === "string" ? { name: body.name } : {}),
+        schedule: (body.schedule ?? {}) as ({ intervalMs?: number; cron?: string }),
+        action: (typeof body.action === "string" ? body.action : "curator_flush") as never,
+        ...(body.params && typeof body.params === "object" ? { params: body.params as Record<string, unknown> } : {}),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      });
+      sendSuccess(ctx.res, job, { status: 201 });
+    } catch (err) {
+      throw ApiError.invalidRequest((err as Error).message);
+    }
+  }
+
+  private handleGetJob(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const job = orch.scheduler.getJob(ctx.params.id!);
+    if (!job) throw ApiError.notFound("job not found");
+    sendSuccess(ctx.res, job);
+  }
+
+  private async handleUpdateJob(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    try {
+      const job = orch.scheduler.updateJob(ctx.params.id!, {
+        ...(typeof body.name === "string" ? { name: body.name } : {}),
+        ...(body.schedule ? { schedule: body.schedule as { intervalMs?: number; cron?: string } } : {}),
+        ...(typeof body.action === "string" ? { action: body.action as never } : {}),
+        ...(body.params && typeof body.params === "object" ? { params: body.params as Record<string, unknown> } : {}),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      });
+      sendSuccess(ctx.res, job);
+    } catch (err) {
+      throw ApiError.notFound((err as Error).message);
+    }
+  }
+
+  private handleDeleteJob(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const removed = orch.scheduler.removeJob(ctx.params.id!);
+    if (!removed) throw ApiError.notFound("job not found");
+    sendSuccess(ctx.res, { id: ctx.params.id!, removed: true });
+  }
+
+  private async handleTriggerJob(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    try {
+      const record = await orch.scheduler.triggerNow(ctx.params.id!);
+      sendSuccess(ctx.res, record);
+    } catch (err) {
+      throw ApiError.notFound((err as Error).message);
+    }
+  }
+
+  private handleSchedulerHistory(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const jobId = qs(ctx.query, "job_id");
+    sendSuccess(ctx.res, { items: orch.scheduler.getHistory(jobId) });
+  }
+
+  private async handleCuratorFlush(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const summary = await orch.flushCurator();
+    sendSuccess(ctx.res, { summary });
+  }
+
+  // =========================================================================
+  // Webhooks
+  // =========================================================================
+
+  private redactSubscription(sub: Record<string, unknown>): Record<string, unknown> {
+    const { secret: _secret, ...rest } = sub;
+    return rest;
+  }
+
+  private handleListWebhooks(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const items = orch.webhooks.listSubscriptions().map((s) => this.redactSubscription(s as unknown as Record<string, unknown>));
+    sendSuccess(ctx.res, { items });
+  }
+
+  private async handleCreateWebhook(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const url = typeof body.url === "string" ? body.url : "";
+    if (!url) throw ApiError.invalidRequest("url is required");
+    try {
+      const sub = orch.webhooks.addSubscription({
+        ...(typeof body.id === "string" && body.id ? { id: body.id } : {}),
+        url,
+        secret: typeof body.secret === "string" ? body.secret : randomToken("whsec_", 24),
+        ...(Array.isArray(body.eventTypes) ? { eventTypes: body.eventTypes as string[] } : {}),
+        ...(Array.isArray(body.sourceIds) ? { sourceIds: body.sourceIds as string[] } : {}),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      });
+      // NEVER return the plaintext secret after creation.
+      sendSuccess(ctx.res, this.redactSubscription(sub as unknown as Record<string, unknown>), { status: 201 });
+    } catch (err) {
+      throw ApiError.invalidRequest((err as Error).message);
+    }
+  }
+
+  private handleGetWebhook(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const sub = orch.webhooks.getSubscription(ctx.params.id!, { includeSecrets: false });
+    if (!sub) throw ApiError.notFound("webhook not found");
+    sendSuccess(ctx.res, this.redactSubscription(sub as unknown as Record<string, unknown>));
+  }
+
+  private async handleUpdateWebhook(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    try {
+      const sub = orch.webhooks.updateSubscription(ctx.params.id!, {
+        ...(typeof body.url === "string" ? { url: body.url } : {}),
+        ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+        ...(Array.isArray(body.eventTypes) ? { eventTypes: body.eventTypes as string[] } : {}),
+        ...(Array.isArray(body.sourceIds) ? { sourceIds: body.sourceIds as string[] } : {}),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      });
+      sendSuccess(ctx.res, this.redactSubscription(sub as unknown as Record<string, unknown>));
+    } catch (err) {
+      throw ApiError.invalidRequest((err as Error).message);
+    }
+  }
+
+  private handleDeleteWebhook(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const removed = orch.webhooks.removeSubscription(ctx.params.id!);
+    if (!removed) throw ApiError.notFound("webhook not found");
+    sendSuccess(ctx.res, { id: ctx.params.id!, removed: true });
+  }
+
+  private handleListWebhookDeliveries(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const items = orch.webhooks.listDeliveries({
+      ...(qs(ctx.query, "subscription_id") ? { subscriptionId: qs(ctx.query, "subscription_id")! } : {}),
+    });
+    sendSuccess(ctx.res, { items });
+  }
+
+  // =========================================================================
+  // Agents
+  // =========================================================================
+
+  private handleListAgents(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const adapters = orch.agentPool.listAdapters();
+    sendSuccess(ctx.res, {
+      items: adapters,
+      runs: orch.agentPool.listRuns().map((r) => ({
+        runId: r.runId,
+        agentId: r.agentId,
+        status: r.status,
+        createdAtMs: r.createdAtMs,
+        finishedAtMs: r.finishedAtMs,
+      })),
+      stats: orch.agentPool.stats(),
+    });
+  }
+
+  private async handleListAgentRuns(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    sendSuccess(ctx.res, { items: orch.agentPool.listRuns() });
+  }
+
+  private async handleRunAgent(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["action:propose"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const prompt = typeof body.prompt === "string" ? body.prompt : "";
+    if (!prompt) throw ApiError.invalidRequest("prompt is required");
+    const agentId = typeof body.agent === "string" ? body.agent : typeof body.agent_id === "string" ? body.agent_id : "llm-api";
+    const timeoutMs = typeof body.timeout_ms === "number" ? body.timeout_ms : undefined;
+    try {
+      const result = await orch.agentPool.run(agentId, { prompt, ...(typeof body.system === "string" ? { system: body.system } : {}) }, {
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
+      sendSuccess(ctx.res, result);
+    } catch (err) {
+      // Agent failures are surfaced as a gateway error without raw stderr.
+      throw ApiError.invalidRequest("agent run failed");
+    }
+  }
+
+  // =========================================================================
+  // Stream handlers
+  // =========================================================================
+
+  private async handleStreamSse(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    try {
+      const principal = this.auth.authenticate(req);
+      if (!principal || !principal.scopes.includes("context:read")) {
+        if (!principal) throw ApiError.unauthorized();
+        throw ApiError.forbidden("insufficient scope");
+      }
+      let subscription;
+      try {
+        subscription = parseStreamSubscription(url.searchParams);
+      } catch (err) {
+        throw ApiError.invalidRequest((err as Error).message);
+      }
+      let afterSeq: number | undefined;
+      try {
+        afterSeq = resolveAfterSeq(url.searchParams, req);
+      } catch (err) {
+        throw ApiError.invalidRequest((err as Error).message);
+      }
+      // Make sure we have the latest context events in the ring before replay.
+      await this.pollContextEvents();
+      this.streamHub.addSseClient(req, res, subscription, afterSeq);
+    } catch (err) {
+      this.sendError(res, err);
+    }
+  }
+
+  private handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    // Only `/api/v1/stream` supports upgrades.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (url.pathname !== "/api/v1/stream") {
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
+    if (req.method !== "GET") {
+      rejectUpgrade(socket, 405, "Method Not Allowed");
+      return;
+    }
+    // Authenticate BEFORE upgrading: 401/403 before the WS handshake completes.
+    let principal: Principal | null = null;
+    try {
+      principal = this.auth.authenticate(req);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        rejectUpgrade(socket, err.status, err.code);
+        return;
+      }
+      rejectUpgrade(socket, 401, "unauthorized");
+      return;
+    }
+    if (!principal) {
+      rejectUpgrade(socket, 401, "unauthorized");
+      return;
+    }
+    if (!principal.scopes.includes("context:read")) {
+      rejectUpgrade(socket, 403, "forbidden");
+      return;
+    }
+    let subscription;
+    try {
+      subscription = parseStreamSubscription(url.searchParams);
+    } catch (err) {
+      rejectUpgrade(socket, 400, "invalid_request");
+      return;
+    }
+    let afterSeq: number | undefined;
+    try {
+      afterSeq = resolveAfterSeq(url.searchParams, req);
+    } catch {
+      rejectUpgrade(socket, 400, "invalid_request");
+      return;
+    }
+    const ws = acceptWebSocket(req, socket, head, { maxMessageBytes: MAX_WS_MESSAGE_BYTES, path: url.pathname + url.search });
+    if (!ws) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    this.wsConnections.add(ws);
+    void this.pollContextEvents().finally(() => {
+      if (ws.closed) return;
+      this.streamHub.addWsClient(socket, subscription, afterSeq, {
+        send: (data) => ws.send(data),
+        close: (code, reason) => ws.close(code, reason),
+      });
+    });
+    socket.once("close", () => {
+      this.wsConnections.delete(ws);
+    });
+  }
+}
+
+function actorFor(principal: Principal): string {
+  switch (principal.client_type) {
+    case "web":
+      return `web:${principal.session_id ?? principal.id}`;
+    case "mobile":
+      return `mobile:${principal.device_id ?? principal.id}`;
+    case "api_key":
+      return `api_key:${principal.key_id ?? principal.id}`;
+    default:
+      return "anonymous";
+  }
+}
+
+function rejectUpgrade(socket: Socket, status: number, message: string): void {
+  const reason = status === 401 ? "Unauthorized" : status === 403 ? "Forbidden" : status === 404 ? "Not Found" : status === 405 ? "Method Not Allowed" : status === 400 ? "Bad Request" : "Error";
+  const body = JSON.stringify({ ok: false, error: { code: message, message } });
+  try {
+    socket.write(
+      `HTTP/1.1 ${status} ${reason}\r\n` +
+        "Content-Type: application/json; charset=utf-8\r\n" +
+        `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+        "Connection: close\r\n" +
+        "\r\n" +
+        body,
+    );
+  } catch {
+    /* ignore */
+  }
+  socket.destroy();
+}
+
+export { ApiError };

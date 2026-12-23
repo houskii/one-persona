@@ -8,6 +8,53 @@ importers:
 
   .: {}
 
+  apps/cli:
+    dependencies:
+      '@one-persona/interaction-gateway':
+        specifier: workspace:*
+        version: link:../../packages/interaction-gateway
+      '@one-persona/orchestration':
+        specifier: workspace:*
+        version: link:../../packages/orchestration
+      '@one-persona/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+      '@one-persona/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^7.1.2
+        version: 7.1.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@22.20.8)(vite@8.4.5(@types/node@22.20.8))
+
+  packages/interaction-gateway:
+    dependencies:
+      '@one-persona/orchestration':
+        specifier: workspace:*
+        version: link:../orchestration
+      '@one-persona/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+      '@one-persona/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      typescript:
+        specifier: ^7.1.2
+        version: 7.1.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@22.20.8)(vite@8.4.5(@types/node@22.20.8))
+
   packages/orchestration:
     dependencies:
       '@one-persona/plugin-sdk':

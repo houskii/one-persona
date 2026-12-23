@@ -1,0 +1,27 @@
+{
+  "name": "@one-persona/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One Persona v2 unified CLI: op-contextd / op-server lifecycle, status, plugins, approvals, auth (pairing codes + scoped API keys).",
+  "type": "module",
+  "bin": {
+    "one-persona": "./bin/one-persona.js"
+  },
+  "files": ["dist", "bin"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@one-persona/interaction-gateway": "workspace:*",
+    "@one-persona/orchestration": "workspace:*",
+    "@one-persona/plugin-sdk": "workspace:*",
+    "@one-persona/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
