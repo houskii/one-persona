@@ -36,6 +36,8 @@ const HELP = `one-persona — One Persona v2 unified CLI
 Usage:
   one-persona contextd [--state-dir <dir>] [--socket <path>] [--config <path>]
   one-persona server [--host 127.0.0.1] [--port 8765] [--state-dir <dir>] [--socket <path>] [--static-dir <dir>]
+                     [--passcode <secret>] [--pairing-code]
+                     (web login requires --passcode or ONE_PERSONA_WEB_PASSCODE; when unset a one-time pairing code is printed)
   one-persona status [--socket <path>] [--server-url <url>]
   one-persona plugins list [--socket <path>]
   one-persona approve list [--server-url <url>] [--state <state>]
@@ -200,6 +202,12 @@ async function cmdServer(args: { rest: string[]; flags: Record<string, string | 
   const socketPath = flagString(flags, "socket", defaultSocketPath()) ?? defaultSocketPath();
   const staticDir = flagString(flags, "static-dir");
   const noOrchestrator = flagBool(flags, "no-orchestrator");
+  // Web login credentials: NEVER passwordless by default. The shared passcode
+  // comes from --passcode or ONE_PERSONA_WEB_PASSCODE; when neither is set we
+  // mint a one-time pairing code the browser can use to log in once.
+  const passcode = flagString(flags, "passcode") || io.env.ONE_PERSONA_WEB_PASSCODE || undefined;
+  // Optional explicit loopback-only passwordless opt-in (never the default).
+  const allowPasswordlessLoopback = flagBool(flags, "allow-passwordless-loopback");
 
   const contextd = new ContextdClient({ socketPath, requestTimeoutMs: 10_000 });
   let orchestrator: Orchestrator | undefined;
@@ -221,11 +229,27 @@ async function cmdServer(args: { rest: string[]; flags: Record<string, string | 
     host,
     port,
     ...(staticDir ? { staticDir } : {}),
+    ...serverAuthOptions({ passcode: passcode ?? null, allowPasswordlessLoopback }),
   });
   const addr = await server.start();
   io.stdout(`op-server listening on ${addr.url}${staticDir ? ` (static: ${staticDir})` : ""}`);
   io.stdout(`state dir: ${stateDir}`);
   io.stdout(`contextd socket: ${socketPath}`);
+  if (passcode) {
+    io.stdout("web login: enabled (passcode configured)");
+  } else if (allowPasswordlessLoopback) {
+    io.stdout("web login: passwordless loopback login explicitly enabled");
+  } else {
+    // No passcode configured: print a one-time pairing code for the browser.
+    const issued = server.authStore.createPairingCode(
+      [...TOKEN_SCOPES],
+      "web bootstrap",
+    );
+    io.stdout(`web login passcode: not set (use --passcode or ONE_PERSONA_WEB_PASSCODE)`);
+    io.stdout(`one-time web pairing code: ${issued.code} (expires ${new Date(issued.expires_at_ms).toISOString()})`);
+    io.stdout(`log in with: curl -X POST ${addr.url}/api/v1/auth/web/login -H 'Content-Type: application/json' -d '{"pairing_code":"${issued.code}"}'`);
+    io.stdout("mint another code with: one-persona auth pair-create");
+  }
 
   return await new Promise<number>((resolve) => {
     let stopping = false;
@@ -248,6 +272,21 @@ async function cmdServer(args: { rest: string[]; flags: Record<string, string | 
     process.on("SIGINT", () => void shutdown("SIGINT"));
     process.on("SIGTERM", () => void shutdown("SIGTERM"));
   });
+}
+
+/**
+ * Web-login auth wiring for `cmdServer`, factored out so tests can assert the
+ * exact option mapping. NEVER enables passwordless login unless explicitly
+ * opted in: the passcode comes from `--passcode` / `ONE_PERSONA_WEB_PASSCODE`.
+ */
+export function serverAuthOptions(input: {
+  passcode: string | null;
+  allowPasswordlessLoopback?: boolean;
+}): { webLoginPasscode?: string; allowPasswordlessLoopbackLogin?: boolean } {
+  const out: { webLoginPasscode?: string; allowPasswordlessLoopbackLogin?: boolean } = {};
+  if (input.passcode && input.passcode.trim() !== "") out.webLoginPasscode = input.passcode;
+  if (input.allowPasswordlessLoopback === true) out.allowPasswordlessLoopbackLogin = true;
+  return out;
 }
 
 // ===========================================================================

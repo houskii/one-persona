@@ -255,6 +255,9 @@ export function makeMessage(sourceId: string, conversationNativeId: string, nati
   };
 }
 
+/** Shared passcode used by `startTestGateway` unless overridden. */
+export const TEST_WEB_PASSCODE = "test-workbench-passcode";
+
 export interface GatewayTestEnv {
   server: InteractionGatewayServer;
   fake: FakeContextd;
@@ -262,6 +265,8 @@ export interface GatewayTestEnv {
   host: string;
   port: number;
   stateDir: string;
+  /** Web-login passcode configured on this gateway (undefined when unset). */
+  passcode?: string;
   close(): Promise<void>;
 }
 
@@ -276,10 +281,18 @@ export async function startTestGateway(opts: {
   streamHeartbeatMs?: number;
   fake?: FakeContextd;
   orchestrator?: InteractionGatewayServer["orchestrator"];
+  /**
+   * Web login passcode. Defaults to `TEST_WEB_PASSCODE` so tests authenticate
+   * explicitly; pass `null` to start a gateway with NO passcode configured
+   * (login then requires a pairing code or explicit loopback opt-in).
+   */
+  passcode?: string | null;
+  allowPasswordlessLoopbackLogin?: boolean;
 } = {}): Promise<GatewayTestEnv> {
   const stateDir = opts.stateDir ?? mkdtempSync(join(tmpdir(), "gw-test-"));
   const ownsDir = opts.stateDir === undefined;
   const fake = opts.fake ?? new FakeContextd();
+  const passcode = opts.passcode === null ? undefined : (opts.passcode ?? TEST_WEB_PASSCODE);
   const server = new InteractionGatewayServer({
     contextd: fake as never,
     orchestrator: opts.orchestrator,
@@ -293,6 +306,8 @@ export async function startTestGateway(opts: {
     ...(opts.streamRingCapacity !== undefined ? { streamRingCapacity: opts.streamRingCapacity } : {}),
     ...(opts.streamPollIntervalMs !== undefined ? { streamPollIntervalMs: opts.streamPollIntervalMs } : {}),
     ...(opts.streamHeartbeatMs !== undefined ? { streamHeartbeatMs: opts.streamHeartbeatMs } : {}),
+    ...(passcode !== undefined ? { webLoginPasscode: passcode } : {}),
+    ...(opts.allowPasswordlessLoopbackLogin ? { allowPasswordlessLoopbackLogin: true } : {}),
     contextdTimeoutMs: 5_000,
   });
   const addr = await server.start();
@@ -303,6 +318,7 @@ export async function startTestGateway(opts: {
     host: addr.host,
     port: addr.port,
     stateDir,
+    ...(passcode !== undefined ? { passcode } : {}),
     async close() {
       await server.close();
       if (ownsDir) {
@@ -370,12 +386,19 @@ export function sessionCookieFrom(res: FetchLikeResult): string {
   throw new Error("no op_session cookie in response");
 }
 
-/** Web login helper: returns cookie + csrf token. */
-export async function webLogin(baseUrl: string): Promise<{ cookie: string; csrf: string; expiresAtMs: number; scopes: string[] }> {
-  const res = await apiFetch(baseUrl, "/api/v1/auth/web/login", { method: "POST", body: {} });
+/**
+ * Web login helper: returns cookie + csrf token. Sends the shared test
+ * passcode unless a `pairing_code` is supplied.
+ */
+export async function webLogin(
+  baseUrl: string,
+  opts: { passcode?: string; pairingCode?: string } = {},
+): Promise<{ cookie: string; csrf: string; expiresAtMs: number; scopes: string[] }> {
+  const body = opts.pairingCode !== undefined ? { pairing_code: opts.pairingCode } : { passcode: opts.passcode ?? TEST_WEB_PASSCODE };
+  const res = await apiFetch(baseUrl, "/api/v1/auth/web/login", { method: "POST", body });
   if (res.status !== 200) throw new Error(`web login failed: ${res.status} ${res.text}`);
-  const body = res.body as { data: { csrf_token: string; expires_at_ms: number; scopes: string[] } };
-  return { cookie: sessionCookieFrom(res), csrf: body.data.csrf_token, expiresAtMs: body.data.expires_at_ms, scopes: body.data.scopes };
+  const parsed = res.body as { data: { csrf_token: string; expires_at_ms: number; scopes: string[] } };
+  return { cookie: sessionCookieFrom(res), csrf: parsed.data.csrf_token, expiresAtMs: parsed.data.expires_at_ms, scopes: parsed.data.scopes };
 }
 
 /** Create an API key via a web session (action:policy) and return the plaintext. */
@@ -544,6 +567,12 @@ export async function openSse(
 export interface WsTestClient {
   status: number;
   messages: Array<Record<string, unknown>>;
+  /** Underlying TCP socket (tests send raw/hostile frames through it). */
+  rawSocket: import("node:net").Socket;
+  /** Close code sent by the server in a Close frame (set once received). */
+  lastCloseCode?: number;
+  onCloseFrame(cb: (code: number) => void): void;
+  onPong(cb: (payload: string) => void): void;
   waitFor(predicate: (messages: Array<Record<string, unknown>>) => boolean, timeoutMs?: number): Promise<void>;
   close(): void;
 }
@@ -578,6 +607,55 @@ export async function openWs(
   const waiters = new Set<() => void>();
   const wake = (): void => {
     for (const w of [...waiters]) w();
+  };
+  const closeFrameCbs: Array<(code: number) => void> = [];
+  const pongCbs: Array<(payload: string) => void> = [];
+  let lastCloseCode: number | undefined;
+  const client = {
+    status: 0,
+    messages,
+    rawSocket: socket,
+    get lastCloseCode() {
+      return lastCloseCode;
+    },
+    onCloseFrame(cb: (code: number) => void) {
+      if (lastCloseCode !== undefined) cb(lastCloseCode);
+      else closeFrameCbs.push(cb);
+    },
+    onPong(cb: (payload: string) => void) {
+      pongCbs.push(cb);
+    },
+    waitFor: async (predicate: (m: Array<Record<string, unknown>>) => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!predicate(messages)) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error(`ws waitFor timed out; messages=${JSON.stringify(messages)}`);
+        }
+        await new Promise<void>((res) => {
+          waiters.add(res);
+          setTimeout(() => {
+            waiters.delete(res);
+            res();
+          }, 20);
+        });
+      }
+    },
+    close: () => {
+      try {
+        // Send a masked close frame (1000) then tear the socket down.
+        const payload = Buffer.alloc(2);
+        payload.writeUInt16BE(1000, 0);
+        const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+        const masked = Buffer.alloc(2);
+        for (let i = 0; i < 2; i += 1) masked[i] = payload[i]! ^ mask[i]!;
+        const frame = Buffer.concat([Buffer.from([0x88, 0x80 | 2]), mask, masked]);
+        socket.write(frame);
+      } catch {
+        /* ignore */
+      }
+      socket.end();
+      socket.destroy();
+    },
   };
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("ws handshake timeout")), 5_000);
@@ -623,7 +701,14 @@ export async function openWs(
             /* ignore */
           }
         } else if (opcode === 0x8) {
+          // Close frame: capture the 2-byte status code for framing tests.
+          if (payload.length >= 2) {
+            lastCloseCode = payload.readUInt16BE(0);
+            for (const cb of closeFrameCbs.splice(0)) cb(lastCloseCode);
+          }
           socket.end();
+        } else if (opcode === 0xa) {
+          for (const cb of pongCbs.splice(0)) cb(payload.toString("utf8"));
         }
       }
     });
@@ -632,39 +717,6 @@ export async function openWs(
       reject(err);
     });
   });
-  return {
-    status,
-    messages,
-    waitFor: async (predicate, timeoutMs = 5_000) => {
-      const start = Date.now();
-      while (!predicate(messages)) {
-        if (Date.now() - start > timeoutMs) {
-          throw new Error(`ws waitFor timed out; messages=${JSON.stringify(messages)}`);
-        }
-        await new Promise<void>((res) => {
-          waiters.add(res);
-          setTimeout(() => {
-            waiters.delete(res);
-            res();
-          }, 20);
-        });
-      }
-    },
-    close: () => {
-      try {
-        // Send a masked close frame (1000) then tear the socket down.
-        const payload = Buffer.alloc(2);
-        payload.writeUInt16BE(1000, 0);
-        const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
-        const masked = Buffer.alloc(2);
-        for (let i = 0; i < 2; i += 1) masked[i] = payload[i]! ^ mask[i]!;
-        const frame = Buffer.concat([Buffer.from([0x88, 0x80 | 2]), mask, masked]);
-        socket.write(frame);
-      } catch {
-        /* ignore */
-      }
-      socket.end();
-      socket.destroy();
-    },
-  };
+  client.status = status;
+  return client;
 }

@@ -20,9 +20,11 @@ import {
   pairMobile,
   sessionCookieFrom,
   startTestGateway,
+  TEST_WEB_PASSCODE,
   webLogin,
   type GatewayTestEnv,
 } from "./support.js";
+import { AuthStore } from "../src/auth/auth-store.js";
 
 describe("interaction-gateway auth (three client classes)", () => {
   let env: GatewayTestEnv;
@@ -64,7 +66,10 @@ describe("interaction-gateway auth (three client classes)", () => {
 
   describe("web workbench (cookie + CSRF)", () => {
     it("login sets an HttpOnly SameSite=Lax cookie and returns a CSRF token in the body (never in URL/meta)", async () => {
-      const res = await apiFetch(env.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+      const res = await apiFetch(env.url, "/api/v1/auth/web/login", {
+        method: "POST",
+        body: { passcode: env.passcode },
+      });
       expect(res.status).toBe(200);
       const setCookie = res.headers.getSetCookie?.() ?? [res.headers.get("set-cookie") ?? ""];
       expect(setCookie.join(";")).toMatch(/op_session=/);
@@ -184,10 +189,15 @@ describe("interaction-gateway auth (three client classes)", () => {
     });
 
     it("logout revokes the cookie immediately and clears it", async () => {
-      const { cookie } = await webLogin(env.url);
+      const { cookie, csrf } = await webLogin(env.url);
       // Still valid before logout.
       expect((await apiFetch(env.url, "/api/v1/auth/session", { headers: { Cookie: cookie } })).status).toBe(200);
-      const logout = await apiFetch(env.url, "/api/v1/auth/web/logout", { method: "POST", cookie, body: {} });
+      const logout = await apiFetch(env.url, "/api/v1/auth/web/logout", {
+        method: "POST",
+        cookie,
+        headers: { "X-CSRF-Token": csrf, Origin: `http://127.0.0.1:${env.port}` },
+        body: {},
+      });
       expect(logout.status).toBe(200);
       const setCookie = (logout.headers.getSetCookie?.() ?? [logout.headers.get("set-cookie") ?? ""]).join(";");
       expect(setCookie).toMatch(/Max-Age=0/);
@@ -195,6 +205,25 @@ describe("interaction-gateway auth (three client classes)", () => {
       const after = await apiFetch(env.url, "/api/v1/auth/session", { headers: { Cookie: cookie } });
       expect(after.status).toBe(401);
       expect((await apiFetch(env.url, "/api/v1/conversations", { cookie })).status).toBe(401);
+    });
+
+    it("logout without the CSRF token (cookie present) -> 403 and the session stays alive", async () => {
+      const { cookie } = await webLogin(env.url);
+      const noCsrf = await apiFetch(env.url, "/api/v1/auth/web/logout", { method: "POST", cookie, body: {} });
+      expect(noCsrf.status).toBe(403);
+      expect((noCsrf.body as { error: { code: string } }).error.code).toBe("forbidden");
+      // Cross-site form post (wrong Origin) is also rejected even with a CSRF token.
+      const { cookie: c2, csrf: csrf2 } = await webLogin(env.url);
+      const crossSite = await apiFetch(env.url, "/api/v1/auth/web/logout", {
+        method: "POST",
+        cookie: c2,
+        headers: { "X-CSRF-Token": csrf2, Origin: "https://evil.example" },
+        body: {},
+      });
+      expect(crossSite.status).toBe(403);
+      // Both sessions are still valid after the rejected logouts.
+      expect((await apiFetch(env.url, "/api/v1/auth/session", { headers: { Cookie: cookie } })).status).toBe(200);
+      expect((await apiFetch(env.url, "/api/v1/auth/session", { headers: { Cookie: c2 } })).status).toBe(200);
     });
 
     it("an unauthenticated request to a protected route -> 401", async () => {
@@ -342,6 +371,94 @@ describe("interaction-gateway auth (three client classes)", () => {
       expect(after.status).toBe(401);
     });
 
+    it("a WRONG bearer token cannot revoke someone else's session by session id", async () => {
+      const { cookie, csrf } = await webLogin(env.url);
+      const victim = await pairMobile(env.url, cookie, csrf);
+      const attacker = await pairMobile(env.url, cookie, csrf);
+      // Find the victim's session id from the state file (hashes only — id is public metadata).
+      const state = JSON.parse(readFileSync(join(env.stateDir, "auth.json"), "utf8")) as {
+        mobile_sessions: Array<{ id: string; device_id: string }>;
+      };
+      const victimSession = state.mobile_sessions.find((m) => m.device_id === victim.deviceId)!;
+      expect(victimSession).toBeDefined();
+      // Attacker presents their own valid bearer token + the victim's session id.
+      const res = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${attacker.access}` },
+        body: { token: victimSession.id },
+      });
+      expect([401, 404]).toContain(res.status);
+      // Victim's session is still alive.
+      expect((await apiFetch(env.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${victim.access}` } })).status).toBe(200);
+    });
+
+    it("revocation by raw session id is NEVER accepted (anonymous, wrong-bearer, or cookie); only the real bearer token revokes", async () => {
+      const { cookie, csrf } = await webLogin(env.url);
+      const mobile = await pairMobile(env.url, cookie, csrf);
+      const state = JSON.parse(readFileSync(join(env.stateDir, "auth.json"), "utf8")) as {
+        mobile_sessions: Array<{ id: string; device_id: string }>;
+      };
+      const victim = state.mobile_sessions.find((m) => m.device_id === mobile.deviceId)!;
+      // 1. Raw session id, no credential -> 401; session untouched.
+      const byId = await apiFetch(env.url, "/api/v1/auth/token/revoke", { method: "POST", body: { token: victim.id } });
+      expect(byId.status).toBe(401);
+      // 2. Raw session id + unrelated bearer token -> 401; session untouched.
+      const other = await pairMobile(env.url, cookie, csrf);
+      const byIdWithBearer = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${other.access}` },
+        body: { token: victim.id },
+      });
+      expect(byIdWithBearer.status).toBe(401);
+      // 3. Raw session id + valid cookie + CSRF -> still 401 (id is not a credential).
+      const byIdWithCookie = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        cookie,
+        headers: { "X-CSRF-Token": csrf, Origin: `http://127.0.0.1:${env.port}` },
+        body: { token: victim.id },
+      });
+      expect(byIdWithCookie.status).toBe(401);
+      // 4. A bogus token without auth -> 401 (no 200 {revoked:false} oracle).
+      const bogus = await apiFetch(env.url, "/api/v1/auth/token/revoke", { method: "POST", body: { refresh_token: "opr_bogus" } });
+      expect(bogus.status).toBe(401);
+      // Victim's session is still alive after all rejected attempts.
+      expect((await apiFetch(env.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${mobile.access}` } })).status).toBe(200);
+
+      // 5. Cookie-auth caller presenting the REAL bearer token must pass CSRF + Origin (cross-site form cannot revoke).
+      const viaCookieNoCsrf = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        cookie,
+        body: { refresh_token: mobile.refresh },
+      });
+      expect(viaCookieNoCsrf.status).toBe(403);
+      const viaCookieCrossSite = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        cookie,
+        headers: { "X-CSRF-Token": csrf, Origin: "https://evil.example" },
+        body: { refresh_token: mobile.refresh },
+      });
+      expect(viaCookieCrossSite.status).toBe(403);
+      expect((await apiFetch(env.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${mobile.access}` } })).status).toBe(200);
+
+      // 6. Owner path: presenting the actual access token alone (no other auth) revokes the session.
+      const selfRevoke = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        body: { access_token: mobile.access },
+      });
+      expect(selfRevoke.status).toBe(200);
+      expect((await apiFetch(env.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${mobile.access}` } })).status).toBe(401);
+      // Presenting the refresh token alone also revokes (and the empty body -> 400).
+      const mobile2 = await pairMobile(env.url, cookie, csrf);
+      const byRefresh = await apiFetch(env.url, "/api/v1/auth/token/revoke", {
+        method: "POST",
+        body: { refresh_token: mobile2.refresh },
+      });
+      expect(byRefresh.status).toBe(200);
+      expect((await apiFetch(env.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${mobile2.access}` } })).status).toBe(401);
+      const empty = await apiFetch(env.url, "/api/v1/auth/token/revoke", { method: "POST", body: {} });
+      expect(empty.status).toBe(400);
+    });
+
     it("pairing code creation requires action:policy (context:read key -> 403)", async () => {
       const { cookie, csrf } = await webLogin(env.url);
       const { key } = await createApiKeyViaWeb(env.url, cookie, csrf, "pair-attempt", ["context:read"]);
@@ -373,8 +490,18 @@ describe("interaction-gateway auth (three client classes)", () => {
       proposeKey = (await createApiKeyViaWeb(env.url, cookie, csrf, "proposer", ["action:propose", "context:read"])).key;
     });
 
-    it("context:read key: GET /conversations -> 200, but approve/actions/keys -> 403 forbidden", async () => {
+    it("context:read key: GET /conversations, /approvals, /approvals/:id, /actions -> 200, but approve/reject/actions-request/keys -> 403 forbidden", async () => {
       expect((await apiFetch(env.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${readKey}` } })).status).toBe(200);
+
+      // context:read is sufficient to READ approvals and actions.
+      const approvals = await apiFetch(env.url, "/api/v1/approvals", { headers: { Authorization: `Bearer ${readKey}` } });
+      expect(approvals.status).toBe(200);
+      expect((approvals.body as { data: { items: Array<{ id: string }> } }).data.items.some((a) => a.id === "appr_seed_1")).toBe(true);
+      const approvalOne = await apiFetch(env.url, "/api/v1/approvals/appr_seed_1", { headers: { Authorization: `Bearer ${readKey}` } });
+      expect(approvalOne.status).toBe(200);
+      expect((approvalOne.body as { data: { id: string } }).data.id).toBe("appr_seed_1");
+      const actions = await apiFetch(env.url, "/api/v1/actions", { headers: { Authorization: `Bearer ${readKey}` } });
+      expect(actions.status).toBe(200);
 
       const approve = await apiFetch(env.url, "/api/v1/approvals/appr_seed_1/approve", {
         method: "POST",
@@ -545,7 +672,9 @@ describe("interaction-gateway auth (three client classes)", () => {
       const { cookie, csrf } = await webLogin(env.url);
       const { key } = await createApiKeyViaWeb(env.url, cookie, csrf, "qs-test", ["context:read"]);
       const mobile = await pairMobile(env.url, cookie, csrf);
-      const session = sessionCookieFrom(await apiFetch(env.url, "/api/v1/auth/web/login", { method: "POST", body: {} }));
+      const session = sessionCookieFrom(
+        await apiFetch(env.url, "/api/v1/auth/web/login", { method: "POST", body: { passcode: env.passcode } }),
+      );
 
       for (const q of [`?token=${key}`, `?api_key=${key}`, `?access_token=${mobile.access}`, `?access_token=${key}`, `?token=${session}`]) {
         const res = await apiFetch(env.url, `/api/v1/conversations${q}`);
@@ -625,35 +754,201 @@ describe("interaction-gateway auth (three client classes)", () => {
     });
   });
 
-  describe("web login passcode gate (optional)", () => {
-    it("requires the configured passcode in the body (missing/wrong -> 401, correct -> 200)", async () => {
+  describe("web login passcode / pairing-code gate", () => {
+    it("configured passcode: missing/wrong -> 401, correct -> 200", async () => {
       const gated = await startTestGateway();
-      // Re-create with a passcode by launching a second server on the same fake.
-      await gated.close();
-      const { InteractionGatewayServer } = await import("../src/index.js");
-      const { FakeContextd } = await import("./support.js");
-      const { mkdtempSync } = await import("node:fs");
-      const { tmpdir } = await import("node:os");
-      const { join: pathJoin } = await import("node:path");
-      const dir = mkdtempSync(pathJoin(tmpdir(), "gw-passcode-"));
-      const srv = new InteractionGatewayServer({
-        contextd: new FakeContextd() as never,
-        stateDir: dir,
-        host: "127.0.0.1",
-        port: 0,
-        webLoginPasscode: "workbench-passcode",
-      });
-      const addr = await srv.start();
       try {
-        const missing = await apiFetch(addr.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+        const missing = await apiFetch(gated.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
         expect(missing.status).toBe(401);
-        const wrong = await apiFetch(addr.url, "/api/v1/auth/web/login", { method: "POST", body: { passcode: "nope" } });
+        const wrong = await apiFetch(gated.url, "/api/v1/auth/web/login", { method: "POST", body: { passcode: "nope" } });
         expect(wrong.status).toBe(401);
-        const ok = await apiFetch(addr.url, "/api/v1/auth/web/login", { method: "POST", body: { passcode: "workbench-passcode" } });
+        const ok = await apiFetch(gated.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { passcode: TEST_WEB_PASSCODE },
+        });
         expect(ok.status).toBe(200);
         expect((ok.body as { data: { csrf_token: string } }).data.csrf_token).toMatch(/^opc_/);
       } finally {
-        await srv.close();
+        await gated.close();
+      }
+    });
+
+    it("default server (no passcode configured) REJECTS POST /auth/web/login with {} -> 401", async () => {
+      const open = await startTestGateway({ passcode: null });
+      try {
+        const res = await apiFetch(open.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+        expect(res.status).toBe(401);
+        expect((res.body as { error: { code: string; message: string } }).error.code).toBe("unauthorized");
+        expect((res.body as { error: { message: string } }).error.message).toContain("passcode or pairing_code is required");
+        // No session cookie is issued.
+        expect((res.headers.getSetCookie?.() ?? []).join(";")).not.toMatch(/op_session=/);
+      } finally {
+        await open.close();
+      }
+    });
+
+    it("no passcode configured: a valid one-time pairing_code logs in with the code's scopes; reuse -> 401", async () => {
+      const open = await startTestGateway({ passcode: null });
+      try {
+        const issued = open.server.authStore.createPairingCode(["context:read"], "browser");
+        const ok = await apiFetch(open.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { pairing_code: issued.code },
+        });
+        expect(ok.status).toBe(200);
+        const data = (ok.body as { data: { csrf_token: string; scopes: string[] } }).data;
+        expect(data.csrf_token).toMatch(/^opc_/);
+        expect(data.scopes).toEqual(["context:read"]);
+        const cookie = sessionCookieFrom(ok);
+        // The session carries only the pairing code's scopes: no action:approve.
+        const approve = await apiFetch(open.url, "/api/v1/approvals/appr_seed_1/approve", {
+          method: "POST",
+          cookie,
+          headers: { "X-CSRF-Token": data.csrf_token },
+          body: {},
+        });
+        expect(approve.status).toBe(403);
+        // Single-use: replaying the pairing code -> 401.
+        const again = await apiFetch(open.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { pairing_code: issued.code },
+        });
+        expect(again.status).toBe(401);
+        // Bogus pairing code -> 401.
+        const bogus = await apiFetch(open.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { pairing_code: "ZZZZZ-ZZZZZ" },
+        });
+        expect(bogus.status).toBe(401);
+      } finally {
+        await open.close();
+      }
+    });
+
+    it("wrong Origin on /auth/web/login -> 403 (only when Origin is present)", async () => {
+      const gated = await startTestGateway();
+      try {
+        const evil = await apiFetch(gated.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: "https://evil.example" },
+          body: { passcode: TEST_WEB_PASSCODE },
+        });
+        expect(evil.status).toBe(403);
+        expect((evil.body as { error: { code: string } }).error.code).toBe("forbidden");
+        expect((evil.headers.getSetCookie?.() ?? []).join(";")).not.toMatch(/op_session=/);
+        // Origin: null (sandboxed iframe / data: URL) is not allowed either.
+        const nullOrigin = await apiFetch(gated.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: "null" },
+          body: { passcode: TEST_WEB_PASSCODE },
+        });
+        expect(nullOrigin.status).toBe(403);
+        // Same-origin Origin succeeds.
+        const same = await apiFetch(gated.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: `http://127.0.0.1:${gated.port}` },
+          body: { passcode: TEST_WEB_PASSCODE },
+        });
+        expect(same.status).toBe(200);
+      } finally {
+        await gated.close();
+      }
+    });
+
+    it("passwordless loopback login requires explicit allowPasswordlessLoopbackLogin opt-in", async () => {
+      const optedIn = await startTestGateway({ passcode: null, allowPasswordlessLoopbackLogin: true });
+      try {
+        const res = await apiFetch(optedIn.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+        expect(res.status).toBe(200);
+        expect((res.body as { data: { csrf_token: string } }).data.csrf_token).toMatch(/^opc_/);
+        // Even opted in, a disallowed Origin is rejected.
+        const evil = await apiFetch(optedIn.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: "https://evil.example" },
+          body: {},
+        });
+        expect(evil.status).toBe(403);
+      } finally {
+        await optedIn.close();
+      }
+    });
+  });
+
+  // =========================================================================
+  // Cross-process auth.json sync (CLI writes while op-server is running)
+  // =========================================================================
+
+  describe("cross-process auth.json sync (CLI mints keys/pairing codes while the server runs)", () => {
+    it("a running server immediately accepts a CLI-created API key and pairing code, and does not clobber them on its next write", async () => {
+      const live = await startTestGateway();
+      try {
+        // Warm the running server: create a web session (CSRF mirror lives in
+        // memory on the server) and persist auth.json once.
+        const { cookie, csrf } = await webLogin(live.url);
+        expect((await apiFetch(live.url, "/api/v1/auth/session", { headers: { Cookie: cookie } })).status).toBe(200);
+
+        // Simulate the CLI: a SEPARATE AuthStore instance (own in-memory state
+        // loaded from the same auth.json) mints an API key and a pairing code.
+        const cliStore = new AuthStore({ stateDir: live.stateDir });
+        const cliKey = cliStore.createApiKey("cli-minted", ["context:read"]);
+        const cliPair = cliStore.createPairingCode(["context:read", "action:approve"], "cli-pair");
+
+        // The running server has NOT been restarted: it must pick up the new
+        // auth.json on the very next request.
+        const withKey = await apiFetch(live.url, "/api/v1/conversations", {
+          headers: { Authorization: `Bearer ${cliKey.key}` },
+        });
+        expect(withKey.status).toBe(200);
+
+        const exchange = await apiFetch(live.url, "/api/v1/auth/pair/exchange", {
+          method: "POST",
+          body: { pairing_code: cliPair.code, device_id: "cli-paired-phone" },
+        });
+        expect(exchange.status).toBe(200);
+        const tokens = (exchange.body as { data: { access_token: string; refresh_token: string; scopes: string[] } }).data;
+        expect(tokens.access_token).toMatch(/^opa_/);
+        expect(tokens.scopes).toEqual(["context:read", "action:approve"]);
+
+        // The existing web session (and its in-memory CSRF mirror) still works after the reloads.
+        expect((await apiFetch(live.url, "/api/v1/auth/session", { headers: { Cookie: cookie } })).status).toBe(200);
+
+        // Force the running server to WRITE auth.json through its own store:
+        // creating a pairing code must MERGE with the CLI-written records.
+        const serverMinted = await apiFetch(live.url, "/api/v1/auth/pair/create", {
+          method: "POST",
+          cookie,
+          headers: { "X-CSRF-Token": csrf },
+          body: {},
+        });
+        expect(serverMinted.status).toBe(200);
+        const serverCode = (serverMinted.body as { data: { pairing_code: string } }).data.pairing_code;
+
+        // Re-read the file from a fresh store: every record from both writers is present.
+        const fresh = new AuthStore({ stateDir: live.stateDir });
+        expect(fresh.listApiKeys().some((k) => k.id === cliKey.record.id)).toBe(true);
+        expect(fresh.listApiKeys().some((k) => k.name === "cli-minted")).toBe(true);
+        // The CLI key is still accepted by the running server after its write.
+        expect((await apiFetch(live.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${cliKey.key}` } })).status).toBe(200);
+        // The server-minted pairing code is usable too.
+        const serverExchange = await apiFetch(live.url, "/api/v1/auth/pair/exchange", {
+          method: "POST",
+          body: { pairing_code: serverCode },
+        });
+        expect(serverExchange.status).toBe(200);
+
+        // A CLI-side write AFTER the server's write is picked up again.
+        const cliPair2 = cliStore.createPairingCode(["context:read"], "cli-pair-2");
+        const exchange2 = await apiFetch(live.url, "/api/v1/auth/pair/exchange", {
+          method: "POST",
+          body: { pairing_code: cliPair2.code },
+        });
+        expect(exchange2.status).toBe(200);
+
+        // A CLI-side key revocation is also observed immediately (revoked key -> 401).
+        expect(cliStore.revokeApiKey(cliKey.record.id)).toBe(true);
+        expect((await apiFetch(live.url, "/api/v1/conversations", { headers: { Authorization: `Bearer ${cliKey.key}` } })).status).toBe(401);
+      } finally {
+        await live.close();
       }
     });
   });

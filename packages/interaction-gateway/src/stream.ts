@@ -4,23 +4,30 @@
  *
  * Sequence model
  * --------------
- * Two disjoint sequence spaces are merged into ONE strictly increasing stream
- * seq (`streamSeq`):
+ * ONE strictly monotonic stream sequence (`streamSeq`) numbers every published
+ * frame — `context` events AND bus events (`analysis`, `agent`, `approval`,
+ * `health`):
  *
- *   - `context` events come from `op-contextd`'s persisted, globally monotonic
- *     `seq` (1..N). They keep their native `seq` in the stream so a client can
- *     resume with `?after_seq=<last context seq>` (or `Last-Event-ID`) and get
- *     every missed context event from the durable log.
- *   - Orchestration bus events (`analysis`, `agent`, `approval`, `health`) are
- *     ephemeral; each is allocated `streamSeq = ++streamSeq` which is always
- *     strictly greater than every seq already handed out (context or bus).
+ *   - Every published frame gets `seq = ++streamSeq`, so `seq` in the stream
+ *     is strictly increasing with zero collisions and zero out-of-order jumps,
+ *     regardless of how bus and context events interleave.
+ *   - The durable L4 context sequence is preserved inside the frame payload as
+ *     `payload.context_seq = event.seq`; incoming L4 events are deduped by
+ *     `event.seq <= lastContextSeq`. Two L4 events published back-to-back get
+ *     two distinct stream seqs.
+ *   - SSE event frames carry `id: <frame.seq>` (the monotonic stream seq), so
+ *     an EventSource reconnect (`Last-Event-ID: <seq>`) resumes by stream seq;
+ *     `?after_seq=<seq>` is the same resume point. `Last-Event-ID` is parsed
+ *     strictly as a non-negative integer (non-numeric values are ignored, never
+ *     regex-scraped from random ids).
  *
  * Every frame is recorded in a bounded in-memory ring buffer (`ringCapacity`).
  * When a client reconnects with `after_seq`, all ring entries with
- * `seq > after_seq` are replayed in order. Context entries are re-derivable
- * from `op-contextd` while bus entries are only in the ring: if any requested
- * bus event has already been evicted from the ring we emit `resync_required`
- * before replaying so the client knows to do a full state resync.
+ * `seq > after_seq` are replayed in order. For each subscribed topic (all
+ * topics, including `context`) we record the highest seq evicted from the ring
+ * (`evictedMaxSeqByTopic`): if `after_seq` is older than that for any
+ * subscribed topic, at least one matching frame was lost and a
+ * `resync_required` frame is emitted BEFORE replaying what is left.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 
@@ -106,7 +113,8 @@ export class StreamHub {
   private streamSeq = 0;
   /** Context watermark; -1 so a first event at seq 1 is not treated as a duplicate. */
   private lastContextSeq = -1;
-  private evictedBusMaxSeq = 0;
+  /** Highest evicted stream seq per topic (all topics, including `context`). */
+  private readonly evictedMaxSeqByTopic = new Map<StreamTopic, number>();
   private closed = false;
   private unsubscribeBus: (() => void) | null = null;
 
@@ -146,8 +154,9 @@ export class StreamHub {
 
   /**
    * Publish a context event pulled from `op-contextd` (`seq` is the durable
-   * gateway seq). The context event's native seq is used directly; streamSeq
-   * advances past it so later bus events cannot collide.
+   * gateway seq). The frame is allocated a fresh strictly monotonic stream seq
+   * (`++streamSeq`) just like every other frame; the durable L4 seq is kept in
+   * `payload.context_seq` and used to dedupe the poller.
    */
   publishContextEvent(event: {
     seq: number;
@@ -160,11 +169,11 @@ export class StreamHub {
   }): void {
     if (event.seq <= this.lastContextSeq) return; // duplicate
     this.lastContextSeq = event.seq;
-    if (event.seq > this.streamSeq) this.streamSeq = event.seq;
+    const seq = ++this.streamSeq;
     const frame = makeFrame({
       type: "event",
       topic: "context",
-      seq: event.seq,
+      seq,
       payload: {
         event_id: event.event_id,
         source_id: event.source_id,
@@ -172,19 +181,21 @@ export class StreamHub {
         event_type: event.type,
         timestamp_ms: event.timestamp_ms,
         payload: event.payload,
+        context_seq: event.seq,
       },
       now: () => event.timestamp_ms,
     });
-    this.publish({ seq: event.seq, topic: "context", frame });
+    this.publish({ seq, topic: "context", frame });
   }
 
   private publish(entry: BufferedFrame): void {
     this.ring.push(entry);
     while (this.ring.length > this.ringCapacity) {
       const evicted = this.ring.shift()!;
-      if (evicted.topic !== "context" && evicted.seq > this.evictedBusMaxSeq) {
-        this.evictedBusMaxSeq = evicted.seq;
-      }
+      // Track evicted watermarks across ALL topics (including `context`): an
+      // evicted context frame is just as lost to a reconnect as a bus frame.
+      const prevTopicMax = this.evictedMaxSeqByTopic.get(evicted.topic) ?? 0;
+      if (evicted.seq > prevTopicMax) this.evictedMaxSeqByTopic.set(evicted.topic, evicted.seq);
     }
     for (const client of this.clients.values()) {
       if (client.closed) continue;
@@ -210,7 +221,10 @@ export class StreamHub {
     client.send = (frame) => {
       if (client.closed || res.writableEnded) return;
       try {
-        res.write(`id: ${frame.frame_id}\nevent: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`);
+        // Event frames carry the monotonic stream seq: use it as the SSE `id:`
+        // so EventSource's `Last-Event-ID` resumes exactly where we left off.
+        const id = frame.seq !== undefined ? String(frame.seq) : frame.frame_id;
+        res.write(`id: ${id}\nevent: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`);
       } catch {
         client.close("write failed");
       }
@@ -301,12 +315,13 @@ export class StreamHub {
   private replay(client: StreamClient, subscription: StreamSubscription, afterSeq: number | undefined): void {
     if (afterSeq === undefined) return;
     const requested = new Set(subscription.topics);
-    // Detect whether a requested non-context bus event was evicted from the ring.
+    // Detect whether ANY frame on a subscribed topic (including `context`) with
+    // seq > afterSeq was evicted from the ring.
     if (requested.size > 0) {
       let needsResync = false;
       for (const topic of requested) {
-        if (topic === "context") continue;
-        if (afterSeq < this.evictedBusMaxSeq) {
+        const evictedTopicMax = this.evictedMaxSeqByTopic.get(topic) ?? 0;
+        if (afterSeq < evictedTopicMax) {
           needsResync = true;
           break;
         }
@@ -416,22 +431,34 @@ function mapBusTopic(topic: OrchestrationEvent["topic"]): StreamTopic | null {
 
 /**
  * Parse `after_seq` from the query string or the `Last-Event-ID` header.
- * Returns undefined when neither is present; throws on invalid input.
+ * Returns undefined when neither is present; throws on invalid `after_seq`.
+ *
+ * `Last-Event-ID` is the SSE `id:` of the last frame the client saw, which the
+ * server sets to the frame's monotonic stream `seq`. It is parsed STRICTLY as
+ * a non-negative integer (`/^\d+$/`): anything else (random hex ids, legacy
+ * `evt-3`, negative/float values) is IGNORED rather than regex-scraped, so a
+ * non-numeric id can never accidentally map to a different resume point.
  */
 export function resolveAfterSeq(query: URLSearchParams, req: IncomingMessage): number | undefined {
   const raw = query.get("after_seq");
   if (raw !== null && raw.trim() !== "") {
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 0) {
+    if (!/^\d+$/.test(raw.trim())) {
+      throw new TypeError("after_seq must be a non-negative integer");
+    }
+    const n = Number(raw.trim());
+    if (!Number.isSafeInteger(n) || n < 0) {
       throw new TypeError("after_seq must be a non-negative integer");
     }
     return n;
   }
   const header = req.headers["last-event-id"];
   const value = Array.isArray(header) ? header[0] : header;
-  if (value && value.trim() !== "") {
-    const m = /(\d+)\s*$/.exec(value.trim());
-    if (m) return Number.parseInt(m[1]!, 10);
+  if (value !== undefined) {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n) && n >= 0) return n;
+    }
   }
   return undefined;
 }

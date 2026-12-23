@@ -12,9 +12,15 @@
  *    check-and-delete).
  *  - Refresh token rotation revokes the previous refresh token; reuse of a
  *    rotated refresh token returns null (401).
+ *  - Cross-process consistency: `auth.json` may be updated by another process
+ *    (e.g. `one-persona auth key-create` / `pair-create` while `op-server` is
+ *    running). Every read/verification and every mutating operation first
+ *    checks the on-disk file identity (dev/ino/size/mtime/ctime) and reloads
+ *    `this.state` when it changed, so the running server accepts CLI-created
+ *    credentials immediately and never clobbers them on its next write.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -138,6 +144,15 @@ export interface RotatedMobileTokens {
 }
 
 const AUTH_FILE = "auth.json";
+
+/** Cheap identity of the on-disk auth file used to detect external writes. */
+interface FileIdentity {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
 const MAX_RECORDS = 10_000;
 const DEFAULT_WEB_TTL = 12 * 3_600_000;
 const DEFAULT_ACCESS_TTL = 3_600_000;
@@ -169,6 +184,8 @@ export class AuthStore {
    * token is not recoverable, so the client re-logs in.
    */
   private readonly csrfMirror = new Map<string, string>();
+  /** Identity of auth.json as of our last load/persist; null when absent. */
+  private diskIdentity: FileIdentity | null = null;
 
   constructor(options: AuthStoreOptions) {
     this.stateDir = options.stateDir;
@@ -179,10 +196,68 @@ export class AuthStore {
     this.pairingCodeTtlMs = options.pairingCodeTtlMs ?? DEFAULT_PAIRING_TTL;
     this.now = options.now ?? (() => Date.now());
     this.state = this.load();
+    this.diskIdentity = this.statIdentity();
   }
 
   get file(): string {
     return this.filePath;
+  }
+
+  /** Identity of the on-disk auth file (null when it does not exist). */
+  private statIdentity(): FileIdentity | null {
+    try {
+      const st = statSync(this.filePath);
+      return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+    } catch {
+      return null;
+    }
+  }
+
+  private identityChanged(current: FileIdentity | null, previous: FileIdentity | null): boolean {
+    if (current === null || previous === null) return current !== previous;
+    return (
+      current.dev !== previous.dev ||
+      current.ino !== previous.ino ||
+      current.size !== previous.size ||
+      current.mtimeMs !== previous.mtimeMs ||
+      current.ctimeMs !== previous.ctimeMs
+    );
+  }
+
+  /**
+   * Reload `this.state` from disk when another process (CLI) rewrote
+   * `auth.json` since our last load/persist. Cheap: one `statSync` in the
+   * common case. `csrfMirror` is deliberately left intact so still-valid web
+   * sessions keep their in-memory CSRF token.
+   */
+  private refreshFromDisk(): void {
+    const current = this.statIdentity();
+    if (!this.identityChanged(current, this.diskIdentity)) return;
+    this.state = this.load();
+    this.diskIdentity = this.statIdentity();
+  }
+
+  /**
+   * Merge our in-memory state with the on-disk state before persisting:
+   * an external writer may have added keys / pairing codes / sessions (or
+   * revoked records) since our last write. Union by record id, with the
+   * newer `updated_at_ms` / `revoked_at_ms` winning.
+   */
+  private syncBeforeWrite(): void {
+    this.refreshFromDisk();
+    const disk = this.load();
+    // If the file on disk is gone or empty, our in-memory state is the truth.
+    if (disk.api_keys.length === 0 && disk.web_sessions.length === 0 && disk.pairing_codes.length === 0 && disk.mobile_sessions.length === 0) {
+      return;
+    }
+    this.state = {
+      version: 1,
+      updated_at_ms: Math.max(this.state.updated_at_ms, disk.updated_at_ms),
+      api_keys: mergeRecords(this.state.api_keys, disk.api_keys),
+      web_sessions: mergeRecords(this.state.web_sessions, disk.web_sessions),
+      pairing_codes: mergeRecords(this.state.pairing_codes, disk.pairing_codes),
+      mobile_sessions: mergeRecords(this.state.mobile_sessions, disk.mobile_sessions),
+    };
   }
 
   private load(): AuthStateFile {
@@ -218,6 +293,7 @@ export class AuthStore {
     if (this.state.mobile_sessions.length > MAX_RECORDS) this.pruneMobileSessions();
     if (this.state.pairing_codes.length > MAX_RECORDS) this.prunePairingCodes();
     writeSecretFileAtomic(this.filePath, `${JSON.stringify(this.state, null, 2)}\n`);
+    this.diskIdentity = this.statIdentity();
   }
 
   private pruneWebSessions(): void {
@@ -246,6 +322,7 @@ export class AuthStore {
   // -------------------------------------------------------------------------
 
   createApiKey(name: string, scopes: readonly TokenScope[]): CreatedApiKey {
+    this.syncBeforeWrite();
     const cleanScopes = dedupeScopes(scopes);
     if (cleanScopes.length === 0) throw new Error("at least one valid scope is required");
     const key = randomToken("opk_", 32);
@@ -264,10 +341,12 @@ export class AuthStore {
   }
 
   listApiKeys(): ApiKeyRecord[] {
+    this.refreshFromDisk();
     return this.state.api_keys.map((k) => ({ ...k, scopes: [...k.scopes] }));
   }
 
   revokeApiKey(id: string): boolean {
+    this.syncBeforeWrite();
     const rec = this.state.api_keys.find((k) => k.id === id);
     if (!rec) return false;
     if (rec.revoked_at_ms === null) {
@@ -280,6 +359,7 @@ export class AuthStore {
   /** Verify a plaintext `opk_...` key. Returns the record or null. */
   verifyApiKey(plaintext: string): ApiKeyRecord | null {
     if (!plaintext.startsWith("opk_")) return null;
+    this.refreshFromDisk();
     const hash = sha256Hex(plaintext);
     let matched: ApiKeyRecord | null = null;
     for (const rec of this.state.api_keys) {
@@ -295,6 +375,7 @@ export class AuthStore {
   // -------------------------------------------------------------------------
 
   createWebSession(scopes: readonly TokenScope[]): CreatedWebSession {
+    this.syncBeforeWrite();
     const cleanScopes = dedupeScopes(scopes);
     const sessionToken = randomToken("ops_", 32);
     const csrfToken = randomToken("opc_", 24);
@@ -316,6 +397,7 @@ export class AuthStore {
 
   verifyWebSession(sessionToken: string): WebSessionRecord | null {
     if (!sessionToken) return null;
+    this.refreshFromDisk();
     const hash = sha256Hex(sessionToken);
     let matched: WebSessionRecord | null = null;
     for (const rec of this.state.web_sessions) {
@@ -329,6 +411,7 @@ export class AuthStore {
 
   /** Return the in-memory plaintext CSRF token for a valid web session. */
   csrfTokenForSession(sessionId: string): string | null {
+    this.refreshFromDisk();
     const rec = this.state.web_sessions.find((s) => s.id === sessionId);
     if (!rec || rec.revoked_at_ms !== null || rec.expires_at_ms <= this.now()) return null;
     return this.csrfMirror.get(sessionId) ?? null;
@@ -340,6 +423,7 @@ export class AuthStore {
   }
 
   revokeWebSession(sessionToken: string): boolean {
+    this.syncBeforeWrite();
     const hash = sha256Hex(sessionToken);
     let found = false;
     for (const rec of this.state.web_sessions) {
@@ -358,6 +442,7 @@ export class AuthStore {
   // -------------------------------------------------------------------------
 
   createPairingCode(scopes: readonly TokenScope[], label?: string): IssuedPairingCode {
+    this.syncBeforeWrite();
     const cleanScopes = dedupeScopes(scopes);
     if (cleanScopes.length === 0) throw new Error("at least one valid scope is required");
     const normalized = randomBase32(10);
@@ -383,6 +468,7 @@ export class AuthStore {
    * so a second exchange always fails.
    */
   exchangePairingCode(code: string, deviceId?: string): ExchangedMobileTokens | null {
+    this.syncBeforeWrite();
     const normalized = normalizePairingCode(code);
     if (normalized.length < 6) return null;
     const hash = sha256Hex(normalized);
@@ -427,6 +513,7 @@ export class AuthStore {
   /** Verify a mobile access token (Bearer). Returns the session or null. */
   verifyAccessToken(token: string): MobileSessionRecord | null {
     if (!token) return null;
+    this.refreshFromDisk();
     const hash = sha256Hex(token);
     let matched: MobileSessionRecord | null = null;
     for (const rec of this.state.mobile_sessions) {
@@ -445,6 +532,7 @@ export class AuthStore {
    */
   rotateRefreshToken(refreshToken: string): RotatedMobileTokens | null {
     if (!refreshToken) return null;
+    this.syncBeforeWrite();
     const hash = sha256Hex(refreshToken);
     const t = this.now();
     let matched: MobileSessionRecord | null = null;
@@ -471,17 +559,19 @@ export class AuthStore {
     };
   }
 
-  /** Revoke a mobile session by refresh token or access token (or session id). */
+  /**
+   * Revoke a mobile session by presenting the actual bearer `refresh_token` or
+   * `access_token` (constant-time hash match). A session id is NEVER accepted
+   * as a revocation credential: it is not a secret and is discoverable, so
+   * matching on it would let anyone revoke arbitrary mobile sessions.
+   */
   revokeMobileSession(token: string): boolean {
     if (!token) return false;
+    this.syncBeforeWrite();
     const hash = sha256Hex(token);
     let found = false;
     for (const rec of this.state.mobile_sessions) {
-      if (
-        safeEqual(rec.refresh_hash, hash) ||
-        safeEqual(rec.access_hash, hash) ||
-        rec.id === token
-      ) {
+      if (safeEqual(rec.refresh_hash, hash) || safeEqual(rec.access_hash, hash)) {
         if (rec.revoked_at_ms === null) rec.revoked_at_ms = this.now();
         found = true;
       }
@@ -491,11 +581,34 @@ export class AuthStore {
   }
 
   listMobileSessions(): Array<Omit<MobileSessionRecord, "access_hash" | "refresh_hash">> {
+    this.refreshFromDisk();
     return this.state.mobile_sessions.map(({ access_hash: _a, refresh_hash: _r, ...rest }) => ({
       ...rest,
       scopes: [...rest.scopes],
     }));
   }
+}
+
+/** Union two record lists by `id` (newer revoked_at_ms / reason wins). */
+function mergeRecords<T extends { id: string; revoked_at_ms?: number | null }>(mine: T[], disk: T[]): T[] {
+  const byId = new Map<string, T>();
+  for (const r of mine) byId.set(r.id, r);
+  for (const r of disk) {
+    const existing = byId.get(r.id);
+    if (!existing) {
+      // Record created by another process: keep it.
+      byId.set(r.id, r);
+      continue;
+    }
+    // Same record: prefer the one with a recorded revocation (newest wins),
+    // otherwise prefer ours (we may have just mutated it).
+    const rRev = r.revoked_at_ms ?? null;
+    const eRev = existing.revoked_at_ms ?? null;
+    if (rRev !== null && (eRev === null || rRev > eRev)) {
+      byId.set(r.id, r);
+    }
+  }
+  return [...byId.values()];
 }
 
 /** Ensure a directory exists with 0700 (best effort chmod). */

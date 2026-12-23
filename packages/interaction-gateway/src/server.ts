@@ -85,10 +85,18 @@ export interface InteractionGatewayOptions {
   disableWebLogin?: boolean;
   /**
    * Optional shared passcode/bootstrap secret for `POST /auth/web/login`.
-   * When set, the request body must carry the matching `passcode`. When unset,
-   * login is open to callers that can reach the gateway (loopback workbench).
+   * When set, the request body must carry the matching `passcode` (or a valid
+   * one-time `pairing_code`). When unset, `POST /auth/web/login` REJECTS with
+   * 401 unless a valid one-time `pairing_code` is presented or
+   * `allowPasswordlessLoopbackLogin` was explicitly enabled.
    */
   webLoginPasscode?: string;
+  /**
+   * Explicit opt-in for passwordless web login from a loopback TCP peer.
+   * Never enabled by default: without it, `POST /auth/web/login` always
+   * requires a passcode or a one-time pairing code.
+   */
+  allowPasswordlessLoopbackLogin?: boolean;
   /** Clock injection (tests). */
   now?: () => number;
   /** Contextd RPC timeout (default 10s). */
@@ -364,12 +372,14 @@ export class InteractionGatewayServer {
     this.route("POST", "/api/v1/curator/flush", (ctx, p) => this.handleCuratorFlush(ctx, p));
 
     // ---- Webhooks --------------------------------------------------------
+    // NOTE: `/webhooks/deliveries` MUST be registered BEFORE `/webhooks/:id`
+    // or the parameterized route shadows it with `:id = "deliveries"`.
     this.route("GET", "/api/v1/webhooks", (ctx, p) => this.handleListWebhooks(ctx, p));
     this.route("POST", "/api/v1/webhooks", (ctx, p) => this.handleCreateWebhook(ctx, p));
+    this.route("GET", "/api/v1/webhooks/deliveries", (ctx, p) => this.handleListWebhookDeliveries(ctx, p));
     this.route("GET", "/api/v1/webhooks/:id", (ctx, p) => this.handleGetWebhook(ctx, p));
     this.route("PATCH", "/api/v1/webhooks/:id", (ctx, p) => this.handleUpdateWebhook(ctx, p));
     this.route("DELETE", "/api/v1/webhooks/:id", (ctx, p) => this.handleDeleteWebhook(ctx, p));
-    this.route("GET", "/api/v1/webhooks/deliveries", (ctx, p) => this.handleListWebhookDeliveries(ctx, p));
 
     // ---- Agents ----------------------------------------------------------
     this.route("GET", "/api/v1/agents", (ctx, p) => this.handleListAgents(ctx, p));
@@ -540,27 +550,65 @@ export class InteractionGatewayServer {
     return null;
   }
 
+  private isLoopbackPeer(req: IncomingMessage): boolean {
+    const addr = req.socket.remoteAddress ?? "";
+    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  }
+
+  /** Require a valid Origin (if the header is present) for a browser-originated request. */
+  private assertAllowedOriginIfPresent(req: IncomingMessage): void {
+    const origin = getHeader(req, "origin");
+    if (origin !== undefined && !this.auth.isAllowedOrigin(req, origin)) {
+      throw ApiError.forbidden("forbidden");
+    }
+  }
+
   private async handleWebLogin(ctx: HttpContext): Promise<void> {
     if (this.options.disableWebLogin) throw ApiError.forbidden("web login is disabled");
+    // Origin check: a browser always sends Origin on cross-origin POSTs; if it
+    // is present it MUST be an allowed origin (blocks cross-site login CSRF).
+    this.assertAllowedOriginIfPresent(ctx.req);
     const body = await readJsonObject(ctx.req);
-    // Optional shared passcode gate (constant-time comparison).
-    if (this.options.webLoginPasscode !== undefined) {
-      const provided = typeof body.passcode === "string" ? body.passcode : "";
-      if (!provided || !safeEqual(sha256Hex(provided), sha256Hex(this.options.webLoginPasscode))) {
-        throw ApiError.unauthorized("invalid passcode");
+
+    const configuredPasscode = this.options.webLoginPasscode;
+    const providedPasscode = typeof body.passcode === "string" ? body.passcode : "";
+    const providedPairing =
+      typeof body.pairing_code === "string" && body.pairing_code.trim() !== "" ? body.pairing_code.trim() : "";
+
+    if (configuredPasscode !== undefined && configuredPasscode !== "") {
+      // Passcode-configured deployment: require the matching passcode. A valid
+      // one-time pairing code is also accepted as a credential (it carries the
+      // scopes the browser session gets).
+      const passcodeOk = providedPasscode !== "" && safeEqual(sha256Hex(providedPasscode), sha256Hex(configuredPasscode));
+      if (providedPairing === "") {
+        if (!passcodeOk) throw ApiError.unauthorized("invalid passcode");
+        const created = this.authStore.createWebSession(DEFAULT_USER_SCOPES);
+        this.sendLoginResponse(ctx, created);
+        return;
       }
+      // A pairing code was presented: it alone is a valid credential here.
     }
-    // Local workbench login: any request that arrives over loopback (or with a
-    // valid bootstrap secret when configured) can establish a session. The
-    // body may optionally carry `pairing_code` to log in with a mobile pairing
-    // code's scopes instead.
-    let scopes: readonly TokenScope[] = DEFAULT_USER_SCOPES;
-    if (typeof body.pairing_code === "string" && body.pairing_code.trim() !== "") {
-      const exchanged = this.authStore.exchangePairingCode(body.pairing_code.trim());
+
+    if (providedPairing !== "") {
+      const exchanged = this.authStore.exchangePairingCode(providedPairing);
       if (!exchanged) throw ApiError.unauthorized("invalid or expired pairing code");
-      scopes = exchanged.scopes;
+      const created = this.authStore.createWebSession(exchanged.scopes);
+      this.sendLoginResponse(ctx, created);
+      return;
     }
-    const created = this.authStore.createWebSession(scopes);
+
+    // No passcode configured and no pairing code provided: passwordless login
+    // is ONLY possible when explicitly opted in AND the TCP peer is loopback
+    // AND (if present) the Origin is allowed.
+    if (this.options.allowPasswordlessLoopbackLogin === true && this.isLoopbackPeer(ctx.req)) {
+      const created = this.authStore.createWebSession(DEFAULT_USER_SCOPES);
+      this.sendLoginResponse(ctx, created);
+      return;
+    }
+    throw ApiError.unauthorized("passcode or pairing_code is required");
+  }
+
+  private sendLoginResponse(ctx: HttpContext, created: { record: { expires_at_ms: number; created_at_ms: number; scopes: readonly TokenScope[] }; sessionToken: string; csrfToken: string }): void {
     const ttlMs = created.record.expires_at_ms - created.record.created_at_ms;
     const cookie = this.auth.sessionCookie(ctx.req, created.sessionToken, Math.floor(ttlMs / 1000));
     sendJson(
@@ -577,12 +625,24 @@ export class InteractionGatewayServer {
       },
       { "Set-Cookie": cookie },
     );
-    void body;
   }
 
   private async handleWebLogout(ctx: HttpContext): Promise<void> {
     const sessionToken = this.sessionTokenFromRequest(ctx.req);
-    if (sessionToken) this.authStore.revokeWebSession(sessionToken);
+    if (sessionToken) {
+      // A logged-in browser must pass the same Origin + CSRF checks as any
+      // other mutating cookie-auth route, so a cross-site form cannot force
+      // the user's session to end.
+      const session = this.authStore.verifyWebSession(sessionToken);
+      if (session) {
+        this.assertAllowedOriginIfPresent(ctx.req);
+        const csrfHeader = getHeader(ctx.req, "x-csrf-token");
+        if (!csrfHeader || !this.authStore.verifyCsrf(session, csrfHeader)) {
+          throw ApiError.forbidden("missing or invalid csrf token");
+        }
+      }
+      this.authStore.revokeWebSession(sessionToken);
+    }
     sendJson(
       ctx.res,
       200,
@@ -650,16 +710,29 @@ export class InteractionGatewayServer {
 
   private async handleTokenRevoke(ctx: HttpContext): Promise<void> {
     const body = await readJsonObject(ctx.req);
-    const token = typeof body.refresh_token === "string" ? body.refresh_token : typeof body.token === "string" ? body.token : typeof body.access_token === "string" ? body.access_token : "";
+    const token =
+      typeof body.refresh_token === "string"
+        ? body.refresh_token
+        : typeof body.token === "string"
+          ? body.token
+          : typeof body.access_token === "string"
+            ? body.access_token
+            : "";
     if (!token) throw ApiError.invalidRequest("refresh_token is required");
-    // Bearer-protected OR session-protected: revoking requires authentication
-    // unless it is the token owner presenting their own token.
-    const principal = this.auth.authenticate(ctx.req);
-    if (principal) {
-      // Authenticated callers can revoke any of their own tokens; admin can revoke all.
+    // Revocation is proven ONLY by presenting the actual bearer token
+    // (`opr_...` refresh or `opa_...` access): possession of the secret is the
+    // proof of ownership, matched via sha256 + constant-time compare. A raw
+    // session id is NEVER a revocation credential (it is public metadata).
+    if (!token.startsWith("opa_") && !token.startsWith("opr_")) {
+      throw ApiError.unauthorized("a bearer refresh_token or access_token is required to revoke a session");
+    }
+    // If the caller also authenticates as a web session, give the same
+    // Origin + CSRF protection as every other mutating cookie-auth route.
+    if (this.sessionTokenFromRequest(ctx.req)) {
+      this.auth.authenticate(ctx.req);
     }
     const revoked = this.authStore.revokeMobileSession(token);
-    if (!revoked && !principal) throw ApiError.unauthorized("invalid token");
+    if (!revoked) throw ApiError.unauthorized("invalid token");
     sendSuccess(ctx.res, { revoked });
   }
 
@@ -841,7 +914,7 @@ export class InteractionGatewayServer {
   // =========================================================================
 
   private async handleListApprovals(ctx: HttpContext, principal: Principal | null): Promise<void> {
-    requireScopes(principal, [["context:read", "action:propose", "action:approve"], ["action:approve"], ["action:propose"]]);
+    requireScopes(principal, [["context:read"], ["action:propose"], ["action:approve"]]);
     const state = qs(ctx.query, "state");
     try {
       const result = await this.contextd.listApprovals(state ? ({ state } as never) : {});
@@ -852,7 +925,7 @@ export class InteractionGatewayServer {
   }
 
   private async handleGetApproval(ctx: HttpContext, principal: Principal | null): Promise<void> {
-    requireScopes(principal, [["context:read", "action:propose", "action:approve"], ["action:approve"], ["action:propose"]]);
+    requireScopes(principal, [["context:read"], ["action:propose"], ["action:approve"]]);
     const id = ctx.params.id!;
     try {
       const result = await this.contextd.listApprovals({});
@@ -890,7 +963,7 @@ export class InteractionGatewayServer {
   }
 
   private async handleListActions(ctx: HttpContext, principal: Principal | null): Promise<void> {
-    requireScopes(principal, [["context:read", "action:propose", "action:approve"], ["action:approve"], ["action:propose"]]);
+    requireScopes(principal, [["context:read"], ["action:propose"], ["action:approve"]]);
     try {
       const result = await this.contextd.listActions({
         ...(qs(ctx.query, "source_id") ? { source_id: qs(ctx.query, "source_id")! } : {}),
@@ -1228,6 +1301,17 @@ export class InteractionGatewayServer {
     if (!principal.scopes.includes("context:read")) {
       rejectUpgrade(socket, 403, "forbidden");
       return;
+    }
+    // Cross-Site WebSocket Hijacking (CSWSH) defense: a cookie-authenticated
+    // browser WebSocket upgrade MUST carry an allowed Origin (browsers do not
+    // apply CORS to WebSockets). Missing or disallowed Origin -> 403 BEFORE
+    // the 101 handshake.
+    if (principal.client_type === "web") {
+      const origin = getHeader(req, "origin");
+      if (!origin || !this.auth.isAllowedOrigin(req, origin)) {
+        rejectUpgrade(socket, 403, "forbidden");
+        return;
+      }
     }
     let subscription;
     try {

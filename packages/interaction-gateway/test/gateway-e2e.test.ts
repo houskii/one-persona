@@ -20,7 +20,7 @@ import { ContextdClient } from "@one-persona/plugin-sdk";
 import { Orchestrator } from "@one-persona/orchestration";
 
 import { InteractionGatewayServer } from "../src/index.js";
-import { apiFetch, createApiKeyViaWeb, openSse, webLogin } from "./support.js";
+import { apiFetch, createApiKeyViaWeb, openSse, TEST_WEB_PASSCODE, webLogin } from "./support.js";
 import type { TokenScope } from "@one-persona/protocol";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -285,10 +285,14 @@ describe("interaction-gateway E2E (real op-contextd + Orchestrator + op-server o
       port: 0,
       streamPollIntervalMs: 30,
       streamHeartbeatMs: 250,
+      webLoginPasscode: TEST_WEB_PASSCODE,
     });
     const addr = await server.start();
     baseUrl = addr.url;
 
+    // Web login requires the configured passcode (no passwordless default).
+    const anonymous = await apiFetch(baseUrl, "/api/v1/auth/web/login", { method: "POST", body: {} });
+    expect(anonymous.status).toBe(401);
     const login = await webLogin(baseUrl);
     cookie = login.cookie;
     csrf = login.csrf;
@@ -518,6 +522,25 @@ describe("interaction-gateway E2E (real op-contextd + Orchestrator + op-server o
       headers: { Authorization: `Bearer ${policyKey}` },
     });
     expect(del.status).toBe(200);
+  });
+
+  it("webhooks: GET /api/v1/webhooks/deliveries is reachable (not shadowed by /webhooks/:id) and returns 200 with the deliveries list", async () => {
+    const policyKey = await makeKey("e2e-deliveries", ["action:policy", "context:read"]);
+    const res = await apiFetch(baseUrl, "/api/v1/webhooks/deliveries", { headers: { Authorization: `Bearer ${policyKey}` } });
+    expect(res.status).toBe(200);
+    const body = res.body as { ok: boolean; data: { items: unknown[] } };
+    expect(body.ok).toBe(true);
+    expect(Array.isArray(body.data.items)).toBe(true);
+    // With a subscription_id filter it is still the deliveries endpoint (empty list, not 404).
+    const filtered = await apiFetch(baseUrl, "/api/v1/webhooks/deliveries?subscription_id=sub_nope", {
+      headers: { Authorization: `Bearer ${policyKey}` },
+    });
+    expect(filtered.status).toBe(200);
+    expect((filtered.body as { data: { items: unknown[] } }).data.items).toEqual([]);
+    // Sanity: /webhooks/:id is still reachable for a real (unknown) id -> 404 webhook not found.
+    const byId = await apiFetch(baseUrl, "/api/v1/webhooks/wh_missing", { headers: { Authorization: `Bearer ${policyKey}` } });
+    expect(byId.status).toBe(404);
+    expect((byId.body as { error: { message: string } }).error.message).toContain("webhook not found");
   });
 
   it("SSE /api/v1/stream streams a live context event end-to-end and replays from after_seq", async () => {

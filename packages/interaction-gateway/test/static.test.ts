@@ -1,7 +1,7 @@
 /**
  * Static hosting hook (Phase 5 apps/web) + path traversal guard + SPA fallback.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -99,6 +99,48 @@ describe("interaction-gateway static hosting hook", () => {
     // NUL byte.
     const nul = await apiFetch(env.url, "/%00index.html");
     expect([400, 403, 404]).toContain(nul.status);
+  });
+
+  it("rejects a symlink inside staticDir that points outside staticDir with 403 (symlink traversal guard)", async () => {
+    // A secret file outside the web root + a symlink INSIDE staticDir pointing at it.
+    const outsideDir = mkdtempSync(join(tmpdir(), "web-outside-"));
+    const secretPath = join(outsideDir, "outside-secret.txt");
+    writeFileSync(secretPath, "SYMLINK-TOP-SECRET-OUTSIDE", "utf8");
+    const linkPath = join(webDir, "symlink.txt");
+    symlinkSync(secretPath, linkPath);
+    // Also a symlinked directory pointing outside.
+    const linkDir = join(webDir, "linked-dir");
+    symlinkSync(outsideDir, linkDir);
+    try {
+      const res = await apiFetch(env.url, "/symlink.txt");
+      expect(res.status).toBe(403);
+      expect(res.text).not.toContain("SYMLINK-TOP-SECRET-OUTSIDE");
+      expect((res.body as { error: { code: string } }).error.code).toBe("forbidden");
+
+      const viaDir = await apiFetch(env.url, "/linked-dir/outside-secret.txt");
+      expect(viaDir.status).toBe(403);
+      expect(viaDir.text).not.toContain("SYMLINK-TOP-SECRET-OUTSIDE");
+
+      // HEAD on the symlink is also rejected.
+      const head = await rawHttpGet(env.port, "/symlink.txt");
+      expect(head.status).toBe(403);
+
+      // A symlink that stays INSIDE staticDir (to a real asset) is still served.
+      const insideLink = join(webDir, "alias.js");
+      symlinkSync(join(webDir, "assets", "app.js"), insideLink);
+      const inside = await apiFetch(env.url, "/alias.js");
+      expect(inside.status).toBe(200);
+      expect(inside.text).toContain("export const x");
+    } finally {
+      try {
+        rmSync(linkPath, { force: true });
+        rmSync(linkDir, { force: true });
+        rmSync(join(webDir, "alias.js"), { force: true });
+        rmSync(outsideDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
   });
 
   it("/api/* routes are never shadowed by static hosting and keep JSON envelopes", async () => {

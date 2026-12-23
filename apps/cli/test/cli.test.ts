@@ -114,6 +114,95 @@ function ensureBinaries(): void {
   }
 }
 
+describe("CLI server web-login bootstrap", () => {
+  it("cmdServer wiring: serverAuthOptions maps passcode -> webLoginPasscode and defaults to NO passwordless opt-in", async () => {
+    const { serverAuthOptions } = await import("../src/cli.js");
+    // Nothing configured: no passcode, no passwordless opt-in.
+    expect(serverAuthOptions({ passcode: null })).toEqual({});
+    expect(serverAuthOptions({ passcode: "" })).toEqual({});
+    expect(serverAuthOptions({ passcode: "   " })).toEqual({});
+    // Configured passcode: forwarded as webLoginPasscode; passwordless is NOT enabled.
+    expect(serverAuthOptions({ passcode: "s3cret" })).toEqual({ webLoginPasscode: "s3cret" });
+    // Explicit opt-in is forwarded only when true.
+    expect(serverAuthOptions({ passcode: null, allowPasswordlessLoopback: true })).toEqual({
+      allowPasswordlessLoopbackLogin: true,
+    });
+    expect(serverAuthOptions({ passcode: null, allowPasswordlessLoopback: false })).toEqual({});
+  });
+
+  it("a gateway wired exactly like cmdServer WITHOUT a passcode rejects {} login with 401", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli-passcode-"));
+    try {
+      const { InteractionGatewayServer: GW } = await import("@one-persona/interaction-gateway");
+      const { serverAuthOptions } = await import("../src/cli.js");
+      const gw = new GW({
+        contextd: { gatewayHealth: async () => ({ status: "ok", server_ts_ms: 1, last_seq: 0, sources: 0, plugins: 0 }) } as never,
+        stateDir: dir,
+        host: "127.0.0.1",
+        port: 0,
+        ...serverAuthOptions({ passcode: null }),
+      });
+      const addr = await gw.start();
+      try {
+        const res = await fetch(`${addr.url}/api/v1/auth/web/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        expect(res.status).toBe(401);
+        const body = (await res.json()) as { error: { message: string } };
+        expect(body.error.message).toContain("passcode or pairing_code is required");
+      } finally {
+        await gw.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a gateway wired exactly like cmdServer WITH a passcode: {} -> 401, matching passcode -> 200", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli-passcode2-"));
+    try {
+      const { InteractionGatewayServer: GW } = await import("@one-persona/interaction-gateway");
+      const { serverAuthOptions } = await import("../src/cli.js");
+      const gw = new GW({
+        contextd: { gatewayHealth: async () => ({ status: "ok", server_ts_ms: 1, last_seq: 0, sources: 0, plugins: 0 }) } as never,
+        stateDir: dir,
+        host: "127.0.0.1",
+        port: 0,
+        ...serverAuthOptions({ passcode: "cli-passcode-secret" }),
+      });
+      const addr = await gw.start();
+      try {
+        const anon = await fetch(`${addr.url}/api/v1/auth/web/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        expect(anon.status).toBe(401);
+        const ok = await fetch(`${addr.url}/api/v1/auth/web/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ passcode: "cli-passcode-secret" }),
+        });
+        expect(ok.status).toBe(200);
+      } finally {
+        await gw.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("help documents --passcode and ONE_PERSONA_WEB_PASSCODE", async () => {
+    const help = capture();
+    expect(await runCli(["help"], help.io)).toBe(0);
+    const text = help.out.join("\n");
+    expect(text).toContain("--passcode");
+    expect(text).toContain("ONE_PERSONA_WEB_PASSCODE");
+  });
+});
+
 describe("CLI argument parsing", () => {
   it("parses subcommands, value flags, --flag=value, boolean flags and positionals", () => {
     const p = parseArgs(["approve", "accept", "appr_1", "--server-url", "http://x:1", "--json", "--state=pending_approval"]);

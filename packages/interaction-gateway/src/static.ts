@@ -3,10 +3,12 @@
  *
  * - Resolves requests under `staticDir` with a strict `path.resolve` +
  *   prefix guard so `../../etc/passwd` (or encoded variants) can never escape.
+ * - Symlink guard: once the target exists, its `realpath` must stay inside the
+ *   `realpath` of `staticDir`; a symlink pointing outside is rejected 403.
  * - SPA fallback: non-`/api/*` GET requests without a matching file return
  *   `index.html` (when present).
  */
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -84,6 +86,12 @@ export function serveStatic(
     return true;
   }
 
+  const realRoot = safeRealpath(root);
+  if (!realRoot) {
+    deny(res, 404, "not found");
+    return true;
+  }
+
   let target = candidate;
   let stat = existsSync(target) ? statSync(target) : null;
   if (stat && stat.isDirectory()) {
@@ -105,6 +113,14 @@ export function serveStatic(
     target = index;
     stat = statSync(index);
   }
+  // Symlink traversal guard: the REAL path of the target must stay inside the
+  // REAL path of the static root (a symlink inside staticDir pointing outside
+  // must not leak files from elsewhere on disk).
+  const realTarget = safeRealpath(target);
+  if (!realTarget || !(realTarget === realRoot || realTarget.startsWith(realRoot + sep))) {
+    deny(res, 403, "forbidden");
+    return true;
+  }
   const contentType = MIME[extname(target).toLowerCase()] ?? "application/octet-stream";
   res.writeHead(200, {
     "Content-Type": contentType,
@@ -122,4 +138,13 @@ export function serveStatic(
   });
   stream.pipe(res);
   return true;
+}
+
+/** realpathSync that returns null instead of throwing (missing file, etc.). */
+function safeRealpath(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
 }
