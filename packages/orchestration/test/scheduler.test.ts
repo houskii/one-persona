@@ -103,6 +103,50 @@ describe("5-field cron parser", () => {
   it("returns null for impossible schedules (Feb 31)", () => {
     expect(nextCronRun("0 0 31 2 *", Date.now())).toBeNull();
   });
+
+  it("nextCronRun is strictly monotonic across a DST fall-back transition (repeated local hour)", () => {
+    // 2025-11-02 01:00-02:00 local time is repeated in America/Los_Angeles
+    // (and most US zones). Probe a sweep of epochs inside/around the repeated
+    // hour from BOTH the first and the second occurrence: every result must be
+    // strictly > afterMs and stable (never jumping backwards / returning the
+    // reference minute).
+    const dstZones = new Set(["America/Los_Angeles", "America/Denver", "America/New_York", "Europe/Berlin", "Australia/Sydney"]);
+    // Pick a local fall-back date: use Nov 2 2025 for US zones, Oct 26 2025 for
+    // Europe, Apr 6 2025 for Australia. Probe generically around each by
+    // scanning a broad range of 10-minute steps across the candidate window.
+    const windows: Array<[number, number]> = [
+      // US fall-back 2025-11-02 01:00 local repeated (PDT->PST); UTC instant range:
+      // 08:00Z (01:00 PDT) through 10:00Z (02:00 PST) is repeated local 01:00-01:59.
+      [Date.UTC(2025, 10, 2, 7, 30), Date.UTC(2025, 10, 2, 11, 0)],
+      // Europe fall-back 2025-10-26: 00:00Z through 02:00Z repeats 02:00-02:59 CEST->CET.
+      [Date.UTC(2025, 9, 25, 23, 30), Date.UTC(2025, 9, 26, 3, 0)],
+      // Australia (Sydney) fall-back 2025-04-06: 15:00Z through 17:00Z.
+      [Date.UTC(2025, 3, 5, 14, 30), Date.UTC(2025, 3, 5, 17, 30)],
+    ];
+    const exprs = ["* * * * *", "30 1 * * *", "0 1 * * *", "*/15 * * * *", "15 1 * * *", "0 2 * * *"];
+    const originalTz = process.env.TZ;
+    try {
+      for (const tz of dstZones) {
+        // Node honors TZ changes at runtime (Date local-time methods re-read it).
+        process.env.TZ = tz;
+        for (const [startMs, endMs] of windows) {
+          for (const expr of exprs) {
+            let after = startMs;
+            // Sweep forward across the repeated window in 7-minute increments.
+            while (after < endMs) {
+              const next = nextCronRun(expr, after);
+              expect(next, `${tz} ${expr} after ${new Date(after).toISOString()}`).not.toBeNull();
+              expect(next!, `${tz} ${expr} after ${new Date(after).toISOString()} (${new Date(after).toString()})`).toBeGreaterThan(after);
+              after += 7 * 60_000;
+            }
+          }
+        }
+      }
+    } finally {
+      if (originalTz === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTz;
+    }
+  });
 });
 
 describe("SchedulerScenario", () => {

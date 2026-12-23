@@ -131,21 +131,37 @@ export function cronMatches(fields: CronFields, date: Date): boolean {
  * Find the next local-time minute strictly after `afterMs` that matches the
  * cron expression. Returns `null` when no match exists within `horizonDays`
  * (e.g. `0 0 31 2 *`).
+ *
+ * DST fall-back safety: during a repeated local hour (`01:00` happening twice
+ * when clocks go back) `Date.setMinutes()` / `setHours()` can jump BACKWARDS in
+ * UTC epoch time, which would make the next run `<= afterMs` (or stall the
+ * loop). Every step is therefore clamped to move the cursor strictly forward
+ * in epoch milliseconds, and the returned timestamp is guaranteed `> afterMs`.
  */
 export function nextCronRun(expression: string | CronFields, afterMs: number, horizonDays = 366 * 4): number | null {
   const fields = typeof expression === "string" ? parseCron(expression) : expression;
-  // Start at the next whole minute boundary strictly after afterMs.
-  const start = new Date(afterMs);
-  start.setSeconds(0, 0);
-  start.setMinutes(start.getMinutes() + 1);
-  const limit = start.getTime() + horizonDays * 24 * 60 * 60 * 1000;
+  // Start at the next whole minute strictly after afterMs. Pure epoch math so
+  // this holds regardless of any DST transition.
+  const nextMinuteEpoch = Math.floor(afterMs / 60_000) * 60_000 + 60_000;
+  const limit = nextMinuteEpoch + horizonDays * 24 * 60 * 60 * 1000;
   // Walk minutes, skipping whole hours/days that cannot match to stay fast.
-  const cursor = new Date(start.getTime());
+  const cursor = new Date(nextMinuteEpoch);
+  const step = (advance: () => void, fallbackDeltaMs: number): void => {
+    const prev = cursor.getTime();
+    advance();
+    // If the local-time mutation moved the cursor backwards or stalled (DST
+    // fall-back repeated hour), advance by epoch milliseconds instead.
+    if (cursor.getTime() <= prev) {
+      cursor.setTime(prev + fallbackDeltaMs);
+    }
+  };
   while (cursor.getTime() <= limit) {
     if (!fields.months.has(cursor.getMonth() + 1)) {
       // Jump to the first minute of the next month.
-      cursor.setMonth(cursor.getMonth() + 1, 1);
-      cursor.setHours(0, 0, 0, 0);
+      step(() => {
+        cursor.setMonth(cursor.getMonth() + 1, 1);
+        cursor.setHours(0, 0, 0, 0);
+      }, 60_000);
       continue;
     }
     const domOk = fields.daysOfMonth.has(cursor.getDate());
@@ -159,16 +175,28 @@ export function nextCronRun(expression: string | CronFields, afterMs: number, ho
             ? dowOk
             : true;
     if (!dayOk) {
-      cursor.setDate(cursor.getDate() + 1);
-      cursor.setHours(0, 0, 0, 0);
+      step(() => {
+        cursor.setDate(cursor.getDate() + 1);
+        cursor.setHours(0, 0, 0, 0);
+      }, 60_000);
       continue;
     }
     if (!fields.hours.has(cursor.getHours())) {
-      cursor.setHours(cursor.getHours() + 1, 0, 0, 0);
+      step(() => {
+        cursor.setHours(cursor.getHours() + 1, 0, 0, 0);
+      }, 3_600_000);
       continue;
     }
     if (!fields.minutes.has(cursor.getMinutes())) {
-      cursor.setMinutes(cursor.getMinutes() + 1, 0, 0);
+      step(() => {
+        cursor.setMinutes(cursor.getMinutes() + 1, 0, 0);
+      }, 60_000);
+      continue;
+    }
+    // Never return a time at or before the reference (DST fall-back could have
+    // produced one), and never stall: advance one minute and keep looking.
+    if (cursor.getTime() <= afterMs) {
+      cursor.setTime(cursor.getTime() + 60_000);
       continue;
     }
     return cursor.getTime();

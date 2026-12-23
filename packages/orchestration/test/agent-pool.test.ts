@@ -170,14 +170,84 @@ describe("CLI adapter subprocess hygiene (real node child processes)", () => {
     await pool.shutdown();
   });
 
-  it("caps captured output bytes (+ truncation marker absent, output stays bounded)", async () => {
+  it("terminates a runaway infinite-output child at maxOutputBytes (bounded capture + process group ESRCH)", async () => {
     const dir = tempDir("orch-cli-");
-    const script = fakeCli(dir, `process.stdout.write("x".repeat(100000));`);
+    const pidFile = join(dir, "runaway.pid");
+    const grandPidFile = join(dir, "runaway-grand.pid");
+    // Runaway child that spawns a sleeping grandchild in the same process group
+    // and spams stdout forever.
+    const script = fakeCli(
+      dir,
+      `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+writeFileSync(${JSON.stringify(grandPidFile)}, String(grand.pid));
+const chunk = "x".repeat(16 * 1024);
+setInterval(() => { process.stdout.write(chunk); }, 1);
+process.stdin.resume();`,
+    );
     const pool = new AgentPool({ registerBuiltinCli: false });
     pool.registerCliAdapter({ id: "cli", command: process.execPath, args: [script], stdinPrompt: true });
-    const result = await pool.run("cli", { prompt: "hi" }, { maxOutputBytes: 1024 });
-    expect(Buffer.byteLength(result.output, "utf8")).toBeLessThanOrEqual(1024);
-    expect(result.outputBytes).toBe(1024);
+    const started = Date.now();
+    let caught: unknown;
+    try {
+      await pool.run("cli", { prompt: "hi" }, { maxOutputBytes: 4096, timeoutMs: 15_000 });
+    } catch (err) {
+      caught = err;
+    }
+    // Overflow is a terminal `failed` with a clear message — the child was
+    // terminated, never allowed to keep spamming stdout.
+    expect(isAgentRunError(caught)).toBe(true);
+    expect((caught as AgentRunError).status).toBe("failed");
+    expect((caught as AgentRunError).message).toContain("exceeded maxOutputBytes");
+    // Bounded stderr capture on the error envelope.
+    expect(Buffer.byteLength((caught as AgentRunError).stderr ?? "", "utf8")).toBeLessThanOrEqual(4096);
+    expect(Date.now() - started).toBeLessThan(5000);
+    const { readFileSync } = await import("node:fs");
+    const childPid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+    const grandPid = Number.parseInt(readFileSync(grandPidFile, "utf8"), 10);
+    expect(Number.isFinite(childPid)).toBe(true);
+    expect(Number.isFinite(grandPid)).toBe(true);
+    await waitForDead(childPid);
+    await waitForDead(grandPid);
+    await pool.shutdown();
+  });
+
+  it("tears down an orphaned sleeping grandchild after the direct child exits immediately", async () => {
+    const dir = tempDir("orch-cli-");
+    const grandPidFile = join(dir, "orphan-grand.pid");
+    const script = fakeCli(
+      dir,
+      `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+grand.once("spawn", () => {
+  writeFileSync(${JSON.stringify(grandPidFile)}, String(grand.pid));
+  // Direct child exits right away, leaving the grandchild alive in its group.
+  process.exit(0);
+});`,
+    );
+    const pool = new AgentPool({ registerBuiltinCli: false });
+    pool.registerCliAdapter({ id: "cli", command: process.execPath, args: [script], stdinPrompt: true });
+    let caught: unknown;
+    try {
+      await pool.run("cli", { prompt: "quick exit" });
+    } catch (err) {
+      caught = err;
+    }
+    // Either the run observed the orphaned group as alive and failed (teardown
+    // reports no surviving processes) or it completed after tearing the group
+    // down; either way ZERO grandchildren may survive.
+    if (caught !== undefined) {
+      expect((caught as AgentRunError).status).toBe("failed");
+    }
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(grandPidFile)).toBe(true);
+    const { readFileSync } = await import("node:fs");
+    const grandPid = Number.parseInt(readFileSync(grandPidFile, "utf8"), 10);
+    expect(Number.isFinite(grandPid)).toBe(true);
+    await waitForDead(grandPid);
     await pool.shutdown();
   });
 

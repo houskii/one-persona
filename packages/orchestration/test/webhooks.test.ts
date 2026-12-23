@@ -23,6 +23,7 @@ import {
   isRetryableStatus,
   verifyWebhookSignature,
 } from "../src/index.js";
+import { OrchestrationEventBus } from "../src/util/bus.js";
 
 const tmpDirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -242,6 +243,112 @@ describe("retry policy", () => {
   });
 });
 
+describe("webhook feedback loop, stop() retry termination and redirect SSRF", () => {
+  it("a `*` subscription does NOT trigger recursive deliveries on webhook.delivery.succeeded", async () => {
+    const server = await startServer((_req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    });
+    const dir = tempDir("orch-wh-loop-");
+    const bus = new OrchestrationEventBus();
+    const dispatcher = new WebhookDispatcher({ stateDir: dir, bus, allowPrivateNetworks: true, baseRetryDelayMs: 5 });
+    dispatcher.attachBus(bus);
+    // Default wildcard subscription: matches ALL events including webhook.*!
+    dispatcher.addSubscription({ id: "wild", url: server.url, secret: "s", eventTypes: ["*"] });
+    bus.emit("analysis.digest.created", "analysis", { batchId: "b1" });
+    await dispatcher.flush();
+    // Exactly ONE delivery for the analysis event; no webhook.delivery.* loop.
+    expect(server.requests.length).toBe(1);
+    expect(dispatcher.listDeliveries().map((d) => d.eventType)).toEqual(["analysis.digest.created"]);
+    // Even a long settle window creates nothing further.
+    await new Promise((r) => setTimeout(r, 100));
+    await dispatcher.flush();
+    expect(server.requests.length).toBe(1);
+    expect(dispatcher.listDeliveries().length).toBe(1);
+    await dispatcher.stop();
+  });
+
+  it("stop() halts a retrying delivery cleanly without making another attempt", async () => {
+    let requests = 0;
+    const server = await startServer((_req, res) => {
+      requests += 1;
+      res.statusCode = 503;
+      res.end("down");
+    });
+    const dir = tempDir("orch-wh-stop-");
+    const dispatcher = new WebhookDispatcher({
+      stateDir: dir,
+      allowPrivateNetworks: true,
+      baseRetryDelayMs: 200,
+      maxRetryDelayMs: 500,
+    });
+    dispatcher.addSubscription({ id: "sub", url: server.url, secret: "s3cr3t", maxRetries: 10, eventTypes: ["*"] });
+    dispatcher.dispatch({ eventId: "evt-stop", eventType: "agent.run.updated", timestampMs: Date.now(), payload: {} });
+    // Wait for the first attempt to hit 503 and the retry timer to be scheduled.
+    const start = Date.now();
+    while (requests === 0 && Date.now() - start < 2000) await new Promise((r) => setTimeout(r, 5));
+    expect(requests).toBe(1);
+    const stopAt = Date.now();
+    await dispatcher.stop();
+    expect(Date.now() - stopAt).toBeLessThan(1000);
+    const requestsAtStop = requests;
+    // No further attempt happens after stop(), even after the retry delay.
+    await new Promise((r) => setTimeout(r, 600));
+    expect(requests).toBe(requestsAtStop);
+    expect(requests).toBe(1);
+    const delivery = dispatcher.listDeliveries()[0]!;
+    expect(delivery.status).toBe("retrying");
+    expect(delivery.attempts).toBe(1);
+  });
+
+  it("blocks HTTP 302 redirect to 127.0.0.1 (terminal, no retry, never followed)", async () => {
+    const receivedBodies: string[] = [];
+    const redirectServer = await startServer((_req, res) => {
+      receivedBodies.push("redirect");
+      res.statusCode = 302;
+      res.setHeader("location", "http://127.0.0.1:1/internal-secret");
+      res.end();
+    });
+    const dir = tempDir("orch-wh-redir-");
+    const dispatcher = new WebhookDispatcher({
+      stateDir: dir,
+      // Allow the origin host through so the redirect response is actually reached.
+      allowPrivateNetworks: true,
+      baseRetryDelayMs: 5,
+    });
+    dispatcher.addSubscription({ id: "sub", url: redirectServer.url, secret: "s", maxRetries: 3, eventTypes: ["*"] });
+    dispatcher.dispatch({ eventId: "evt-redirect", eventType: "agent.run.updated", timestampMs: 1, payload: {} });
+    await dispatcher.flush();
+    expect(redirectServer.requests.length).toBe(1); // exactly one attempt, no follow, no retry
+    const delivery = dispatcher.listDeliveries()[0]!;
+    expect(delivery.status).toBe("failed");
+    expect(delivery.attempts).toBe(1);
+    expect(delivery.lastError).toContain("redirect");
+    expect(delivery.lastError).toContain("blocked by SSRF guard");
+    await dispatcher.stop();
+  });
+
+  it("passes redirect: manual to fetch (never follows a redirect)", async () => {
+    const initSeen: Array<RequestInit | undefined> = [];
+    const dir = tempDir("orch-wh-redir-init-");
+    const dispatcher = new WebhookDispatcher({
+      stateDir: dir,
+      allowPrivateNetworks: true,
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        initSeen.push(init);
+        return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/" } });
+      }) as typeof fetch,
+    });
+    dispatcher.addSubscription({ id: "sub", url: "http://127.0.0.1:9/hook", secret: "s", maxRetries: 2, eventTypes: ["*"] });
+    dispatcher.dispatch({ eventId: "evt-r2", eventType: "agent.run.updated", timestampMs: 1, payload: {} });
+    await dispatcher.flush();
+    expect(initSeen.length).toBe(1);
+    expect(initSeen[0]?.redirect).toBe("manual");
+    expect(dispatcher.listDeliveries()[0]!.status).toBe("failed");
+    await dispatcher.stop();
+  });
+});
+
 describe("SSRF guard + persistence", () => {
   it("blocks loopback/private/link-local targets by default", async () => {
     await expect(assertUrlSafe("http://127.0.0.1:8080/x")).rejects.toThrow(/SSRF|private|loopback/i);
@@ -279,6 +386,33 @@ describe("SSRF guard + persistence", () => {
     expect(delivery.status).toBe("failed");
     expect(delivery.attempts).toBe(1);
     await dispatcher.stop();
+  });
+
+  it("blocks IPv4-mapped IPv6 in dotted-quad AND hex-group forms (URL-normalized) by SSRF guard", async () => {
+    // Node's URL normalizes `http://[::ffff:10.0.0.1]/` to hex groups like
+    // `[::ffff:a00:1]`; ALL of these must be blocked.
+    for (const url of [
+      "http://[::ffff:10.0.0.1]/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://[::ffff:169.254.169.254]/",
+      "http://[::ffff:a00:1]/",
+      "http://[0:0:0:0:0:ffff:7f00:1]/",
+      "http://[0:0:0:0:0:ffff:a9fe:a9fe]/",
+      "http://[::ffff:192.168.1.10]/",
+      "http://[::ffff:172.16.0.1]/",
+      "http://[64:ff9b::a00:1]/", // NAT64 well-known prefix -> 10.0.0.1
+      "http://[::]/", // unspecified
+      "http://[fc00::1]/", // unique local
+      "http://[fd12:3456::1]/",
+      "http://[fe80::1]/", // link-local
+      "http://[ff02::1]/", // multicast
+    ]) {
+      await expect(assertUrlSafe(url), url).rejects.toThrow(/SSRF|private|blocked/i);
+    }
+    // A public IPv6 literal still resolves fine.
+    await expect(
+      assertUrlSafe("http://[2606:4700:4700::1111]/x", { resolveHost: async () => ["2606:4700:4700::1111"] }),
+    ).resolves.toBeInstanceOf(URL);
   });
 
   it("persists subscriptions + deliveries and reloads them on recreation", async () => {

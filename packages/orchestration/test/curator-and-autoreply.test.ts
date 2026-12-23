@@ -188,6 +188,67 @@ describe("Curator multi-source unified pipeline", () => {
     await curator.stop();
   });
 
+  it("never silently falls back to an unrelated agent when the configured summarizer is unavailable", async () => {
+    const dir = tempDir("orch-cur-no-fallback-");
+    const gw = new InMemoryGateway();
+    const echo = new EchoAgent("echo");
+    const pool = new AgentPool({ adapters: [echo] });
+    // summarizerAgentId is "llm-api" (default): registered adapters only contain
+    // "echo", so the curator MUST use the extractive fallback and MUST NOT run
+    // any unrelated agent.
+    const curator = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000, agentPool: pool });
+    curator.onEvents([
+      { ...makeMessageEvent({ eventId: "nf1", sourceId: "source-a", message: makeMessage({ sourceId: "source-a", nativeId: "nf1", text: "roadmap planning note" }) }), seq: 1 },
+    ]);
+    const summary = await curator.flush();
+    expect(summary).not.toBeNull();
+    expect(summary!.method).toBe("extractive");
+    expect(echo.prompts).toEqual([]); // no unrelated agent was ever invoked
+    await pool.shutdown();
+    await curator.stop();
+  });
+
+  it("doFlush restores the batch on a transient upsertMemory error and succeeds on the next flush()", async () => {
+    const dir = tempDir("orch-cur-retry-");
+    const gw = new InMemoryGateway();
+    // Fail the first upsertMemory call, then succeed.
+    let calls = 0;
+    const originalUpsert = gw.upsertMemory.bind(gw);
+    gw.upsertMemory = async (item) => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient L4 error");
+      return originalUpsert(item);
+    };
+    const curator = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000 });
+    const msgA = makeMessage({ sourceId: "source-a", nativeId: "ra1", conversationNativeId: "ca", text: "Alpha roadmap planning" });
+    const msgB = makeMessage({ sourceId: "source-a", nativeId: "ra2", conversationNativeId: "ca", text: "Agreed roadmap is on track" });
+    curator.onEvents([
+      { ...makeMessageEvent({ eventId: "re1", sourceId: "source-a", message: msgA }), seq: 1 },
+      { ...makeMessageEvent({ eventId: "re2", sourceId: "source-a", message: msgB }), seq: 2 },
+    ]);
+    expect(curator.pendingCount()).toBe(2);
+    // First flush fails on the transient L4 error and REPORTS the failure.
+    await expect(curator.flush()).rejects.toThrow(/transient L4 error/);
+    // The batch was not dropped: it is restored back to pending.
+    expect(curator.pendingCount()).toBe(2);
+    expect(gw.memories.length).toBe(0);
+
+    // A message arriving while the batch is restored must be merged AFTER it.
+    const msgC = makeMessage({ sourceId: "wechat", nativeId: "rw1", conversationNativeId: "cw", text: "Follow up on roadmap doc" });
+    curator.onEvents([{ ...makeMessageEvent({ eventId: "re3", sourceId: "wechat", message: msgC }), seq: 3 }]);
+    expect(curator.pendingCount()).toBe(3);
+
+    // Next flush succeeds and persists the restored + newly arrived messages.
+    const summary = await curator.flush();
+    expect(summary).not.toBeNull();
+    expect(summary!.messageCount).toBe(3);
+    expect(summary!.sourceIds.sort()).toEqual(["source-a", "wechat"]);
+    expect(gw.memories.length).toBeGreaterThan(0);
+    expect(curator.pendingCount()).toBe(0);
+    expect(gw.queryMemoriesSync({ query: "roadmap" }).length).toBeGreaterThanOrEqual(1);
+    await curator.stop();
+  });
+
   it("maxBatchSize forces an early flush without waiting for the quiet window", async () => {
     const dir = tempDir("orch-cur-");
     const gw = new InMemoryGateway();
@@ -367,6 +428,74 @@ describe("Auto-Reply safety invariants", () => {
     expect(out.length).toBe(1);
     expect(out[0]!.outcome).toBe("failed");
     expect(out[0]!.errorMessage).toContain("gateway unreachable");
+    await engine.stop();
+  });
+
+  it("a failed agent draft NEVER proposes error text via requestAction (0 calls, outcome failed/draft_failed)", async () => {
+    const dir = tempDir("orch-ar-fail-");
+    const gw = new InMemoryGateway();
+    // Agent adapter that throws while drafting.
+    const throwingAgent: AgentAdapter = {
+      id: "boom",
+      kind: "http",
+      descriptor: { id: "boom", kind: "http", label: "boom", implemented: true },
+      async isAvailable(): Promise<boolean> {
+        return true;
+      },
+      async run(): Promise<AgentRunResult> {
+        throw new Error("upstream model exploded with Bearer sk-secret-token and ?token=abc123");
+      },
+    };
+    const pool = new AgentPool({ adapters: [throwingAgent] });
+    const engine = new AutoReplyEngine({
+      gateway: gw,
+      stateDir: dir,
+      agentPool: pool,
+      defaultAgentId: "boom",
+      rules: [
+        {
+          id: "agent-cmd",
+          commandPrefixes: ["/agent"],
+          reply: { mode: "agent", prompt: "Reply to: {{prompt}}" },
+        },
+      ],
+    });
+    const message = makeMessage({ sourceId: "source-a", nativeId: "a8", text: "/agent draft something" });
+    const out = await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-draft-fail", sourceId: "source-a", message }), seq: 1 });
+    expect(out.length).toBe(1);
+    const s = out[0]!;
+    expect(s.outcome).toBe("failed");
+    expect(s.errorCode).toBe("draft_failed");
+    expect(s.replyText).toBe("");
+    // The write path was NEVER called: no error text is ever proposed as a chat message.
+    expect(gw.actionRequests.length).toBe(0);
+    expect(gw.actionRequests).toEqual([]);
+    // The failure is recorded and its error text is sanitized (no tokens/query secrets).
+    const proposals = engine.listProposals();
+    expect(proposals.length).toBe(1);
+    expect(proposals[0]!.outcome).toBe("failed");
+    expect(proposals[0]!.errorCode).toBe("draft_failed");
+    expect(proposals[0]!.text).toBe("");
+    expect(proposals[0]!.errorMessage).not.toContain("sk-secret-token");
+    expect(proposals[0]!.errorMessage).not.toContain("abc123");
+    await pool.shutdown();
+    await engine.stop();
+  });
+
+  it("an agent-mode rule with no agentPool configured fails the proposal without calling requestAction", async () => {
+    const dir = tempDir("orch-ar-fail-");
+    const gw = new InMemoryGateway();
+    const engine = new AutoReplyEngine({
+      gateway: gw,
+      stateDir: dir,
+      rules: [{ id: "agent-cmd", commandPrefixes: ["/agent"], reply: { mode: "agent", prompt: "Reply: {{prompt}}" } }],
+    });
+    const message = makeMessage({ sourceId: "source-a", nativeId: "a9", text: "/agent hello" });
+    const out = await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-no-pool", sourceId: "source-a", message }), seq: 1 });
+    expect(out.length).toBe(1);
+    expect(out[0]!.outcome).toBe("failed");
+    expect(out[0]!.errorCode).toBe("draft_failed");
+    expect(gw.actionRequests.length).toBe(0);
     await engine.stop();
   });
 });

@@ -224,7 +224,60 @@ export class AutoReplyEngine {
     try {
       replyText = await this.draftReply(rule, message, match);
     } catch (err) {
-      replyText = `[auto-reply:${rule.id}] failed to draft reply: ${(err as Error)?.message ?? "unknown error"}`;
+      // A failed draft MUST NEVER become a chat message. Record the failure
+      // and return early without ever calling `gateway.requestAction`.
+      const createdAtMs = this.now();
+      const action = rule.action ?? "reply_message";
+      const requestedBy = `auto-reply:${rule.id}`;
+      const errorMessage = sanitizeDraftError(err);
+      const record: AutoReplyProposalRecord = {
+        proposalId: `prop_${idempotencyKey.slice(-12)}`,
+        ruleId: rule.id,
+        eventId: event.event_id,
+        eventSeq: event.seq,
+        sourceId: message.source_id,
+        conversationUrn: message.conversation_urn,
+        action,
+        text: "",
+        idempotencyKey,
+        requestedBy,
+        outcome: "failed",
+        errorCode: "draft_failed",
+        errorMessage,
+        createdAtMs,
+      };
+      this.processed.set(idempotencyKey, record);
+      this.persist();
+      const summary: AutoReplySummary = {
+        ruleId: rule.id,
+        eventId: event.event_id,
+        sourceId: message.source_id,
+        conversationUrn: message.conversation_urn,
+        mode: match.mode,
+        command: match.command,
+        prompt: match.prompt,
+        action,
+        idempotencyKey,
+        requestedBy,
+        replyText: "",
+        outcome: "failed",
+        errorCode: "draft_failed",
+        errorMessage,
+      };
+      this.bus.emit("approval.action.proposed", "approval", {
+        proposalId: record.proposalId,
+        ruleId: rule.id,
+        sourceId: message.source_id,
+        conversationUrn: message.conversation_urn,
+        action,
+        idempotencyKey,
+        requestedBy,
+        outcome: "failed",
+        errorCode: "draft_failed",
+        errorMessage,
+        replyPreview: "",
+      });
+      return summary;
     }
     const action = rule.action ?? "reply_message";
     const args: Record<string, unknown> = {
@@ -400,6 +453,20 @@ export class AutoReplyEngine {
 function nativeConversationId(conversationUrn: string): string {
   const parts = conversationUrn.split("/");
   return parts[parts.length - 1] ?? conversationUrn;
+}
+
+/**
+ * Sanitize a draft failure message before persisting/emitting it: strip
+ * credential-looking query params and bearer tokens, collapse whitespace and
+ * bound the length.
+ */
+function sanitizeDraftError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "unknown error");
+  let out = raw;
+  out = out.replace(/([?&](?:key|token|secret|sig|signature)=)[^&\s]+/gi, "$1***");
+  out = out.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer ***");
+  out = out.replace(/\s+/g, " ").trim();
+  return out.slice(0, 300);
 }
 
 function normalizeRule(rule: AutoReplyRule): AutoReplyRule {

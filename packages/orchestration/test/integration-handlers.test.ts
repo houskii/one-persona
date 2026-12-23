@@ -208,6 +208,9 @@ describe("Orchestrator bus fan-out to webhooks", () => {
       gateway: gw,
       stateDir: dir,
       pollIntervalMs: 200,
+      // Hermetic: never auto-register built-in CLI adapters (a real host
+      // `codex`/`claude` binary on $PATH must never be spawned by tests).
+      agentPool: { registerBuiltinCli: false },
       curator: { batchWindowMs: 40 },
       webhooks: { allowPrivateNetworks: true, baseRetryDelayMs: 5 },
       autoReply: { rules: [] },

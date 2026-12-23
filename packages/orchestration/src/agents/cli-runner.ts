@@ -224,10 +224,10 @@ export class CliAgentRunner {
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let truncated = false;
-    let killedReason: "timed_out" | "cancelled" | null = null;
+    let killedReason: "timed_out" | "cancelled" | "output_limit" | null = null;
     let spawnError: Error | null = null;
 
-    const terminateNow = async (reason: "timed_out" | "cancelled"): Promise<void> => {
+    const terminateNow = async (reason: "timed_out" | "cancelled" | "output_limit"): Promise<void> => {
       if (killedReason === null) killedReason = reason;
       await proc.terminate();
     };
@@ -242,17 +242,26 @@ export class CliAgentRunner {
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
+    // A stream that overflows `maxOutputBytes` is treated as runaway: capture
+    // stops being the answer, and the WHOLE process group is terminated
+    // immediately so the child cannot keep spamming stdout/stderr forever.
+    const onOverflow = (): void => {
+      truncated = true;
+      void terminateNow("output_limit");
+    };
+
     child.stdout?.on("data", (chunk: Buffer) => {
+      if (killedReason !== null) return;
       const remaining = maxOutputBytes - stdoutBytes;
       if (remaining <= 0) {
-        truncated = true;
+        onOverflow();
         return;
       }
       if (chunk.length > remaining) {
         const slice = chunk.subarray(0, remaining);
         stdoutBytes += slice.length;
         stdout += slice.toString("utf8");
-        truncated = true;
+        onOverflow();
         return;
       }
       stdoutBytes += chunk.length;
@@ -260,11 +269,16 @@ export class CliAgentRunner {
       opts.onOutput?.(chunk.toString("utf8"));
     });
     child.stderr?.on("data", (chunk: Buffer) => {
+      if (killedReason !== null) return;
       const remaining = maxOutputBytes - stderrBytes;
-      if (remaining <= 0) return;
+      if (remaining <= 0) {
+        onOverflow();
+        return;
+      }
       if (chunk.length > remaining) {
         stderr += chunk.subarray(0, remaining).toString("utf8");
         stderrBytes = maxOutputBytes;
+        onOverflow();
         return;
       }
       stderrBytes += chunk.length;
@@ -287,8 +301,10 @@ export class CliAgentRunner {
         const msg =
           status === "timed_out"
             ? `agent ${this.config.id} timed out after ${timeoutMs}ms`
-            : `agent ${this.config.id} was cancelled`;
-        throw new AgentRunError(msg, status, { exitCode: code, stderr });
+            : status === "output_limit"
+              ? `agent ${this.config.id} output exceeded maxOutputBytes (${maxOutputBytes} bytes)`
+              : `agent ${this.config.id} was cancelled`;
+        throw new AgentRunError(msg, status === "output_limit" ? "failed" : status, { exitCode: code, stderr });
       }
       if (spawnError) {
         throw new AgentRunError(

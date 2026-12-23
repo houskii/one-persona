@@ -146,16 +146,97 @@ function isPrivateIPv4(ip: string): boolean {
   return false;
 }
 
+/**
+ * Parse an IPv6 literal into its 8 16-bit groups. Handles the `::` ellipsis
+ * and an embedded dotted-quad IPv4 tail (`::ffff:10.0.0.1`) in BOTH the
+ * textual and the canonical hex-group form Node's `URL` produces
+ * (`::ffff:a00:1`, `0:0:0:0:0:ffff:a9fe:a9fe`). Returns null when `ip` is not
+ * a valid IPv6 literal.
+ */
+function parseIPv6Groups(ip: string): number[] | null {
+  let text = ip.toLowerCase().trim();
+  // Strip a zone identifier (`fe80::1%en0`) and surrounding brackets.
+  const zone = text.indexOf("%");
+  if (zone !== -1) text = text.slice(0, zone);
+  text = text.replace(/^\[|\]$/g, "");
+  if (text === "") return null;
+  // Embedded dotted-quad tail (e.g. `::ffff:10.0.0.1` or `0:0:0:0:0:ffff:10.0.0.1`)
+  // -> replace the dotted quad with its two hex groups before expansion.
+  let v4Groups: number[] = [];
+  const lastColon = text.lastIndexOf(":");
+  const afterLastColon = lastColon === -1 ? text : text.slice(lastColon + 1);
+  if (afterLastColon.includes(".")) {
+    if (lastColon === -1) return null;
+    const parts = afterLastColon.split(".");
+    if (parts.length !== 4) return null;
+    const octets = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number.parseInt(p, 10) : NaN));
+    if (octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) return null;
+    v4Groups = [
+      ((octets[0]! << 8) | octets[1]!) & 0xffff,
+      ((octets[2]! << 8) | octets[3]!) & 0xffff,
+    ];
+    text = `${text.slice(0, lastColon + 1)}${v4Groups[0]!.toString(16)}:${v4Groups[1]!.toString(16)}`;
+  }
+  const parseSide = (side: string): number[] | null => {
+    if (side === "") return [];
+    const out: number[] = [];
+    for (const p of side.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+      out.push(Number.parseInt(p, 16));
+    }
+    return out;
+  };
+  const doubleColon = text.indexOf("::");
+  let groups: number[];
+  if (doubleColon === -1) {
+    const side = parseSide(text);
+    if (!side) return null;
+    groups = side;
+  } else {
+    if (text.indexOf("::", doubleColon + 2) !== -1) return null; // at most one `::`
+    const head = parseSide(text.slice(0, doubleColon));
+    const tail = parseSide(text.slice(doubleColon + 2));
+    if (!head || !tail) return null;
+    const explicit = head.length + tail.length;
+    if (explicit > 7) return null;
+    groups = [...head, ...new Array<number>(8 - explicit).fill(0), ...tail];
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+function ipv4FromGroups(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+/** True when `ip` is a loopback/private/link-local/reserved address (IPv4 or IPv6). */
 function isPrivateIp(ip: string): boolean {
   const version = isIP(ip);
   if (version === 4) return isPrivateIPv4(ip);
   if (version === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === "::1" || lower === "::") return true;
-    if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true;
-    if (lower.startsWith("::ffff:")) {
-      const v4 = lower.slice("::ffff:".length);
-      if (isIP(v4) === 4) return isPrivateIPv4(v4);
+    const groups = parseIPv6Groups(ip);
+    if (!groups) return true; // unparseable literal: fail closed
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
+    // Unspecified `::` and loopback `::1`.
+    if (groups.every((g) => g === 0)) return true;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) return true;
+    // fc00::/7 (unique local: fc00-fdff) and fe80::/10 (link-local: fe80-febf).
+    if ((g0 & 0xfe00) === 0xfc00) return true;
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // ff00::/8 multicast.
+    if ((g0 & 0xff00) === 0xff00) return true;
+    // IPv4-mapped `::ffff:0:0/96` (dotted-quad OR hex-group form, e.g.
+    // `::ffff:a00:1` or `0:0:0:0:0:ffff:7f00:1`): extract the 4 octets and
+    // run the IPv4 check.
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+      return isPrivateIPv4(ipv4FromGroups(g6, g7));
+    }
+    // IPv4-compatible `::/96` (deprecated) also embeds an IPv4 address.
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isPrivateIPv4(ipv4FromGroups(g6, g7));
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` embedding a private IPv4.
+    if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isPrivateIPv4(ipv4FromGroups(g6, g7));
     }
     return false;
   }
@@ -269,6 +350,8 @@ export class WebhookDispatcher {
   private readonly inFlightTimers = new Map<string, NodeJS.Timeout>();
   private readonly activeDeliveries = new Set<Promise<void>>();
   private readonly stoppedResolvers = new Set<() => void>();
+  /** Per-attempt AbortControllers for in-flight HTTP requests (aborted on stop()). */
+  private readonly activeRequests = new Set<AbortController>();
   private stopping = false;
   /** Every secret ever registered (redacts outgoing payloads + logs). */
   private readonly knownSecrets = new Set<string>();
@@ -408,6 +491,11 @@ export class WebhookDispatcher {
   }
 
   dispatchFromBusEvent(event: OrchestrationEvent): void {
+    // Never fan out webhook lifecycle events (`webhook.delivery.succeeded`,
+    // `webhook.delivery.failed`, `webhook.subscription.added`, ...): a
+    // subscription with `eventTypes: ["*"]` would otherwise recursively
+    // deliver its own delivery events in an infinite feedback loop.
+    if (event.topic === "webhook" || event.type.startsWith("webhook.")) return;
     const payload = event.payload as Record<string, unknown> | null;
     const sourceId =
       payload && typeof payload === "object" && typeof (payload as { sourceId?: unknown }).sourceId === "string"
@@ -474,13 +562,17 @@ export class WebhookDispatcher {
     }
   }
 
-  /** Cancel retry timers and wait for in-flight requests (dispatcher shutdown). */
+  /** Cancel retry timers, abort in-flight requests and wait for deliveries to settle (dispatcher shutdown). */
   async stop(): Promise<void> {
     this.stopping = true;
     for (const timer of this.inFlightTimers.values()) clearTimeout(timer);
     this.inFlightTimers.clear();
     for (const resolve of this.stoppedResolvers) resolve();
     this.stoppedResolvers.clear();
+    // Abort every in-flight HTTP attempt so shutdown never hangs on a slow or
+    // unreachable receiver.
+    for (const controller of this.activeRequests) controller.abort();
+    this.activeRequests.clear();
     await Promise.allSettled([...this.activeDeliveries]);
   }
 
@@ -502,6 +594,10 @@ export class WebhookDispatcher {
       if (!delivery) return;
       let attempt = 0;
       for (;;) {
+        // Stop retry loops immediately: check at the top of EVERY iteration
+        // (including after waking from the retry sleep) and never make another
+        // attempt once `stop()` has been requested.
+        if (this.stopping) return;
         attempt += 1;
         const atMs = this.now();
         delivery.attempts = attempt;
@@ -526,6 +622,10 @@ export class WebhookDispatcher {
           error: outcome.error,
         };
         this.pushAttempt(deliveryId, attemptRecord);
+
+        // A stop() aborted this in-flight attempt: settle without recording a
+        // terminal failure or scheduling any retry.
+        if (this.stopping) return;
 
         if (outcome.ok) {
           delivery.status = "delivered";
@@ -634,6 +734,7 @@ export class WebhookDispatcher {
     };
 
     const controller = new AbortController();
+    this.activeRequests.add(controller);
     const timer = setTimeout(() => controller.abort(), sub.timeoutMs);
     timer.unref?.();
     try {
@@ -642,12 +743,25 @@ export class WebhookDispatcher {
         headers,
         body: rawBody,
         signal: controller.signal,
+        // SSRF guard: NEVER follow redirects. A public URL that 302s to
+        // `http://127.0.0.1:...` or an internal address must be rejected.
+        redirect: "manual",
       });
       // Drain/cancel the body without EVER storing it.
       try {
         await response.body?.cancel();
       } catch {
         /* ignore */
+      }
+      // 3xx responses: a redirect is a terminal, non-retryable failure (the
+      // target could be an internal/loopback address that bypasses the guard).
+      if (response.status >= 300 && response.status < 400) {
+        return {
+          ok: false,
+          statusCode: response.status,
+          error: "webhook redirects are blocked by SSRF guard",
+          retryable: false,
+        };
       }
       if (response.ok) return { ok: true, statusCode: response.status, retryable: false };
       return {
@@ -665,6 +779,7 @@ export class WebhookDispatcher {
       };
     } finally {
       clearTimeout(timer);
+      this.activeRequests.delete(controller);
     }
   }
 

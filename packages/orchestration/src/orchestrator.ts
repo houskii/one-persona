@@ -151,13 +151,15 @@ export class Orchestrator {
     this.eventPump.start();
   }
 
-  /** Stop everything cleanly: pump, scheduler, agent pool, webhooks. Idempotent. */
+  /** Stop everything cleanly: pump, scheduler, curator, auto-reply, webhooks, agent pool. Idempotent. */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
     this.started = false;
     await this.eventPump.stop();
     await this.scheduler.stop();
+    // Tear down the curator's debounce timer + in-flight flush chain.
+    await this.curator.stop();
     await this.autoReply.stop();
     await this.webhooks.stop();
     await this.agentPool.shutdown();

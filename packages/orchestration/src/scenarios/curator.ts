@@ -328,9 +328,17 @@ export class CuratorScenario {
     const summary = await this.summarizeBatch(batch, batchId, finishedAtMs);
 
     // Persist digest items back into L4 memory (kind summary/decision/todo).
+    // On a transient L4 error, restore the un-persisted batch to the FRONT of
+    // `this.pending` (merging any messages that arrived meanwhile) so buffered
+    // messages are never silently dropped, then rethrow for the caller.
     const persisted: CuratorDigestItem[] = summary.digestItems;
-    for (const item of persisted) {
-      await this.gateway.upsertMemory(this.toContextItem(item));
+    try {
+      for (const item of persisted) {
+        await this.gateway.upsertMemory(this.toContextItem(item));
+      }
+    } catch (err) {
+      this.restorePending(batch);
+      throw err;
     }
 
     // Update incrementally the people/topic graph.
@@ -366,6 +374,22 @@ export class CuratorScenario {
     return result;
   }
 
+  /**
+   * Put a failed batch back at the FRONT of `this.pending`, preserving any
+   * messages that arrived while the flush was in flight (they go after the
+   * restored batch, in arrival order).
+   */
+  private restorePending(batch: PendingBatch): void {
+    const current = this.pending;
+    if (current) {
+      // Merge: restored batch first, then newly arrived messages.
+      batch.messages = [...batch.messages, ...current.messages];
+      for (const source of current.sources) batch.sources.add(source);
+      for (const conv of current.conversations) batch.conversations.add(conv);
+    }
+    this.pending = batch;
+  }
+
   // -------------------------------------------------------------------------
   // Summarization
   // -------------------------------------------------------------------------
@@ -382,14 +406,18 @@ export class CuratorScenario {
     const texts = batch.messages.map((m) => m.message.text).filter((t) => t.trim() !== "");
     const extractive = buildExtractiveDigest(batch.messages, batchId, nowMs);
 
-    // Try the optional agent/LLM summarizer; fall back deterministically.
+    // Try the optional agent/LLM summarizer ONLY when the explicitly configured
+    // summarizer adapter is registered AND available. Never silently fall back
+    // to an unrelated built-in CLI binary (e.g. a real host `codex`/`claude` on
+    // $PATH) — that would spawn external LLM CLIs from hermetic tests.
     if (this.agentPool) {
-      const agent = await this.agentPool.resolveAgent(this.summarizerAgentId).catch(() => undefined);
-      if (agent) {
+      const adapter = this.agentPool.getAdapter(this.summarizerAgentId);
+      const available = adapter ? await adapter.isAvailable().catch(() => false) : false;
+      if (adapter && available) {
         try {
           const prompt = this.buildSummarizerPrompt(batch);
           const res = await this.agentPool.run(
-            agent.id,
+            this.summarizerAgentId,
             { prompt, system: "You are a context curator. Reply with JSON only." },
             { timeoutMs: 20_000, metadata: { scenario: "curator", batchId } },
           );

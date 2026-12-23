@@ -125,13 +125,19 @@ export function spawnProcessGroup(spec: SpawnSpec): RunningProcess {
 
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+  const groupEmpty = (): boolean => pid === undefined || !isPosix || !groupAlive(pid);
+
   const terminate = async (): Promise<void> => {
-    if (exited) return;
+    // Only skip teardown when the DIRECT child has exited AND (on POSIX) the
+    // whole process group is already gone. A direct child that exited can
+    // still leave surviving grandchildren in its process group (`groupAlive`
+    // true) — those MUST be signalled too.
+    if (exited && groupEmpty()) return;
     signalGroup("SIGTERM");
     // Wait up to grace for the child to exit AND the group to empty out.
     const deadline = Date.now() + spec.killGraceMs;
     while (Date.now() < deadline) {
-      if (exited && (pid === undefined || !groupAlive(pid))) break;
+      if (exited && groupEmpty()) break;
       await sleep(10);
     }
     if (pid !== undefined) {
@@ -146,6 +152,10 @@ export function spawnProcessGroup(spec: SpawnSpec): RunningProcess {
       const hardDeadline = Date.now() + 2000;
       while (!exited && Date.now() < hardDeadline) await sleep(10);
     }
+    // Wait for surviving group members to actually disappear after SIGKILL
+    // (bounded), so callers observe a fully torn-down tree.
+    const groupDeadline = Date.now() + 2000;
+    while (!groupEmpty() && Date.now() < groupDeadline) await sleep(10);
   };
 
   return {

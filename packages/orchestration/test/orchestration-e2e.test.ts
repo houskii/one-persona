@@ -410,6 +410,9 @@ describe("Orchestrator + real op-contextd E2E (two distinct sources)", () => {
       gateway: client,
       stateDir,
       pollIntervalMs: 40,
+      // Hermetic: never auto-register built-in CLI adapters (a real host
+      // `codex`/`claude` binary on $PATH must never be spawned by tests).
+      agentPool: { registerBuiltinCli: false },
       curator: { batchWindowMs: 150, maxBatchSize: 50 },
       webhooks: { allowPrivateNetworks: true, baseRetryDelayMs: 10 },
       autoReply: { rules: autoReplyRules },
@@ -521,6 +524,9 @@ describe("Orchestrator + real op-contextd E2E (two distinct sources)", () => {
         gateway: client,
         stateDir,
         pollIntervalMs: 40,
+        // Hermetic: never auto-register built-in CLI adapters (a real host
+        // `codex`/`claude` binary on $PATH must never be spawned by tests).
+        agentPool: { registerBuiltinCli: false },
         curator: { batchWindowMs: 150, maxBatchSize: 50 },
         webhooks: { allowPrivateNetworks: true, baseRetryDelayMs: 10 },
         autoReply: { rules: autoReplyRules },
