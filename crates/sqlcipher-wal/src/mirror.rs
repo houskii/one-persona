@@ -31,7 +31,8 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::crypto::{decrypt_page, verify_page1, CipherError, CipherProfile, PAGE_SIZE};
 use crate::wal::{
-    parse_frames_from, WalHeader, WAL_HEADER_SIZE,
+    parse_frames_from, wal_checksum, WalFrameHeader, WalHeader, WAL_FRAME_HEADER_SIZE,
+    WAL_HEADER_SIZE,
 };
 
 /// Poll interval between retries when the source is being modified.
@@ -350,9 +351,10 @@ impl SqlCipherMirror {
         Ok(RefreshOutcome::Applied { frames: applied })
     }
 
-    /// Full rebuild: stream-decrypt the whole source db page-by-page (+ committed
-    /// WAL frames) into a private temp file and atomically rename it over the
-    /// mirror. Uses O(1) memory (~128 KiB) regardless of source database size.
+    /// Full rebuild: stream-decrypt the source db page-by-page and stream the
+    /// WAL frame-by-frame (buffering at most one uncommitted SQLite transaction
+    /// in memory) into a private temp file, then atomically rename over the
+    /// mirror. Uses O(1) memory for the database and O(single-tx) for the WAL.
     fn rebuild_locked(&self, state: &mut MirrorState) -> Result<(), MirrorError> {
         let db_fp = stat_optional(&self.source_db)?.ok_or_else(|| {
             MirrorError::SourceNotFound(self.source_db.display().to_string())
@@ -390,7 +392,8 @@ impl SqlCipherMirror {
                 )));
             }
 
-            // Apply any committed WAL frames before atomically publishing the mirror.
+            // Stream committed WAL frames transaction-by-transaction directly
+            // onto `tmp` without loading the full WAL into memory.
             let wal_fp = stat_optional(&self.source_wal)?;
             let mut last_wal_offset = WAL_HEADER_SIZE as u64;
             let mut last_salts = None;
@@ -399,28 +402,70 @@ impl SqlCipherMirror {
             let mut db_size_pages = page_count as u32;
             let mut current_len = db_len as u64;
             if let Some(wal_fp) = wal_fp {
-                let bytes = self.read_source_consistent(&self.source_wal, wal_fp)?;
-                if bytes.len() >= WAL_HEADER_SIZE {
-                    let header = WalHeader::parse(&bytes[..WAL_HEADER_SIZE])?;
-                    let (frames, committed_end, wal_db_size, next_checksum, salt_mismatch, scanned) =
-                        parse_frames_from(
-                            &bytes,
-                            &header,
-                            WAL_HEADER_SIZE,
-                            (header.checksum1, header.checksum2),
-                        )?;
-                    let _ = salt_mismatch;
-                    for frame in &frames {
-                        let plain =
-                            decrypt_page(self.profile, &self.key, frame.header.page_no, &frame.page)?;
-                        let plain = normalize_mirror_page1(self.profile, frame.header.page_no, plain);
-                        let offset = (frame.header.page_no as u64 - 1) * PAGE_SIZE as u64;
-                        tmp.seek(SeekFrom::Start(offset))?;
-                        tmp.write_all(&plain)?;
-                        if offset + PAGE_SIZE as u64 > current_len {
-                            current_len = offset + PAGE_SIZE as u64;
+                if wal_fp.len >= WAL_HEADER_SIZE as u64 {
+                    let wal_file = File::open(&self.source_wal)?;
+                    let mut wal_reader = std::io::BufReader::with_capacity(64 * 1024, wal_file);
+                    let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+                    wal_reader.read_exact(&mut hdr_buf)?;
+                    let header = WalHeader::parse(&hdr_buf)?;
+                    let frame_size = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+                    let mut frame_buf = vec![0u8; frame_size];
+                    let mut running_ck = (header.checksum1, header.checksum2);
+                    let mut committed_ck = running_ck;
+                    let mut committed_end = WAL_HEADER_SIZE as u64;
+                    let mut wal_db_size = 0u32;
+                    let mut pending_tx: Vec<(u32, Vec<u8>)> = Vec::new();
+                    let mut pos = WAL_HEADER_SIZE as u64;
+
+                    while pos + frame_size as u64 <= wal_fp.len {
+                        match wal_reader.read_exact(&mut frame_buf) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                            Err(err) => return Err(MirrorError::Io(err)),
+                        }
+                        let fh = WalFrameHeader::parse(&frame_buf[..WAL_FRAME_HEADER_SIZE])?;
+                        if fh.salt1 != header.salt1 || fh.salt2 != header.salt2 {
+                            break;
+                        }
+                        let c_hdr = wal_checksum(header.magic, &frame_buf[0..8], running_ck);
+                        let (c0, c1) = wal_checksum(
+                            header.magic,
+                            &frame_buf[WAL_FRAME_HEADER_SIZE..],
+                            c_hdr,
+                        );
+                        if (c0, c1) != (fh.checksum1, fh.checksum2) {
+                            // Trailing corrupt/partial frame ends the valid prefix.
+                            break;
+                        }
+                        running_ck = (c0, c1);
+                        pending_tx.push((fh.page_no, frame_buf[WAL_FRAME_HEADER_SIZE..].to_vec()));
+                        pos += frame_size as u64;
+                        if fh.db_size != 0 {
+                            for (page_no, enc_page) in pending_tx.drain(..) {
+                                let plain = decrypt_page(self.profile, &self.key, page_no, &enc_page)?;
+                                let plain = normalize_mirror_page1(self.profile, page_no, plain);
+                                let offset = (page_no as u64 - 1) * PAGE_SIZE as u64;
+                                tmp.seek(SeekFrom::Start(offset))?;
+                                tmp.write_all(&plain)?;
+                                if offset + PAGE_SIZE as u64 > current_len {
+                                    current_len = offset + PAGE_SIZE as u64;
+                                }
+                            }
+                            committed_end = pos;
+                            committed_ck = running_ck;
+                            wal_db_size = fh.db_size;
                         }
                     }
+                    drop(wal_reader);
+
+                    // Confirm source_wal was not overwritten while streaming it.
+                    let after_wal = stat_optional(&self.source_wal)?;
+                    if after_wal != Some(wal_fp) {
+                        return Err(MirrorError::Transient(TransientMirrorError(
+                            "source wal changed while streaming full rebuild".into(),
+                        )));
+                    }
+
                     if wal_db_size > 0 {
                         let target = wal_db_size as u64 * PAGE_SIZE as u64;
                         tmp.set_len(target)?;
@@ -431,15 +476,11 @@ impl SqlCipherMirror {
                     last_wal_offset = committed_end;
                     last_salts = Some((header.salt1, header.salt2));
                     last_wal_magic = header.magic;
-                    last_wal_checksum = next_checksum;
-                    let _ = scanned;
+                    last_wal_checksum = committed_ck;
                 }
             }
 
             // Re-verify source_db is still unchanged before atomic publish.
-            // (If only source_wal grew after read_source_consistent, our mirror
-            // is still a consistent point-in-time snapshot at (db_fp, wal_fp)
-            // and the next incremental refresh() will apply the new WAL frames.)
             let after_db = stat_optional(&self.source_db)?;
             if after_db != Some(db_fp) {
                 return Err(MirrorError::Transient(TransientMirrorError(

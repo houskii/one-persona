@@ -327,6 +327,41 @@ impl FixtureAccount {
             &self.account_dir.join("db_storage/message/message_0.db-wal"),
         );
     }
+
+    /// Insert a row with explicit `(local_id, server_id_int, sort_seq)` and re-encrypt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_raw_row(
+        &self,
+        talker: &str,
+        local_id: i64,
+        server_id: i64,
+        sort_seq: i64,
+        create_time_s: i64,
+        sender_rowid: i64,
+        content: &str,
+    ) {
+        let plain = self.plain_dir.join("message_0.db");
+        let table = msg_table_for(talker);
+        let conn = Connection::open(&plain).unwrap();
+        conn.execute(
+            &format!(
+                "INSERT INTO {table} (local_id, server_id, local_type, sort_seq, create_time, real_sender_id, message_content)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)"
+            ),
+            rusqlite::params![local_id, server_id, sort_seq, create_time_s, sender_rowid, content],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        drop(conn);
+        write_encrypted(
+            CipherProfile::WeChat4,
+            &self.key,
+            &plain,
+            &self.plain_dir.join("message_0.db-wal"),
+            &self.account_dir.join("db_storage/message/message_0.db"),
+            &self.account_dir.join("db_storage/message/message_0.db-wal"),
+        );
+    }
 }
 
 impl Drop for FixtureAccount {

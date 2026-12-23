@@ -304,9 +304,22 @@ fn page1_matches_wechat(path: &Path, keys: &KeyStore, names: &[&str]) -> bool {
     false
 }
 
-/// True when page 1 of the account's `session.db` (or the first message shard)
-/// verifies against a key from `keys`. Matching by filename alone is not
-/// enough: multiple accounts share database filenames.
+/// Parse `message_<digits>.db` and return the numeric shard index, ignoring
+/// auxiliary databases such as `message_fts.db` or `message_resource.db`.
+fn numeric_message_shard_index(name: &str) -> Option<u64> {
+    let stem = name
+        .strip_prefix("message_")
+        .and_then(|s| s.strip_suffix(".db"))?;
+    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+        stem.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+/// True when page 1 of the account's `session.db` (or the first numeric
+/// `message_<digits>.db` shard) verifies against a key from `keys`. Matching
+/// by filename alone is not enough: multiple accounts share database filenames.
 fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
     let db_storage = db_storage_of(account_dir);
     let session_candidates = [
@@ -318,17 +331,20 @@ fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
             return true;
         }
     }
-    // Fall back to the first message shard.
+    // Fall back to the first numeric message_<digits>.db shard (never fts/resource).
     let msg_dir = db_storage.join("message");
     if let Ok(mut entries) = std::fs::read_dir(&msg_dir) {
-        let mut shards: Vec<String> = entries
+        let mut shards: Vec<(u64, String)> = entries
             .by_ref()
             .flatten()
-            .filter_map(|e| e.file_name().to_str().map(str::to_string))
-            .filter(|n| n.starts_with("message_") && n.ends_with(".db") && !n.ends_with("-wal"))
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let idx = numeric_message_shard_index(&name)?;
+                Some((idx, name))
+            })
             .collect();
-        shards.sort();
-        for shard in shards {
+        shards.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, shard) in shards {
             let path = msg_dir.join(&shard);
             let rel = format!("db_storage/message/{shard}");
             if page1_matches_wechat(&path, keys, &[rel.as_str(), shard.as_str()]) {
@@ -468,12 +484,13 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
 // Driver
 // ---------------------------------------------------------------------------
 
-/// Pending watermark for one message shard table: `(max_sort_seq,
-/// max_local_id)`. Polling queries `sort_seq > ? OR (sort_seq = ? AND
-/// local_id > ?)` and only falls back to a bounded create_time lookback when
-/// the table is empty.
+/// Per-`(shard, table)` high-water mark: exact lexicographical max tuple
+/// `(sort_seq, local_id)` observed in that `Msg_*` table. Polling queries
+/// `sort_seq > ? OR (sort_seq = ? AND local_id > ?)` per table so independent
+/// `local_id` spaces across tables or out-of-order `local_id` values can never
+/// synthesize a nonexistent watermark pair and skip new rows.
 #[derive(Debug, Clone, Copy, Default)]
-struct ShardWatermark {
+struct TableWatermark {
     max_sort_seq: i64,
     max_local_id: i64,
     has_rows: bool,
@@ -489,9 +506,9 @@ pub struct WeChatDriver {
     mirrors: HashMap<String, Arc<SqlCipherMirror>>,
     /// message shard db basenames (e.g. "message_0.db")
     shard_names: Vec<String>,
-    /// per-shard `(max_sort_seq, max_local_id)` high-water state
-    watermarks: HashMap<String, ShardWatermark>,
-    /// msg table names recently seen empty (so pollers avoid re-scanning)
+    /// per-`(shard, table)` exact `(sort_seq, local_id)` high-water state
+    watermarks: HashMap<(String, String), TableWatermark>,
+    /// recently emitted native ids for deduplication
     seen_messages: HashSet<String>,
     pub last_error: Option<String>,
 }
@@ -583,14 +600,8 @@ impl WeChatDriver {
         if let Ok(entries) = std::fs::read_dir(&msg_dir) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if let Some(stem) = name
-                    .strip_prefix("message_")
-                    .and_then(|s| s.strip_suffix(".db"))
-                {
-                    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
-                        let idx = stem.parse::<u64>().unwrap_or(u64::MAX);
-                        shards.push((idx, name));
-                    }
+                if let Some(idx) = numeric_message_shard_index(&name) {
+                    shards.push((idx, name));
                 }
             }
         }
@@ -631,45 +642,37 @@ impl WeChatDriver {
         Ok(changed)
     }
 
-    /// Seed the poller high-water marks: per shard, `(MAX(sort_seq),
-    /// MAX(local_id))` queried directly in SQL — no historical messages are
-    /// loaded into memory.
+    /// Seed per-`(shard, table)` high-water marks using the exact
+    /// lexicographically greatest `(sort_seq, local_id)` row in each `Msg_*`
+    /// table (`ORDER BY COALESCE(sort_seq, 0) DESC, local_id DESC LIMIT 1`).
     fn seed_baseline(&mut self) -> Result<(), DriverError> {
-        let mut watermarks: HashMap<String, ShardWatermark> = HashMap::new();
+        let mut watermarks: HashMap<(String, String), TableWatermark> = HashMap::new();
         for shard in &self.shard_names {
-            let wm = self.with_conn(shard, |conn| {
+            let table_wms: Vec<(String, TableWatermark)> = self.with_conn(shard, |conn| {
                 let tables = msg_tables(conn)?;
-                let mut wm = ShardWatermark::default();
+                let mut out = Vec::with_capacity(tables.len());
                 for table in tables {
-                    let (max_sort, max_local): (i64, i64) = conn.query_row(
-                        &format!(
-                            "SELECT COALESCE(MAX(sort_seq), 0), COALESCE(MAX(local_id), 0) FROM {table}"
-                        ),
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    let has_rows: i64 = conn.query_row(
-                        &format!("SELECT COUNT(*) FROM {table}"),
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    if has_rows > 0 {
-                        if !wm.has_rows {
-                            wm = ShardWatermark { max_sort_seq: max_sort, max_local_id: max_local, has_rows: true };
-                        } else {
-                            // Keep the global maximum per shard.
-                            if max_sort > wm.max_sort_seq {
-                                wm.max_sort_seq = max_sort;
-                            }
-                            if max_local > wm.max_local_id {
-                                wm.max_local_id = max_local;
-                            }
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT COALESCE(sort_seq, 0), local_id FROM {table}
+                         ORDER BY COALESCE(sort_seq, 0) DESC, local_id DESC LIMIT 1"
+                    ))?;
+                    let mut rows = stmt.query([])?;
+                    let wm = if let Some(r) = rows.next()? {
+                        TableWatermark {
+                            max_sort_seq: r.get(0)?,
+                            max_local_id: r.get(1)?,
+                            has_rows: true,
                         }
-                    }
+                    } else {
+                        TableWatermark::default()
+                    };
+                    out.push((table, wm));
                 }
-                Ok(wm)
+                Ok(out)
             })?;
-            watermarks.insert(shard.clone(), wm);
+            for (table, wm) in table_wms {
+                watermarks.insert((shard.clone(), table), wm);
+            }
         }
         self.watermarks = watermarks;
         Ok(())
@@ -1327,9 +1330,9 @@ impl WeChatDriver {
 
     // -- polling / events --------------------------------------------------
 
-    /// Poll newly committed messages using the per-shard high-water mark
-    /// `(max_sort_seq, max_local_id)`: only rows strictly past the watermark
-    /// are read from SQL (`sort_seq > ? OR (sort_seq = ? AND local_id > ?)`).
+    /// Poll newly committed messages using each `(shard, table)`'s exact
+    /// `(sort_seq, local_id)` high-water tuple: only rows strictly past that
+    /// table's watermark are read from SQL.
     pub fn poll_new_messages(&mut self) -> Result<Vec<ContextEvent>, DriverError> {
         if !self.refresh_all()? {
             return Ok(Vec::new());
@@ -1338,7 +1341,7 @@ impl WeChatDriver {
         let mut events = Vec::new();
         let shard_names = self.shard_names.clone();
         for shard in shard_names {
-            let wm_before = self.watermarks.get(&shard).copied().unwrap_or_default();
+            let wm_snapshot = self.watermarks.clone();
             let rows: Vec<(String, WeChatMessageRow)> = self.with_conn(&shard, |conn| {
                 let tables = msg_tables(conn)?;
                 let mut out = Vec::new();
@@ -1354,62 +1357,93 @@ impl WeChatDriver {
                     } else {
                         ""
                     };
-                    // Watermark is per shard; query rows past it. When the
-                    // table has no rows at baseline yet, use the shard-level
-                    // watermark (0/0) so the first commit is picked up.
-                    let (sort_seq, local_id) = if wm_before.has_rows {
-                        (wm_before.max_sort_seq, wm_before.max_local_id)
+                    let wm = wm_snapshot
+                        .get(&(shard.clone(), table.clone()))
+                        .copied()
+                        .unwrap_or_default();
+                    let mapped: Vec<(String, WeChatMessageRow)> = if wm.has_rows {
+                        let sql = format!(
+                            "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
+                                    COALESCE(m.create_time, 0), m.message_content, {sender_expr}
+                             FROM {table} m {join}
+                             WHERE COALESCE(m.sort_seq, 0) > ?1 OR (COALESCE(m.sort_seq, 0) = ?1 AND m.local_id > ?2)
+                             ORDER BY COALESCE(m.sort_seq, 0) ASC, m.local_id ASC LIMIT 500"
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        let res = stmt
+                            .query_map(rusqlite::params![wm.max_sort_seq, wm.max_local_id], |r| {
+                                let local_id: i64 = r.get(0)?;
+                                let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
+                                let native_id = match &server_id {
+                                    Some(sid) if !sid.is_empty() => sid.clone(),
+                                    _ => format!("{table}:{local_id}"),
+                                };
+                                Ok((
+                                    table.clone(),
+                                    WeChatMessageRow {
+                                        native_id,
+                                        local_id,
+                                        server_id: server_id.filter(|s| !s.is_empty()),
+                                        talker_id: table.clone(),
+                                        sender_id: r.get(6)?,
+                                        create_time_ms: normalize_ts_ms(r.get::<_, i64>(4)?),
+                                        local_type: r.get(2)?,
+                                        sort_seq: r.get(3)?,
+                                        content: content_string(&r.get::<_, SqlValue>(5)?),
+                                    },
+                                ))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        res
                     } else {
-                        (0, 0)
+                        let sql = format!(
+                            "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
+                                    COALESCE(m.create_time, 0), m.message_content, {sender_expr}
+                             FROM {table} m {join}
+                             ORDER BY COALESCE(m.sort_seq, 0) ASC, m.local_id ASC LIMIT 500"
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        let res = stmt
+                            .query_map([], |r| {
+                                let local_id: i64 = r.get(0)?;
+                                let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
+                                let native_id = match &server_id {
+                                    Some(sid) if !sid.is_empty() => sid.clone(),
+                                    _ => format!("{table}:{local_id}"),
+                                };
+                                Ok((
+                                    table.clone(),
+                                    WeChatMessageRow {
+                                        native_id,
+                                        local_id,
+                                        server_id: server_id.filter(|s| !s.is_empty()),
+                                        talker_id: table.clone(),
+                                        sender_id: r.get(6)?,
+                                        create_time_ms: normalize_ts_ms(r.get::<_, i64>(4)?),
+                                        local_type: r.get(2)?,
+                                        sort_seq: r.get(3)?,
+                                        content: content_string(&r.get::<_, SqlValue>(5)?),
+                                    },
+                                ))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        res
                     };
-                    let sql = format!(
-                        "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
-                                COALESCE(m.create_time, 0), m.message_content, {sender_expr}
-                         FROM {table} m {join}
-                         WHERE m.sort_seq > ?1 OR (m.sort_seq = ?1 AND m.local_id > ?2)
-                         ORDER BY m.sort_seq ASC, m.local_id ASC LIMIT 500"
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let mapped = stmt
-                        .query_map(rusqlite::params![sort_seq, local_id], |r| {
-                            let local_id: i64 = r.get(0)?;
-                            let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
-                            let native_id = match &server_id {
-                                Some(sid) if !sid.is_empty() => sid.clone(),
-                                _ => format!("{table}:{local_id}"),
-                            };
-                            Ok((
-                                table.clone(),
-                                WeChatMessageRow {
-                                    native_id,
-                                    local_id,
-                                    server_id: server_id.filter(|s| !s.is_empty()),
-                                    talker_id: table.clone(),
-                                    sender_id: r.get(6)?,
-                                    create_time_ms: normalize_ts_ms(r.get::<_, i64>(4)?),
-                                    local_type: r.get(2)?,
-                                    sort_seq: r.get(3)?,
-                                    content: content_string(&r.get::<_, SqlValue>(5)?),
-                                },
-                            ))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
                     out.extend(mapped);
                 }
                 Ok(out)
             })?;
-            let mut wm = wm_before;
-            for (_table, row) in &rows {
-                // Resolve the real talker (username) from the table name via
-                // the session list when possible; the Msg table only names
-                // itself. We look it up lazily below.
-                if !wm.has_rows
-                    || row.sort_seq > wm.max_sort_seq
-                    || (row.sort_seq == wm.max_sort_seq && row.local_id > wm.max_local_id)
+            for (table, row) in &rows {
+                let entry = self
+                    .watermarks
+                    .entry((shard.clone(), table.clone()))
+                    .or_default();
+                if !entry.has_rows
+                    || (row.sort_seq, row.local_id) > (entry.max_sort_seq, entry.max_local_id)
                 {
-                    wm.max_sort_seq = wm.max_sort_seq.max(row.sort_seq);
-                    wm.max_local_id = wm.max_local_id.max(row.local_id);
-                    wm.has_rows = true;
+                    entry.max_sort_seq = row.sort_seq;
+                    entry.max_local_id = row.local_id;
+                    entry.has_rows = true;
                 }
             }
             if !rows.is_empty() {
@@ -1444,7 +1478,6 @@ impl WeChatDriver {
                     self.seen_messages.insert(row.native_id.clone());
                 }
             }
-            self.watermarks.insert(shard, wm);
         }
         Ok(events)
     }
@@ -1775,5 +1808,60 @@ mod tests {
         assert_eq!(e.payload.get("conversation_urn").and_then(|v| v.as_str()), Some("op://wechat/conversation/wxid_grp"));
         // Second poll: no duplicate.
         assert!(driver.poll_new_messages().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keys_match_account_ignores_non_numeric_message_dbs() {
+        let fx = fixture_account("non-numeric-shard");
+        let root = std::env::temp_dir().join(format!("wx-nonnum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let acct = root.join("acct-fts-only");
+        std::fs::create_dir_all(acct.join("db_storage/message")).unwrap();
+        // Copy a valid encrypted db under message_fts.db (NOT message_<digits>.db).
+        std::fs::copy(
+            fx.account_dir.join("db_storage/message/message_0.db"),
+            acct.join("db_storage/message/message_fts.db"),
+        )
+        .unwrap();
+        let mut keys = KeyStore::new();
+        keys.insert("message_fts.db", fx.key);
+        assert!(
+            !keys_match_account(&keys, &acct),
+            "message_fts.db must not satisfy numeric shard account matching"
+        );
+        // Renaming to a numeric shard (message_1.db) with matching key succeeds.
+        std::fs::copy(
+            fx.account_dir.join("db_storage/message/message_0.db"),
+            acct.join("db_storage/message/message_1.db"),
+        )
+        .unwrap();
+        keys.insert("message_1.db", fx.key);
+        assert!(keys_match_account(&keys, &acct));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn poller_uses_exact_per_table_tuple_watermark_without_skipping_same_sort_seq() {
+        let fx = fixture_account("tuple-wm");
+        // Seed an extra row in wxid_bob's table with a HIGHER local_id (500)
+        // but LOWER sort_seq (10), and a row in wxid_grp with HIGHER sort_seq
+        // (5000) and LOWER local_id (20). Independent MAX(sort_seq)/MAX(local_id)
+        // would synthesize (5000, 500) and skip (5000, 21)!
+        fx.insert_raw_row("wxid_bob", 500, 990001, 10, 1735000001, 2, "old high local_id");
+        fx.insert_raw_row("wxid_grp", 20, 990002, 5000, 1735000500, 1, "high sort_seq low local_id");
+
+        let mut driver = WeChatDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        assert!(driver.poll_new_messages().unwrap().is_empty());
+
+        // Now insert a new row in wxid_grp with SAME sort_seq (5000) and
+        // local_id = 21 (< 500, > 20) plus integer server_id = 990003.
+        fx.insert_raw_row("wxid_grp", 21, 990003, 5000, 1735000501, 2, "must not be skipped");
+
+        let events = driver.poll_new_messages().unwrap();
+        assert_eq!(events.len(), 1, "new row (5000, 21) must not be skipped: {events:?}");
+        assert_eq!(
+            events[0].payload.get("native_id").and_then(|v| v.as_str()),
+            Some("990003")
+        );
     }
 }
