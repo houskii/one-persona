@@ -50,6 +50,20 @@ export interface StdioPluginHandlers {
   }) => unknown | Promise<unknown>;
   /** Optional custom health callback. */
   health?: () => PluginHealth;
+  /**
+   * Optional hook invoked when `plugin.initialize` arrives. Receives the
+   * gateway-provided `config`, `data_dir` and protocol metadata (the gateway
+   * passes the manifest entry's `config` here).
+   */
+  onInitialize?: (init: PluginInitializeParams) => void | Promise<void>;
+}
+
+/** `plugin.initialize` params sent by `op-contextd` (all fields optional). */
+export interface PluginInitializeParams {
+  protocol_version?: string;
+  config?: unknown;
+  data_dir?: string;
+  capabilities?: string[];
 }
 
 export interface StdioPluginOptions {
@@ -177,7 +191,11 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
       );
     }
     switch (method) {
-      case "plugin.initialize":
+      case "plugin.initialize": {
+        const init = (params ?? {}) as PluginInitializeParams;
+        if (handlers.onInitialize) {
+          await handlers.onInitialize(init);
+        }
         return {
           ok: true,
           protocol_version: "1.0",
@@ -185,6 +203,7 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
           role: manifest.role,
           capabilities: manifest.capabilities,
         };
+      }
       case "plugin.health": {
         const health: PluginHealth = handlers.health
           ? handlers.health()

@@ -31,3 +31,8 @@ tokio = { version = "1", features = [
 ] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+sqlcipher-wal = { path = "../sqlcipher-wal", features = ["test-util"] }
+hex = "0.4"
+md-5 = "0.10"

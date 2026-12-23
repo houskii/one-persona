@@ -1,0 +1,29 @@
+[package]
+name = "sqlcipher-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Pure-Rust SQLCipher page cipher + incremental read-only WAL mirror engine (no FFI)."
+
+[dependencies]
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = "0.12"
+md-5 = "0.10"
+hex = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+test-util = []
+
+[dev-dependencies]
+# Enable the hermetic fixture helpers (`encrypt_page`, `build_frame`,
+# `encrypt_db_and_wal`) for this crate's own integration tests.
+sqlcipher-wal = { path = ".", features = ["test-util"] }

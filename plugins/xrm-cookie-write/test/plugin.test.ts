@@ -1,0 +1,258 @@
+/**
+ * Unit tests for the xrm-cookie-write plugin: action specs, preview summaries,
+ * cookie loading / auth_required, execute against a local mock HTTP server.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { JSON_RPC_ERROR_CODES } from "@one-persona/protocol";
+
+import {
+  ACTIONS,
+  createCookieWriteRuntime,
+  normalizeCookiePayload,
+  readCookieFromFile,
+  type CookieWriteConfig,
+} from "../src/plugin.js";
+
+interface Recorded {
+  method: string;
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Record<string, unknown>;
+}
+
+function startMockServer(
+  handler: (req: Recorded, res: ServerResponse) => void,
+): Promise<{ server: Server; port: number; recorded: Recorded[] }> {
+  const recorded: Recorded[] = [];
+  return new Promise((resolve) => {
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(raw || "{}") as Record<string, unknown>;
+        } catch {
+          body = {};
+        }
+        const rec: Recorded = { method: req.method ?? "", url: req.url ?? "", headers: req.headers, body };
+        recorded.push(rec);
+        handler(rec, res);
+      });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      resolve({ server, port, recorded });
+    });
+  });
+}
+
+function json(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+describe("xrm-cookie-write plugin", () => {
+  let root: string;
+  let cookiePath: string;
+  let mock: Awaited<ReturnType<typeof startMockServer>>;
+  let server: Server;
+  let port: number;
+
+  beforeAll(async () => {
+    root = mkdtempSync(join(tmpdir(), "xrm-cookie-write-"));
+    cookiePath = join(root, "web-cookies.json");
+    writeFileSync(cookiePath, JSON.stringify({ cookie: "sid=abc123; csrf=xyz" }), "utf8");
+    mock = await startMockServer((rec, res) => {
+      if (rec.url.startsWith("/api/messages")) {
+        json(res, 200, { ok: true, message_id: "srv-9001", echo: rec.body });
+      } else if (rec.url.startsWith("/api/reactions")) {
+        json(res, 200, { ok: true, reaction_id: "r-1" });
+      } else if (rec.url.startsWith("/api/unauthorized")) {
+        json(res, 401, { ok: false, error: "cookie expired" });
+      } else {
+        json(res, 404, { ok: false });
+      }
+    });
+    server = mock.server;
+    port = mock.port;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const config = (): CookieWriteConfig => ({
+    cookie_path: cookiePath,
+    gateway_base_url: `http://127.0.0.1:${port}`,
+  });
+
+  it("advertises the three xrm write actions over http", () => {
+    const runtime = createCookieWriteRuntime({ config: config() });
+    const actions = runtime.listActions();
+    expect(actions.map((a) => a.name).sort()).toEqual(["react", "reply_message", "send_message"]);
+    for (const a of actions) {
+      expect(a.transport).toBe("http");
+      expect(["low", "medium", "high"]).toContain(a.risk_level);
+    }
+    expect(actions).toEqual(ACTIONS);
+  });
+
+  it("previewAction gives readable target/content/quote summaries", () => {
+    const runtime = createCookieWriteRuntime({ config: config() });
+    const send = runtime.previewAction("send_message", {
+      conversation_urn: "op://xrm/conversation/ch-1",
+      text: "hello there",
+    });
+    expect(send.summary).toContain("op://xrm/conversation/ch-1");
+    expect(send.summary).toContain("hello there");
+    expect(send.target?.conversation_urn).toBe("op://xrm/conversation/ch-1");
+
+    const reply = runtime.previewAction("reply_message", {
+      conversation_urn: "op://xrm/conversation/ch-1",
+      reply_to_message_urn: "op://xrm/message/m-1",
+      text: "replying to you",
+    });
+    expect(reply.summary).toContain("quoting op://xrm/message/m-1");
+    expect(reply.summary).toContain("replying to you");
+
+    const react = runtime.previewAction("react", {
+      conversation_urn: "op://xrm/conversation/ch-1",
+      message_urn: "op://xrm/message/m-1",
+      emoji: "👍",
+    });
+    expect(react.summary).toContain("👍");
+    expect(react.summary).toContain("op://xrm/message/m-1");
+  });
+
+  it("normalizes cookie file shapes", () => {
+    expect(normalizeCookiePayload("sid=1; csrf=2")).toBe("sid=1; csrf=2");
+    expect(normalizeCookiePayload(JSON.stringify({ cookie: "a=b" }))).toBe("a=b");
+    expect(normalizeCookiePayload(JSON.stringify({ sid: "1", csrf: "2" }))).toBe("sid=1; csrf=2");
+    expect(
+      normalizeCookiePayload(JSON.stringify([{ name: "sid", value: "1" }, { name: "csrf", value: "2" }])),
+    ).toBe("sid=1; csrf=2");
+    expect(normalizeCookiePayload("")).toBeNull();
+  });
+
+  it("returns -32001 auth_required when the cookie file is missing", async () => {
+    const runtime = createCookieWriteRuntime({
+      config: { cookie_path: join(root, "missing-cookies.json"), gateway_base_url: `http://127.0.0.1:${port}` },
+    });
+    await expect(
+      runtime.executeAction({
+        name: "send_message",
+        args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi" },
+        idempotency_key: "auth-missing-1",
+      }),
+    ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.authRequired });
+  });
+
+  it("execute sends cookie + idempotency_key to the local mock HTTP server", async () => {
+    const runtime = createCookieWriteRuntime({ config: config() });
+    const before = mock.recorded.length;
+    const result = (await runtime.executeAction({
+      name: "send_message",
+      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hello from cookie-write" },
+      idempotency_key: "unit-idem-1",
+      approval_id: "apr-1",
+    })) as Record<string, unknown>;
+    expect(result.outcome).toBe("accepted");
+    expect(result.driver_ref).toBe("xrm-cookie:srv-9001");
+    expect(mock.recorded.length).toBe(before + 1);
+    const req = mock.recorded[mock.recorded.length - 1]!;
+    expect(req.method).toBe("POST");
+    expect(req.url).toBe("/api/messages");
+    expect(req.headers.cookie).toBe("sid=abc123; csrf=xyz");
+    expect(req.headers["idempotency-key"]).toBe("unit-idem-1");
+    expect(req.body).toMatchObject({
+      conversation_id: "ch-1",
+      text: "hello from cookie-write",
+      idempotency_key: "unit-idem-1",
+      approval_id: "apr-1",
+    });
+  });
+
+  it("reply_message carries the quoted message id; react hits /api/reactions", async () => {
+    const runtime = createCookieWriteRuntime({ config: config() });
+    await runtime.executeAction({
+      name: "reply_message",
+      args: {
+        conversation_urn: "op://xrm/conversation/ch-1",
+        reply_to_message_urn: "op://xrm/message/m-42",
+        text: "quoting this",
+      },
+      idempotency_key: "unit-idem-reply",
+    });
+    const replyReq = mock.recorded[mock.recorded.length - 1]!;
+    expect(replyReq.body).toMatchObject({ conversation_id: "ch-1", reply_to_message_id: "m-42" });
+
+    const reactResult = (await runtime.executeAction({
+      name: "react",
+      args: {
+        conversation_urn: "op://xrm/conversation/ch-1",
+        message_urn: "op://xrm/message/m-42",
+        emoji: "🔥",
+      },
+      idempotency_key: "unit-idem-react",
+    })) as Record<string, unknown>;
+    expect(reactResult.outcome).toBe("accepted");
+    const reactReq = mock.recorded[mock.recorded.length - 1]!;
+    expect(reactReq.url).toBe("/api/reactions");
+    expect(reactReq.body).toMatchObject({ message_id: "m-42", emoji: "🔥", idempotency_key: "unit-idem-react" });
+  });
+
+  it("maps a 401 from the endpoint to -32001 auth_required", async () => {
+    const runtime = createCookieWriteRuntime({ config: config() });
+    const custom = createCookieWriteRuntime({
+      config: config(),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: false }), { status: 401 }),
+    });
+    await expect(
+      custom.executeAction({
+        name: "send_message",
+        args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi" },
+        idempotency_key: "unit-idem-401",
+      }),
+    ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.authRequired });
+    // The default runtime (real fetch against the mock server) succeeds.
+    const ok = (await runtime.executeAction({
+      name: "send_message",
+      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi again" },
+      idempotency_key: "unit-idem-ok",
+    })) as Record<string, unknown>;
+    expect(ok.outcome).toBe("accepted");
+  });
+
+  it("onInitialize picks up cookie_path/gateway_base_url from the gateway config", async () => {
+    const runtime = createCookieWriteRuntime({ config: {} });
+    runtime.onInitialize({
+      protocol_version: "1.0",
+      config: { cookie_path: cookiePath, gateway_base_url: `http://127.0.0.1:${port}` },
+    });
+    expect(runtime.config.cookie_path).toBe(cookiePath);
+    const res = (await runtime.executeAction({
+      name: "send_message",
+      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "via initialize config" },
+      idempotency_key: "unit-idem-init",
+    })) as Record<string, unknown>;
+    expect(res.outcome).toBe("accepted");
+  });
+
+  it("readCookieFromFile handles flat map and raw string files", async () => {
+    const p1 = join(root, "raw-cookies.txt");
+    writeFileSync(p1, "a=1; b=2", "utf8");
+    expect(await readCookieFromFile(p1)).toBe("a=1; b=2");
+    const p2 = join(root, "map-cookies.json");
+    writeFileSync(p2, JSON.stringify({ a: "1", b: "2" }), "utf8");
+    expect(await readCookieFromFile(p2)).toBe("a=1; b=2");
+    expect(await readCookieFromFile(join(root, "nope.txt"))).toBeNull();
+  });
+});

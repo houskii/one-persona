@@ -1,0 +1,22 @@
+[package]
+name = "im-shadow-wechat-read"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "WeChat read-only SQLCipher WAL mirror read driver (stdio plugin)."
+
+[[bin]]
+name = "im-shadow-wechat-read"
+path = "src/main.rs"
+
+[dependencies]
+sqlcipher-wal = { path = "../sqlcipher-wal", features = ["test-util"] }
+protocol-wire = { path = "../protocol-wire" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "signal"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+md-5 = "0.10"
+hex = "0.4"

@@ -1,0 +1,23 @@
+{
+  "protocol_version": "1.0",
+  "id": "xrm-cookie-write",
+  "name": "xrm cookie write driver",
+  "version": "0.1.0",
+  "description": "xrm write driver using the web cookie channel (HTTP API) with idempotent execute + read-back receipt support.",
+  "role": "write",
+  "runtime": {
+    "kind": "stdio",
+    "command": ["node", "dist/cli.js"]
+  },
+  "capabilities": ["actions.send_message", "actions.reply_message", "actions.react"],
+  "permissions": ["net.http", "fs.read"],
+  "risk_level": "medium",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "cookie_path": { "type": "string" },
+      "gateway_base_url": { "type": "string" },
+      "my_user_id": { "type": "string" }
+    }
+  }
+}

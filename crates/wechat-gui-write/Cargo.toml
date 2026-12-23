@@ -1,0 +1,18 @@
+[package]
+name = "wechat-gui-write"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Reserved WeChat pure-GUI write driver skeleton (returns unimplemented)."
+
+[[bin]]
+name = "wechat-gui-write"
+path = "src/main.rs"
+
+[dependencies]
+protocol-wire = { path = "../protocol-wire" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "signal"] }

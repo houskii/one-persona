@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol-wire", "crates/contextd"]
+members = [
+    "crates/protocol-wire",
+    "crates/contextd",
+    "crates/sqlcipher-wal",
+    "crates/im-shadow-xrm-read",
+    "crates/im-shadow-wechat-read",
+    "crates/wechat-gui-write",
+]
 
 [workspace.package]
 version = "0.1.0"
