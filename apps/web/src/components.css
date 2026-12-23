@@ -37,11 +37,16 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
 
 /* ---------- Topbar ---------- */
 .wb-topbar {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center; gap: 12px; position: relative; z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  position: relative;
+  z-index: 80;
+  min-width: 0;
 }
-.wb-top-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.wb-top-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.wb-top-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.wb-top-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: 0 0 auto; }
 
 .wb-channel-anchor { position: relative; flex: none; }
 .wb-brand-switcher {
@@ -105,13 +110,15 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
   padding: 4px; border-radius: var(--r-pill);
   background: var(--glass); border: 1px solid var(--glass-border);
   backdrop-filter: blur(28px) saturate(185%); -webkit-backdrop-filter: blur(28px) saturate(185%);
-  box-shadow: var(--shadow-card); min-width: 0;
+  box-shadow: var(--shadow-card); min-width: 0; max-width: 100%;
+  overflow-x: auto; scrollbar-width: none;
 }
+.wb-tabs::-webkit-scrollbar { display: none; }
 .wb-tab {
-  position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 6px;
-  height: 32px; padding: 0 14px; border: 0; border-radius: var(--r-pill);
+  position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 5px;
+  height: 32px; padding: 0 11px; border: 0; border-radius: var(--r-pill);
   background: transparent; color: var(--ink-2);
-  font-size: 12.5px; font-weight: 650; white-space: nowrap;
+  font-size: 12px; font-weight: 650; white-space: nowrap; flex: 0 0 auto;
   transition: color 0.22s ease, background 0.22s ease;
 }
 .wb-tab:hover { color: var(--ink); }
@@ -127,7 +134,7 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
 .wb-tab-badge.alert { background: var(--unread); }
 
 /* ---------- Dynamic Island ---------- */
-.wb-island-anchor { position: relative; display: flex; justify-content: center; }
+.wb-island-anchor { position: relative; display: flex; justify-content: center; flex: 0 0 auto; }
 .wb-dynamic-island {
   display: inline-flex; align-items: center; gap: 8px;
   height: 42px; padding: 0 14px; border-radius: 999px;

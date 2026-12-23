@@ -402,30 +402,27 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                 </div>
               ) : null}
             </div>
+            <div className="wb-tabs" role="tablist" aria-label="Spaces">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t.id}
+                  className="wb-tab"
+                  onClick={() => setTab(t.id)}
+                  data-testid={`tab-${t.id}`}
+                >
+                  {t.icon}
+                  {t.label}
+                  {t.badge ? <span className={`wb-tab-badge${t.id === "approvals" ? " alert" : ""}`}>{t.badge > 99 ? "99+" : t.badge}</span> : null}
+                </button>
+              ))}
+            </div>
           </div>
 
-          {/* ---- Center: tabs live in a separate grid cell on wide screens ---- */}
-          <div className="wb-tabs" role="tablist" aria-label="Spaces">
-            {tabs.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === t.id}
-                className="wb-tab"
-                onClick={() => setTab(t.id)}
-                data-testid={`tab-${t.id}`}
-              >
-                {t.icon}
-                {t.label}
-                {t.badge ? <span className={`wb-tab-badge${t.id === "approvals" ? " alert" : ""}`}>{t.badge > 99 ? "99+" : t.badge}</span> : null}
-              </button>
-            ))}
-          </div>
-
-          {/* ---- Right: dynamic island + tools (island rendered over center) ---- */}
-          <div className="wb-top-right">
-            <div className="wb-island-anchor" style={{ position: "absolute", left: "50%", transform: "translateX(-50%)" }}>
+          {/* ---- Center: Dynamic Island ---- */}
+          <div className="wb-island-anchor">
               <button
                 type="button"
                 className="wb-dynamic-island"
@@ -509,8 +506,10 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                   </button>
                 </div>
               ) : null}
-            </div>
+          </div>
 
+          {/* ---- Right: command palette, theme, sign out ---- */}
+          <div className="wb-top-right">
             <button
               type="button"
               className="wb-chrome-btn"
