@@ -1,0 +1,32 @@
+[package]
+name = "contextd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "One Persona v2 L4 context gateway core: single binary `op-contextd` (event store, FTS5 memory, permission gate, approval ledger, stdio plugin host)."
+
+[[bin]]
+name = "op-contextd"
+path = "src/main.rs"
+
+[lib]
+name = "contextd"
+path = "src/lib.rs"
+
+[dependencies]
+protocol-wire = { path = "../protocol-wire" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = [
+    "full",
+    "process",
+    "sync",
+    "io-util",
+    "rt-multi-thread",
+    "signal",
+    "net",
+    "time",
+] }
+rusqlite = { version = "0.44", features = ["bundled"] }
