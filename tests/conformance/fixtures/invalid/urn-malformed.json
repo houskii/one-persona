@@ -1,0 +1,15 @@
+{
+  "urn": "http://demo-im/message/12345",
+  "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+  "source_id": "demo-im",
+  "native_id": "12345",
+  "sender": {
+    "id": "actor_12345",
+    "name": "Placeholder Sender"
+  },
+  "is_mine": false,
+  "timestamp_ms": 1735000001234,
+  "content_type": "text",
+  "text": "Message whose URN uses the wrong scheme.",
+  "status": "normal"
+}

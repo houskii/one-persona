@@ -1,0 +1,42 @@
+{
+  "urn": "op://demo-im/message/998877665544332211",
+  "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+  "source_id": "demo-im",
+  "native_id": "998877665544332211",
+  "sender": {
+    "id": "actor_12345",
+    "name": "Placeholder Sender",
+    "alias": "psender",
+    "is_bot": false
+  },
+  "is_mine": true,
+  "timestamp_ms": 1735000001234,
+  "content_type": "rich_text",
+  "text": "Normalized plain-text summary of the rich message.",
+  "reply_to_urn": null,
+  "thread_urn": null,
+  "attachments": [
+    {
+      "id": "att_001",
+      "kind": "image",
+      "name": "diagram.png",
+      "mime_type": "image/png",
+      "size_bytes": 12345,
+      "width": 640,
+      "height": 480,
+      "fetchable": true
+    }
+  ],
+  "status": "normal",
+  "ext": {
+    "demo-im": {
+      "reactions": [
+        { "emoji": "👍", "count": 2 }
+      ],
+      "rich_blocks": [
+        { "type": "paragraph", "text": "Normalized plain-text summary of the rich message." }
+      ],
+      "card_json": null
+    }
+  }
+}

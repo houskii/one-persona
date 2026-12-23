@@ -1,0 +1,33 @@
+{
+  "protocol_version": "1.0",
+  "id": "demo-im-cookie-write",
+  "name": "IM Cookie Write Driver",
+  "version": "0.1.0",
+  "description": "HTTP write driver using a browser session cookie.",
+  "role": "write",
+  "runtime": {
+    "kind": "stdio",
+    "command": ["node", "dist/index.js"],
+    "env": { "NODE_ENV": "production" }
+  },
+  "capabilities": [
+    "actions.send_message",
+    "actions.reply_message",
+    "actions.react"
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "base_url": { "type": "string" }
+    }
+  },
+  "permissions": ["net.http", "keychain.read"],
+  "auth_command": ["node", "dist/auth.js"],
+  "risk_level": "medium",
+  "write_policy": {
+    "default": "confirm",
+    "whitelist_targets": [],
+    "rate_limit_per_hour": 30,
+    "transport": "http"
+  }
+}

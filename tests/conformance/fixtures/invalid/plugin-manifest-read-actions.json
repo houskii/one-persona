@@ -1,0 +1,16 @@
+{
+  "protocol_version": "1.0",
+  "id": "bad-read-plugin",
+  "version": "0.1.0",
+  "role": "read",
+  "runtime": {
+    "kind": "stdio",
+    "command": ["bad-read-plugin"]
+  },
+  "capabilities": [
+    "read.conversations.list",
+    "actions.execute"
+  ],
+  "config_schema": {},
+  "permissions": []
+}

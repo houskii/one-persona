@@ -1,0 +1,26 @@
+{
+  "protocol_version": "1.0",
+  "id": "im-shadow-wechat-read",
+  "name": "WeChat Read Driver",
+  "version": "0.1.0",
+  "description": "Read-only WAL mirror driver for WeChat.",
+  "role": "read",
+  "runtime": {
+    "kind": "stdio",
+    "command": ["im-shadow-wechat-read"]
+  },
+  "capabilities": [
+    "read.conversations.list",
+    "read.messages.list",
+    "tools.search"
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "db_path": { "type": "string" }
+    },
+    "required": ["db_path"]
+  },
+  "permissions": ["fs.read"],
+  "risk_level": "low"
+}

@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "method": "event.emit",
+  "params": {
+    "event_id": "evt_placeholder_0001",
+    "type": "message.created"
+  }
+}

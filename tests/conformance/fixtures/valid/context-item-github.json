@@ -1,0 +1,29 @@
+{
+  "urn": "op://github/issue/4821",
+  "source_id": "github",
+  "kind": "issue",
+  "title": "Provide a single source of truth for protocol types",
+  "text": "Tracking issue for the v2 protocol package and Rust wire crate.",
+  "timestamp_ms": 1734999000000,
+  "actors": [
+    {
+      "id": "gh_user_placeholder",
+      "name": "Placeholder Maintainer",
+      "is_bot": false
+    }
+  ],
+  "parent_urn": null,
+  "tags": ["protocol", "v2"],
+  "ext": {
+    "github": {
+      "repo": "placeholder/one-persona",
+      "issue_number": 4821,
+      "state": "open",
+      "labels": ["protocol", "v2"]
+    },
+    "custom_future": {
+      "anything_unknown": "must round-trip verbatim",
+      "nested": { "a": [1, 2, 3], "b": null }
+    }
+  }
+}

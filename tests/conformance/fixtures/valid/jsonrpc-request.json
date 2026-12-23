@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "read.conversations.list",
+  "params": {
+    "limit": 50,
+    "cursor": null
+  }
+}

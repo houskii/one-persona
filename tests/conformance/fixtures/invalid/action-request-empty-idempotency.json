@@ -1,0 +1,6 @@
+{
+  "source_id": "demo-im",
+  "action": "send_message",
+  "args": {},
+  "idempotency_key": ""
+}

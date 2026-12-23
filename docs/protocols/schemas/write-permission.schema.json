@@ -1,0 +1,615 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://one-persona.dev/schemas/v1/write-permission.schema.json",
+  "title": "One Persona Write & Permission Isolation Protocol v1",
+  "type": "object",
+  "properties": {
+    "WritePolicy": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": [
+            "deny",
+            "confirm",
+            "allow_whitelist"
+          ]
+        },
+        "whitelist_targets": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+              },
+              {
+                "type": "string",
+                "const": "*"
+              }
+            ]
+          }
+        },
+        "rate_limit_per_hour": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "http",
+            "gui",
+            "api",
+            "local"
+          ]
+        },
+        "unsafe_gui_whitelist": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "default",
+        "whitelist_targets"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "type": "object",
+            "properties": {
+              "transport": {
+                "const": "gui"
+              },
+              "default": {
+                "const": "allow_whitelist"
+              },
+              "unsafe_gui_whitelist": {
+                "not": {
+                  "const": true
+                }
+              }
+            },
+            "required": [
+              "transport",
+              "default"
+            ]
+          }
+        }
+      ]
+    },
+    "SourceBinding": {
+      "type": "object",
+      "properties": {
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "read_driver": {
+          "type": "string",
+          "minLength": 1
+        },
+        "write_driver": {
+          "type": "string",
+          "minLength": 1
+        },
+        "write_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "write_policy": {
+          "type": "object",
+          "properties": {
+            "default": {
+              "type": "string",
+              "enum": [
+                "deny",
+                "confirm",
+                "allow_whitelist"
+              ]
+            },
+            "whitelist_targets": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+                  },
+                  {
+                    "type": "string",
+                    "const": "*"
+                  }
+                ]
+              }
+            },
+            "rate_limit_per_hour": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "transport": {
+              "type": "string",
+              "enum": [
+                "http",
+                "gui",
+                "api",
+                "local"
+              ]
+            },
+            "unsafe_gui_whitelist": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "default",
+            "whitelist_targets"
+          ],
+          "additionalProperties": false
+        },
+        "ext": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "source_id",
+        "write_enabled",
+        "write_policy"
+      ],
+      "additionalProperties": false
+    },
+    "ActionSpec": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "http",
+            "gui",
+            "api",
+            "local"
+          ]
+        },
+        "risk_level": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "args_schema": {
+          "default": {
+            "type": "object",
+            "properties": {}
+          },
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "name",
+        "transport",
+        "risk_level",
+        "args_schema"
+      ],
+      "additionalProperties": false
+    },
+    "ActionPreview": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "conversation_urn": {
+              "type": "string",
+              "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "warnings": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ext": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "action",
+        "summary",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "ActionRequest": {
+      "type": "object",
+      "properties": {
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "default": {},
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requested_by": {
+          "type": "string"
+        },
+        "approval_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ext": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "source_id",
+        "action",
+        "args",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "ActionResult": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "accepted",
+            "failed",
+            "approval_required",
+            "denied"
+          ]
+        },
+        "approval_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "driver_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "denied",
+            "pending_approval",
+            "rejected",
+            "executing",
+            "awaiting_receipt",
+            "verified",
+            "unconfirmed",
+            "failed"
+          ]
+        },
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "details": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        "executed_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ext": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalRecord": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "default": {},
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        },
+        "risk_level": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "http",
+            "gui",
+            "api",
+            "local"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "denied",
+            "pending_approval",
+            "rejected",
+            "executing",
+            "awaiting_receipt",
+            "verified",
+            "unconfirmed",
+            "failed"
+          ]
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "preview": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "minLength": 1
+            },
+            "summary": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "conversation_urn": {
+                  "type": "string",
+                  "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "warnings": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "expires_at_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "ext": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "required": [
+            "action",
+            "summary",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        "requested_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "driver_ref": {
+          "type": "string"
+        },
+        "history": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "at_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "from": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "proposed",
+                      "denied",
+                      "pending_approval",
+                      "rejected",
+                      "executing",
+                      "awaiting_receipt",
+                      "verified",
+                      "unconfirmed",
+                      "failed"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "to": {
+                "type": "string",
+                "enum": [
+                  "proposed",
+                  "denied",
+                  "pending_approval",
+                  "rejected",
+                  "executing",
+                  "awaiting_receipt",
+                  "verified",
+                  "unconfirmed",
+                  "failed"
+                ]
+              },
+              "actor": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "at_ms",
+              "from",
+              "to"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "ext": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "id",
+        "source_id",
+        "action",
+        "args",
+        "risk_level",
+        "transport",
+        "state",
+        "idempotency_key",
+        "requested_by",
+        "created_at_ms",
+        "updated_at_ms",
+        "history"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "WritePolicy",
+    "SourceBinding",
+    "ActionSpec",
+    "ActionPreview",
+    "ActionRequest",
+    "ActionResult",
+    "ApprovalRecord"
+  ],
+  "additionalProperties": false
+}

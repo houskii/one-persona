@@ -1,2 +1,9 @@
 __pycache__/
 .venv/
+node_modules/
+dist/
+target/
+*.tsbuildinfo
+.pnpm-store/
+coverage/
+.cargo-home/

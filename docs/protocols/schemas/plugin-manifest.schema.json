@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://one-persona.dev/schemas/v1/plugin-manifest.schema.json",
+  "title": "One Persona Plugin Manifest (one-persona-plugin.json)",
+  "type": "object",
+  "properties": {
+    "protocol_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+([-+].+)?$"
+    },
+    "description": {
+      "type": "string"
+    },
+    "role": {
+      "type": "string",
+      "enum": [
+        "read",
+        "write",
+        "memory",
+        "hybrid"
+      ]
+    },
+    "runtime": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "stdio"
+            },
+            "command": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "env": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unix_socket"
+            },
+            "command": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "capabilities": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "config_schema": {
+      "default": {
+        "type": "object",
+        "properties": {}
+      },
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {}
+    },
+    "permissions": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "fs.read",
+          "fs.read_media",
+          "net.http",
+          "gui.automation",
+          "keychain.read",
+          "clipboard.read",
+          "clipboard.write",
+          "screen.capture"
+        ]
+      }
+    },
+    "auth_command": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "risk_level": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "protocol_versions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "ext": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {}
+    }
+  },
+  "required": [
+    "protocol_version",
+    "id",
+    "version",
+    "role",
+    "runtime",
+    "capabilities",
+    "config_schema",
+    "permissions"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "not": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "const": "read"
+          },
+          "capabilities": {
+            "type": "array",
+            "contains": {
+              "type": "string",
+              "pattern": "^actions\\."
+            }
+          }
+        },
+        "required": [
+          "role",
+          "capabilities"
+        ]
+      }
+    }
+  ]
+}

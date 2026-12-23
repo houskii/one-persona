@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {
+    "code": -32001,
+    "message": "authentication required",
+    "data": { "retry_after_ms": 1000 }
+  }
+}

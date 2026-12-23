@@ -1,0 +1,26 @@
+{
+  "protocol_version": "1.0",
+  "id": "wechat-gui-write",
+  "name": "WeChat GUI Write Driver (reserved)",
+  "version": "0.1.0",
+  "description": "Reserved pure GUI automation write driver for WeChat.",
+  "role": "write",
+  "runtime": {
+    "kind": "stdio",
+    "command": ["wechat-gui-write"]
+  },
+  "capabilities": [
+    "actions.send_message"
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {}
+  },
+  "permissions": ["gui.automation", "clipboard.read", "clipboard.write", "screen.capture"],
+  "risk_level": "high",
+  "write_policy": {
+    "default": "confirm",
+    "whitelist_targets": [],
+    "transport": "gui"
+  }
+}

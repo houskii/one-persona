@@ -1,0 +1,10 @@
+{
+  "source_id": "demo-im",
+  "action": "send_message",
+  "args": {
+    "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+    "text": "Approved message body"
+  },
+  "idempotency_key": "idem_placeholder_0001",
+  "requested_by": "user_placeholder"
+}

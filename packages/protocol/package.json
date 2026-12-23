@@ -1,0 +1,33 @@
+{
+  "name": "@one-persona/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Single source of truth for the One Persona v2 protocols (Context Read / Write & Permission / Plugin Wire / Interaction Gateway).",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schemas/*": "./schemas/*"
+  },
+  "files": [
+    "dist",
+    "schemas"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "build:schema": "pnpm run build && node dist/scripts/export-schemas.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "@types/node": "^22.0.0"
+  }
+}

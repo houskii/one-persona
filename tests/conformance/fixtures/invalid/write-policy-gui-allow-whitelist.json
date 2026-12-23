@@ -1,0 +1,5 @@
+{
+  "default": "allow_whitelist",
+  "whitelist_targets": ["op://wechat/conversation/10293847"],
+  "transport": "gui"
+}

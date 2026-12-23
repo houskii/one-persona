@@ -1,0 +1,8 @@
+{
+  "urn": "op://github/issue",
+  "source_id": "github",
+  "kind": "issue",
+  "text": "Malformed URN: missing native id segment.",
+  "timestamp_ms": 1734999000000,
+  "actors": []
+}

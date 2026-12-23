@@ -1,0 +1,39 @@
+{
+  "description": "Shared golden fixtures consumed by both the TypeScript (@one-persona/protocol) and Rust (crates/protocol-wire) conformance suites. Map each file to its protocol schema (or semantic check) so TS and Rust validate the exact same fixtures.",
+  "valid": [
+    { "file": "valid/conversation-im-a.json", "schema": "Conversation" },
+    { "file": "valid/message-im-a.json", "schema": "Message" },
+    { "file": "valid/conversation-wechat.json", "schema": "Conversation" },
+    { "file": "valid/message-wechat.json", "schema": "Message" },
+    { "file": "valid/context-item-github.json", "schema": "ContextItem" },
+    { "file": "valid/context-event.json", "schema": "ContextEvent" },
+    { "file": "valid/plugin-manifest-read.json", "schema": "PluginManifest" },
+    { "file": "valid/plugin-manifest-write-http.json", "schema": "PluginManifest" },
+    { "file": "valid/plugin-manifest-write-gui.json", "schema": "PluginManifest" },
+    { "file": "valid/approval-record.json", "schema": "ApprovalRecord" },
+    { "file": "valid/action-request.json", "schema": "ActionRequest" },
+    { "file": "valid/action-result.json", "schema": "ActionResult" },
+    { "file": "valid/jsonrpc-request.json", "schema": "JsonRpcRequest" },
+    { "file": "valid/jsonrpc-response-success.json", "schema": "JsonRpcResponse" },
+    { "file": "valid/jsonrpc-response-error.json", "schema": "JsonRpcResponse" },
+    { "file": "valid/jsonrpc-notification.json", "schema": "JsonRpcNotification" }
+  ],
+  "invalid": [
+    { "file": "invalid/urn-malformed.json", "schema": "Message", "reason": "malformed URN scheme (http:// instead of op://)" },
+    { "file": "invalid/context-item-malformed-urn.json", "schema": "ContextItem", "reason": "URN missing native_id segment" },
+    { "file": "invalid/plugin-manifest-read-actions.json", "schema": "PluginManifest", "reason": "role=read manifest declares actions.execute" },
+    { "file": "invalid/write-policy-gui-allow-whitelist.json", "schema": "WritePolicy", "reason": "transport=gui with allow_whitelist and no unsafe switch" },
+    { "file": "invalid/approval-transition-verified-executing.json", "schema": "ApprovalTransition", "reason": "verified -> executing is illegal" },
+    { "file": "invalid/approval-transition-unconfirmed-executing.json", "schema": "ApprovalTransition", "reason": "unconfirmed -> executing is illegal" },
+    { "file": "invalid/action-request-empty-idempotency.json", "schema": "ActionRequest", "reason": "idempotency_key must be non-empty" }
+  ],
+  "ext_roundtrip": [
+    "valid/message-im-a.json",
+    "valid/conversation-im-a.json",
+    "valid/message-wechat.json",
+    "valid/conversation-wechat.json",
+    "valid/context-item-github.json",
+    "valid/context-event.json",
+    "valid/approval-record.json"
+  ]
+}

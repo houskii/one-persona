@@ -1,0 +1,12 @@
+[package]
+name = "protocol-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "One Persona v2 protocol wire types: Context Read / Write & Permission / Plugin Wire / Interaction Gateway."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

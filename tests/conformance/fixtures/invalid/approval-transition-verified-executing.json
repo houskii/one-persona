@@ -1,0 +1,21 @@
+{
+  "id": "apr_invalid_0001",
+  "source_id": "demo-im",
+  "action": "send_message",
+  "args": {},
+  "risk_level": "medium",
+  "transport": "http",
+  "state": "executing",
+  "idempotency_key": "idem_invalid_0001",
+  "requested_by": "user_placeholder",
+  "created_at_ms": 1735000000000,
+  "updated_at_ms": 1735000005678,
+  "history": [
+    { "at_ms": 1735000000000, "from": null, "to": "proposed" },
+    { "at_ms": 1735000000100, "from": "proposed", "to": "pending_approval" },
+    { "at_ms": 1735000000200, "from": "pending_approval", "to": "executing" },
+    { "at_ms": 1735000000300, "from": "executing", "to": "awaiting_receipt" },
+    { "at_ms": 1735000005678, "from": "awaiting_receipt", "to": "verified" },
+    { "at_ms": 1735000006000, "from": "verified", "to": "executing" }
+  ]
+}

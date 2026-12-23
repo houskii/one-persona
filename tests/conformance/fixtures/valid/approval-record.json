@@ -1,0 +1,34 @@
+{
+  "id": "apr_placeholder_0001",
+  "source_id": "demo-im",
+  "action": "send_message",
+  "args": {
+    "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+    "text": "Approved message body"
+  },
+  "risk_level": "medium",
+  "transport": "http",
+  "state": "verified",
+  "idempotency_key": "idem_placeholder_0001",
+  "preview": {
+    "action": "send_message",
+    "summary": "Send 'Approved message body' to Product Engineering Sync",
+    "target": {
+      "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+      "title": "Product Engineering Sync"
+    },
+    "warnings": ["Message will be visible to all group members"],
+    "expires_at_ms": 1735000600000
+  },
+  "requested_by": "user_placeholder",
+  "created_at_ms": 1735000000000,
+  "updated_at_ms": 1735000005678,
+  "driver_ref": "drv_ref_placeholder_0001",
+  "history": [
+    { "at_ms": 1735000000000, "from": null, "to": "proposed", "actor": "agent", "reason": "action proposed" },
+    { "at_ms": 1735000000100, "from": "proposed", "to": "pending_approval", "actor": "policy_gate", "reason": "policy=confirm" },
+    { "at_ms": 1735000000200, "from": "pending_approval", "to": "executing", "actor": "user_placeholder", "reason": "approved" },
+    { "at_ms": 1735000000300, "from": "executing", "to": "awaiting_receipt", "actor": "write_driver", "reason": "accepted" },
+    { "at_ms": 1735000005678, "from": "awaiting_receipt", "to": "verified", "actor": "read_driver", "reason": "observed in WAL mirror" }
+  ]
+}

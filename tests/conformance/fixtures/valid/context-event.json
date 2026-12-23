@@ -1,0 +1,16 @@
+{
+  "seq": 42,
+  "event_id": "evt_placeholder_0001",
+  "source_id": "demo-im",
+  "driver_id": "im-shadow-demo-im-read",
+  "type": "message.created",
+  "timestamp_ms": 1735000005678,
+  "payload": {
+    "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+    "message_urn": "op://demo-im/message/998877665544332211",
+    "text": "Normalized plain-text summary of the rich message.",
+    "ext": {
+      "unknown_namespace": { "preserved": true }
+    }
+  }
+}

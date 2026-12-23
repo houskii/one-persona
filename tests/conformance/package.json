@@ -1,0 +1,19 @@
+{
+  "name": "@one-persona/conformance",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-language protocol conformance suite: TypeScript and Rust must validate the same golden fixtures.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@one-persona/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

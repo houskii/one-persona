@@ -1,0 +1,23 @@
+{
+  "urn": "op://wechat/conversation/10293847",
+  "source_id": "wechat",
+  "native_id": "10293847",
+  "title": "Weekend Hiking Group",
+  "kind": "group",
+  "updated_at_ms": 1735000100000,
+  "unread_count": 0,
+  "muted": true,
+  "pinned": false,
+  "last_message_preview": "Sunday trailhead at 9am",
+  "capabilities": {
+    "can_read": true,
+    "can_write": false,
+    "write_mode": "none"
+  },
+  "ext": {
+    "wechat": {
+      "local_type": "group_chat",
+      "member_count": 42
+    }
+  }
+}

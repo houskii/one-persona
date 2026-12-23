@@ -1,0 +1,23 @@
+{
+  "urn": "op://wechat/message/556677889900",
+  "conversation_urn": "op://wechat/conversation/10293847",
+  "source_id": "wechat",
+  "native_id": "556677889900",
+  "sender": {
+    "id": "wxid_placeholder_001",
+    "name": "Placeholder Peer"
+  },
+  "is_mine": false,
+  "timestamp_ms": 1735000100123,
+  "content_type": "text",
+  "text": "Sunday trailhead at 9am",
+  "status": "normal",
+  "ext": {
+    "wechat": {
+      "local_type": 1,
+      "voice_ms": 0,
+      "refer_msg": null,
+      "quoted_body": "Original quoted body text"
+    }
+  }
+}
