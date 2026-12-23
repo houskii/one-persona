@@ -70,25 +70,68 @@ fn socket_lock_path(socket_path: &Path) -> PathBuf {
 }
 
 /// Safely clean a stale socket file; refuse if a live server is already bound.
+///
+/// P0-4: the parent directory is tightened to 0700 before binding, and the
+/// existing path is ONLY unlinked when it is actually a socket (never a regular
+/// file or symlink) AND connecting to it fails with `ConnectionRefused` /
+/// `NotFound` (i.e. it is stale, not a live server).
 fn prepare_socket(socket_path: &Path) -> Result<(), std::io::Error> {
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if socket_path.exists() {
-        // Try to connect; if it succeeds another server is alive.
-        match std::os::unix::net::UnixStream::connect(socket_path) {
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    format!("op-contextd already listening at {}", socket_path.display()),
-                ));
-            }
-            Err(_) => {
-                // Stale socket — remove it.
-                std::fs::remove_file(socket_path)?;
-            }
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+            set_private_dir(parent)?;
         }
     }
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to bind: {} exists and is not a socket",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            match std::os::unix::net::UnixStream::connect(socket_path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("op-contextd already listening at {}", socket_path.display()),
+                    ));
+                }
+                Err(err) => match err.kind() {
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
+                        // Stale socket — remove it (only after confirming it is a socket).
+                        std::fs::remove_file(socket_path)?;
+                    }
+                    other => {
+                        return Err(std::io::Error::new(
+                            other,
+                            format!(
+                                "cannot determine whether {} is a stale socket: {err}",
+                                socket_path.display()
+                            ),
+                        ));
+                    }
+                },
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => { /* nothing to clean */ }
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_dir(dir: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn set_private_dir(_dir: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
@@ -110,15 +153,78 @@ async fn shutdown_plugins(state: &Arc<ContextdState>) {
     }
 }
 
+/// P0-4: maximum NDJSON frame size (bytes, excluding the trailing newline).
+/// A frame without a newline that exceeds this is rejected with `-32600`
+/// `invalid_request` instead of growing memory without bound.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read one NDJSON frame from `reader`, bounded to [`MAX_FRAME_BYTES`].
+/// Returns `Ok(Some(line))` for a line, `Ok(None)` on EOF, and
+/// `Err(Oversized)` when a frame exceeds the limit.
+enum FrameLine {
+    Line(String),
+    Oversized,
+    Eof,
+}
+
+async fn read_frame_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<FrameLine, std::io::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() {
+                FrameLine::Eof
+            } else {
+                FrameLine::Line(String::from_utf8_lossy(&buf).into_owned())
+            });
+        }
+        let newline_pos = available.iter().position(|b| *b == b'\n');
+        let chunk = match newline_pos {
+            Some(pos) => &available[..=pos],
+            None => available,
+        };
+        if buf.len() + chunk.len() > MAX_FRAME_BYTES + 1 {
+            return Ok(FrameLine::Oversized);
+        }
+        buf.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+        if newline_pos.is_some() {
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(FrameLine::Line(line));
+        }
+    }
+}
+
 async fn handle_connection(
     stream: UnixStream,
     state: Arc<ContextdState>,
 ) -> Result<(), std::io::Error> {
     let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half).lines();
+    let mut reader = BufReader::new(read_half);
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
 
-    while let Some(line) = reader.next_line().await? {
+    loop {
+        let frame = read_frame_line(&mut reader).await?;
+        let line = match frame {
+            FrameLine::Eof => break,
+            FrameLine::Oversized => {
+                let err = error_response(
+                    None,
+                    json_rpc_error_codes::INVALID_REQUEST,
+                    format!("frame exceeds max size of {MAX_FRAME_BYTES} bytes"),
+                );
+                let mut payload = serde_json::to_vec(&err).unwrap_or_else(|_| b"{}".to_vec());
+                payload.push(b'\n');
+                let mut guard = writer.lock().await;
+                let _ = guard.write_all(&payload).await;
+                let _ = guard.flush().await;
+                break;
+            }
+            FrameLine::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -535,11 +641,16 @@ async fn read_events_pull(
     let request: ReadEventsPullRequest = serde_json::from_value(params)
         .map_err(|e| RequestError::invalid_params(e.to_string()))?;
     request.validate().map_err(RequestError::invalid_params)?;
-    let after_seq = request
-        .after_cursor
-        .as_deref()
-        .and_then(|c| c.parse::<u64>().ok())
-        .unwrap_or(0);
+    // P0-4: a present `after_cursor` must parse as an unsigned integer; never
+    // silently fall back to 0 (which would replay the entire event log).
+    let after_seq: u64 = match request.after_cursor.as_deref() {
+        None => 0,
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            RequestError::invalid_params(format!(
+                "read.events.pull.after_cursor must be a non-negative integer, got {raw:?}"
+            ))
+        })?,
+    };
     let events: Vec<ContextEvent> = state
         .store
         .pull_events(after_seq, request.limit)
@@ -724,15 +835,40 @@ pub async fn apply_config(
     state: &Arc<ContextdState>,
     cfg: &crate::policy::GatewayConfig,
 ) -> Result<(), RequestError> {
-    // Register all plugin manifests first (gates role=read + actions.*).
-    let mut manifests: Vec<(PluginManifest, Value)> = Vec::new();
-    for entry in &cfg.plugins {
-        let manifest = crate::plugin_host::load_manifest(Path::new(&entry.manifest))
+    // 1. Load + validate every manifest first.
+    async fn load(path: &str) -> Result<PluginManifest, RequestError> {
+        crate::plugin_host::load_manifest(Path::new(path))
             .await
-            .map_err(|e| RequestError::permission_denied(format!("plugin manifest: {e}")))?;
-        state.register_plugin(manifest.clone()).await?;
-        manifests.push((manifest, entry.config.clone().unwrap_or(json!({}))));
+            .map_err(|e| RequestError::permission_denied(format!("plugin manifest: {e}")))
     }
+
+    // 2. Register top-level plugins (gates role=read + actions.*).
+    let mut to_start: Vec<(PluginManifest, Value)> = Vec::new();
+    for entry in &cfg.plugins {
+        let manifest = load(&entry.manifest).await?;
+        state.register_plugin(manifest.clone()).await?;
+        to_start.push((manifest, entry.config.clone().unwrap_or(json!({}))));
+    }
+
+    // 3. P0-1: a write_plugin manifest may never have role=read.
+    //    Also pre-register the source-bound read/write launch plugins.
+    let mut write_plugin_ids: Vec<(String, String)> = Vec::new();
+    for (source_id, sc) in &cfg.sources {
+        if let Some(launch) = &sc.write_plugin {
+            let manifest = load(&launch.manifest).await?;
+            crate::policy::ensure_writable_driver(&manifest)?;
+            state.register_plugin(manifest.clone()).await?;
+            write_plugin_ids.push((source_id.clone(), manifest.id.clone()));
+            to_start.push((manifest, launch.config.clone().unwrap_or(json!({}))));
+        }
+        if let Some(launch) = &sc.read_plugin {
+            let manifest = load(&launch.manifest).await?;
+            state.register_plugin(manifest.clone()).await?;
+            to_start.push((manifest, launch.config.clone().unwrap_or(json!({}))));
+        }
+    }
+
+    // 4. Register source bindings (GUI write-policy gate + read-role gate).
     for (source_id, sc) in &cfg.sources {
         let binding = SourceBinding {
             source_id: source_id.clone(),
@@ -743,16 +879,34 @@ pub async fn apply_config(
             ext: None,
         };
         state.register_source(binding, sc.write_transport).await?;
-        for launch in [&sc.read_plugin, &sc.write_plugin].into_iter().flatten() {
-            let manifest = crate::plugin_host::load_manifest(Path::new(&launch.manifest))
-                .await
-                .map_err(|e| RequestError::permission_denied(format!("plugin manifest: {e}")))?;
-            state.register_plugin(manifest.clone()).await?;
-            manifests.push((manifest, launch.config.clone().unwrap_or(json!({}))));
-        }
     }
-    for (manifest, config) in manifests {
+
+    // 5. Start plugin processes.
+    let mut started: Vec<String> = Vec::new();
+    for (manifest, config) in to_start {
+        let id = manifest.id.clone();
         state.start_plugin_manifest(manifest, config).await?;
+        started.push(id);
+    }
+
+    // 6. P0-2: inspect each source's bound write driver `actions.list` and
+    //    reject startup if a GUI action violates the source write_policy.
+    for (source_id, sc) in &cfg.sources {
+        let write_driver_id = sc
+            .write_driver
+            .clone()
+            .or_else(|| {
+                write_plugin_ids
+                    .iter()
+                    .find(|(sid, _)| sid == source_id)
+                    .map(|(_, id)| id.clone())
+            });
+        let Some(driver_id) = write_driver_id else { continue };
+        if started.iter().any(|id| id == &driver_id) {
+            state
+                .enforce_write_driver_gui_policy(source_id, &driver_id)
+                .await?;
+        }
     }
     Ok(())
 }

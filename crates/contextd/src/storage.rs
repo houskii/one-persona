@@ -534,6 +534,17 @@ impl Store {
         Ok(exists.is_some())
     }
 
+    /// P0-3: release a ledger claim that was never acted upon (rollback path
+    /// when approval record creation failed). Only removes an unexecuted row.
+    pub fn release_idempotency_key(&self, key: &str) -> Result<bool, StorageError> {
+        let guard = self.lock()?;
+        let removed = guard.execute(
+            "DELETE FROM send_ledger WHERE idempotency_key = ?1 AND executed = 0",
+            params![key],
+        )?;
+        Ok(removed > 0)
+    }
+
     /// Insert a new approval record in `proposed` state (history seeded).
     pub fn create_approval(&self, record: &ApprovalRecord) -> Result<(), StorageError> {
         record.validate().map_err(StorageError::Invalid)?;
@@ -754,8 +765,12 @@ fn decode_cursor(cursor: Option<&str>) -> Result<i64, StorageError> {
             let value = raw
                 .strip_prefix("items:")
                 .ok_or_else(|| StorageError::Cursor(format!("malformed cursor: {raw}")))?;
-            value
-                .parse::<i64>()
+            // P0-4: accept only unsigned decimal offsets (reject negative values
+            // like "items:-1" and anything that overflows i64).
+            let parsed = value
+                .parse::<u64>()
+                .map_err(|_| StorageError::Cursor(format!("malformed cursor: {raw}")))?;
+            i64::try_from(parsed)
                 .map_err(|_| StorageError::Cursor(format!("malformed cursor: {raw}")))
         }
     }

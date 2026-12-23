@@ -9,11 +9,18 @@ import { connect, type Socket } from "node:net";
 
 import {
   ActionResultSchema,
+  ActionSpecSchema,
   ApprovalRecordSchema,
   ContextItemSchema,
   ContextEventSchema,
   JsonRpcResponseSchema,
   PluginHealthSchema,
+  ReadActorsSearchResponseSchema,
+  ReadConversationsListResponseSchema,
+  ReadItemsQueryResponseSchema,
+  ReadMediaFetchResponseSchema,
+  ReadMessagesGetResponseSchema,
+  ReadMessagesListResponseSchema,
   type ActionResult,
   type ActionSpec,
   type ActorRef,
@@ -21,11 +28,11 @@ import {
   type ApprovalState,
   type ContextEvent,
   type ContextItem,
+  type Conversation,
   type JsonRpcId,
   type Message,
   type Page,
 } from "./protocol-types.js";
-import type { Conversation as ContextReadConversation } from "@one-persona/protocol";
 
 export interface ContextdClientOptions {
   /** Unix domain socket path of `op-contextd`. */
@@ -48,6 +55,9 @@ export class ContextdRpcError extends Error {
   }
 }
 
+/** P0-4: max NDJSON frame size accepted from the gateway socket (bytes). */
+export const MAX_CLIENT_FRAME_BYTES = 4 * 1024 * 1024;
+
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -55,7 +65,7 @@ interface Pending {
 }
 
 // Re-exported aliases to keep the public client surface readable.
-type Conversation = ContextReadConversation;
+// Conversation is re-exported from @one-persona/protocol via protocol-types.
 
 export class ContextdClient {
   private readonly socketPath: string;
@@ -130,9 +140,28 @@ export class ContextdClient {
       const line = this.buffer.slice(0, idx).trim();
       this.buffer = this.buffer.slice(idx + 1);
       idx = this.buffer.indexOf("\n");
+      if (Buffer.byteLength(line, "utf8") > MAX_CLIENT_FRAME_BYTES) {
+        // P0-4: oversized frame -> reject cleanly instead of growing memory.
+        this.onOversizedFrame();
+        return;
+      }
       if (!line) continue;
       this.onLine(line);
     }
+    // A partial frame without a newline that already exceeds the limit is a
+    // protocol violation; drop it and fail the connection.
+    if (Buffer.byteLength(this.buffer, "utf8") > MAX_CLIENT_FRAME_BYTES) {
+      this.onOversizedFrame();
+    }
+  }
+
+  private onOversizedFrame(): void {
+    this.buffer = "";
+    const err = new Error(`NDJSON frame exceeds max size of ${MAX_CLIENT_FRAME_BYTES} bytes`);
+    this.onClose(err);
+    this.socket?.destroy();
+    this.socket = null;
+    this.connectPromise = null;
   }
 
   private onLine(line: string): void {
@@ -208,7 +237,7 @@ export class ContextdClient {
     limit?: number;
   } = {}): Promise<Page<Conversation>> {
     const result = await this.call("read.conversations.list", params);
-    return result as Page<Conversation>;
+    return ReadConversationsListResponseSchema.parse(result) as Page<Conversation>;
   }
 
   async listMessages(params: {
@@ -219,7 +248,7 @@ export class ContextdClient {
     limit?: number;
   }): Promise<Page<Message>> {
     const result = await this.call("read.messages.list", params);
-    return result as Page<Message>;
+    return ReadMessagesListResponseSchema.parse(result) as Page<Message>;
   }
 
   async getMessage(params: {
@@ -227,15 +256,19 @@ export class ContextdClient {
     conversation_id: string;
     message_id: string;
   }): Promise<{ message: Message }> {
-    return (await this.call("read.messages.get", params)) as { message: Message };
+    return ReadMessagesGetResponseSchema.parse(await this.call("read.messages.get", params)) as {
+      message: Message;
+    };
   }
 
   async searchActors(params: { source_id?: string; query: string; limit?: number }): Promise<{ items: ActorRef[] }> {
-    return (await this.call("read.actors.search", params)) as { items: ActorRef[] };
+    return ReadActorsSearchResponseSchema.parse(await this.call("read.actors.search", params)) as {
+      items: ActorRef[];
+    };
   }
 
   async fetchMedia(params: { source_id?: string; media_ref: string; max_bytes?: number }): Promise<{ mime_type: string; data_base64?: string; local_path?: string }> {
-    return (await this.call("read.media.fetch", params)) as {
+    return ReadMediaFetchResponseSchema.parse(await this.call("read.media.fetch", params)) as {
       mime_type: string;
       data_base64?: string;
       local_path?: string;
@@ -251,7 +284,7 @@ export class ContextdClient {
     limit?: number;
   } = {}): Promise<Page<ContextItem>> {
     const result = await this.call("read.items.query", params);
-    return result as Page<ContextItem>;
+    return ReadItemsQueryResponseSchema.parse(result) as Page<ContextItem>;
   }
 
   /** `read.events.pull` — returns events with `seq > after_seq`. */
@@ -274,11 +307,27 @@ export class ContextdClient {
     limit?: number;
   } = {}): Promise<Page<ContextItem>> {
     const result = await this.call("memory.query", params);
-    return result as Page<ContextItem>;
+    return ReadItemsQueryResponseSchema.parse(result) as Page<ContextItem>;
   }
 
   async listActions(params: { source_id?: string } = {}): Promise<{ items: Array<{ source_id: string; actions: ActionSpec[] }> }> {
-    return (await this.call("actions.list", params)) as { items: Array<{ source_id: string; actions: ActionSpec[] }> };
+    const result = await this.call("actions.list", params);
+    const obj = result as { items?: unknown[] };
+    if (!obj || !Array.isArray(obj.items)) {
+      throw new Error("actions.list returned a malformed payload");
+    }
+    return {
+      items: obj.items.map((entry) => {
+        const record = entry as { source_id?: unknown; actions?: unknown };
+        if (typeof record.source_id !== "string" || !Array.isArray(record.actions)) {
+          throw new Error("actions.list item must have source_id and actions[]");
+        }
+        return {
+          source_id: record.source_id,
+          actions: record.actions.map((spec) => ActionSpecSchema.parse(spec)),
+        };
+      }),
+    };
   }
 
   async requestAction(params: {

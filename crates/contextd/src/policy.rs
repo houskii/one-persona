@@ -14,9 +14,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use protocol_wire::{
     json_rpc_error_codes, ActionOutcome, ActionPreview, ActionResult, ActionResultError,
@@ -261,7 +261,11 @@ impl ContextdState {
             }
         }
         let mut reg = self.registry.write().await;
+        // P0-1: a read-role plugin can never be bound as a write driver.
         if let Some(driver) = &binding.write_driver {
+            if let Some(manifest) = reg.plugins.get(driver) {
+                ensure_writable_driver(manifest)?;
+            }
             reg.write_driver_for
                 .insert(binding.source_id.clone(), driver.clone());
         }
@@ -307,6 +311,42 @@ impl ContextdState {
             .collect()
     }
 
+    /// P0-2: after a write driver starts, inspect its `actions.list` and
+    /// reject if any action declares `transport == gui` while the source's
+    /// `write_policy` (allow_whitelist) violates the GUI rule.
+    pub async fn enforce_write_driver_gui_policy(
+        &self,
+        source_id: &str,
+        write_driver_id: &str,
+    ) -> Result<(), RequestError> {
+        let policy = {
+            let reg = self.registry.read().await;
+            reg.sources.get(source_id).map(|b| b.write_policy.clone())
+        };
+        let Some(policy) = policy else { return Ok(()) };
+        let host = self.host.read().await;
+        let Some(instance) = host.get(write_driver_id) else { return Ok(()) };
+        let result = match instance.call("actions.list", json!({})).await {
+            Ok(value) => value,
+            Err(_) => return Ok(()), // driver without actions.list: nothing to check
+        };
+        let arr = match result.as_array() {
+            Some(arr) => arr.clone(),
+            None => return Ok(()),
+        };
+        for raw in arr {
+            let Ok(spec) = serde_json::from_value::<protocol_wire::ActionSpec>(raw) else {
+                continue;
+            };
+            if spec.transport == WriteTransport::Gui
+                && policy.default == WritePolicyMode::AllowWhitelist
+            {
+                ensure_gui_whitelist_policy(&policy)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Optional: apply a loaded `GatewayConfig` (plugin fixtures for tests).
     pub async fn start_plugin_manifest(
         &self,
@@ -318,31 +358,28 @@ impl ContextdState {
         let manifest_id = manifest.id.clone();
         let store = self.store.clone();
         let sink: crate::plugin_host::EventSink = Arc::new(move |params: Value| {
-            // `event.emit` params are a `ContextEvent` without `seq`/driver_id
-            // defaults (gateway assigns seq). Parse leniently.
-            if let Ok(event) = serde_json::from_value::<protocol_wire::ContextEvent>(params.clone()) {
-                let _ = store.append_event(&event);
-            } else {
-                // Try to enrich: fill missing seq/driver_id with defaults.
-                let mut obj = params.clone();
-                if let Some(map) = obj.as_object_mut() {
-                    map.entry("seq".to_string()).or_insert(json!(0));
-                    map.entry("driver_id".to_string())
-                        .or_insert(json!(manifest_id));
-                    map.entry("event_id".to_string())
-                        .or_insert(json!(format!("evt_{}", now_ms())));
-                    map.entry("source_id".to_string())
-                        .or_insert(json!("unknown"));
-                    map.entry("type".to_string())
-                        .or_insert(json!("message.created"));
-                    map.entry("timestamp_ms".to_string())
-                        .or_insert(json!(now_ms()));
-                    map.entry("payload".to_string()).or_insert(json!({}));
-                }
-                if let Ok(event) = serde_json::from_value::<protocol_wire::ContextEvent>(obj) {
-                    let _ = store.append_event(&event);
-                }
+            // P0-5: strict `event.emit` validation. Only the gateway-assigned
+            // defaults (`seq` and `driver_id`) may be filled in; everything
+            // else (`event_id`, `source_id`, `type`, `timestamp_ms`, `payload`)
+            // must be present and valid, otherwise the malformed event is
+            // dropped cleanly (never fabricated).
+            let Some(mut obj) = params.as_object().cloned() else {
+                return;
+            };
+            if obj.get("seq").is_none() {
+                obj.insert("seq".to_string(), json!(0));
             }
+            if obj.get("driver_id").is_none() {
+                obj.insert("driver_id".to_string(), json!(manifest_id));
+            }
+            let event: protocol_wire::ContextEvent = match serde_json::from_value(Value::Object(obj)) {
+                Ok(event) => event,
+                Err(_) => return, // malformed event.emit -> dropped
+            };
+            if event.validate().is_err() {
+                return;
+            }
+            let _ = store.append_event(&event);
         });
         let instance =
             PluginHost::start_plugin(manifest.clone(), config, &data_dir, sink)
@@ -374,6 +411,12 @@ impl ContextdState {
                     req.source_id
                 )))?;
             let write_driver = reg.write_driver_for.get(&req.source_id).cloned();
+            // P0-1: never invoke a read-role plugin as a write driver.
+            if let Some(driver) = &write_driver {
+                if let Some(manifest) = reg.plugins.get(driver) {
+                    ensure_writable_driver(manifest)?;
+                }
+            }
             let write_enabled = binding.write_enabled;
             let transport = reg
                 .write_transport_for
@@ -410,7 +453,21 @@ impl ContextdState {
         };
         let _ = rate_limit;
         let policy = binding.write_policy.clone();
-        let effective_transport = transport.unwrap_or(WriteTransport::Local);
+
+        // P0-2: resolve the effective transport from the action spec first
+        // (the driver's declared transport wins over the configured default),
+        // then re-enforce the GUI rule before anything can execute.
+        let action_spec = self.action_spec_for(&write_driver_id, &req.action).await;
+        let effective_transport = action_spec
+            .as_ref()
+            .map(|spec| spec.transport)
+            .or(transport)
+            .unwrap_or(WriteTransport::Local);
+        if effective_transport == WriteTransport::Gui
+            && policy.default == WritePolicyMode::AllowWhitelist
+        {
+            ensure_gui_whitelist_policy(&policy)?;
+        }
 
         // ---- Policy evaluation -------------------------------------------
         match policy.default {
@@ -434,50 +491,57 @@ impl ContextdState {
                     .is_some_and(|urn| is_whitelisted(&policy.whitelist_targets, urn));
                 if !allowed {
                     // Fall back to confirm when the target is not whitelisted.
-                    self.request_confirm(&req, &write_driver_id, effective_transport)
+                    self.request_confirm(&req, &write_driver_id, effective_transport, action_spec.as_ref())
                         .await
                 } else {
-                    // Idempotent ledger claim decides the single winner.
-                    let claimed = self
-                        .store
-                        .claim_idempotency_key(
-                            &req.idempotency_key,
-                            &format!("__whitelist__{}", req.requested_by.clone().unwrap_or_default()),
-                            &req.source_id,
-                            &req.action,
-                        )
-                        .map_err(|e| RequestError::internal(e.to_string()))?;
-                    if !claimed {
-                        // Duplicate: return the existing approval state, no re-execute.
-                        return self.duplicate_result(&req).await;
-                    }
-                    let action_spec = self.action_spec_for(&write_driver_id, &req.action).await;
+                    // P0-3: atomically claim the idempotency key first (single
+                    // winner); only the winner creates the approval record, and
+                    // if record creation fails the claim is released so no
+                    // orphan ledger key or approval is left behind.
+                    let approval_id = new_approval_id();
                     let preview = self
                         .build_preview(&write_driver_id, &req, action_spec.as_ref())
                         .await;
                     let approval = self.record_approval(
                         &req,
-                        approval_id_for(&req),
+                        approval_id.clone(),
                         effective_transport,
                         action_spec.as_ref().map(|s| s.risk_level).unwrap_or(RiskLevel::Medium),
                         &preview,
-                        ApprovalState::PendingApproval,
                     );
-                    // Save the record, then immediately drive the execute path.
-                    self.store
-                        .create_approval(&approval)
+                    // Try to claim the ledger key first (single winner), then
+                    // create the record only for the winner. If creation fails
+                    // the claim is rolled back so no orphan ledger key remains.
+                    let claimed = self
+                        .store
+                        .claim_idempotency_key(
+                            &req.idempotency_key,
+                            &approval_id,
+                            &req.source_id,
+                            &req.action,
+                        )
                         .map_err(|e| RequestError::internal(e.to_string()))?;
-                    // transition proposed -> pending_approval was seeded by create
+                    if !claimed {
+                        return self.duplicate_result(&req).await;
+                    }
+                    if let Err(err) = self.store.create_approval(&approval) {
+                        let _ = self.store.release_idempotency_key(&req.idempotency_key);
+                        return Err(RequestError::internal(format!(
+                            "create approval failed: {err}"
+                        )));
+                    }
+                    // §3.4: whitelisted auto-exec goes proposed -> executing
+                    // directly (no synthetic pending_approval hop).
                     self.store
                         .transition_approval(
                             &approval.id,
-                            ApprovalState::PendingApproval,
+                            ApprovalState::Executing,
                             "policy",
                             Some("allow_whitelist"),
                             None,
                         )
                         .map_err(|e| RequestError::internal(e.to_string()))?;
-                    self.execute_approved(
+                    self.run_execute(
                         &write_driver_id,
                         &approval.id,
                         effective_transport,
@@ -486,7 +550,7 @@ impl ContextdState {
                 }
             }
             WritePolicyMode::Confirm => {
-                self.request_confirm(&req, &write_driver_id, effective_transport)
+                self.request_confirm(&req, &write_driver_id, effective_transport, action_spec.as_ref())
                     .await
             }
         }
@@ -497,6 +561,7 @@ impl ContextdState {
         req: &ActionRequest,
         write_driver_id: &str,
         transport: WriteTransport,
+        action_spec: Option<&protocol_wire::ActionSpec>,
     ) -> Result<ActionResult, RequestError> {
         // Idempotency: if this key already has an approval (pending, executed or
         // terminal), return its current state instead of creating a new record.
@@ -538,17 +603,15 @@ impl ContextdState {
                 ext: None,
             });
         }
-        let action_spec = self.action_spec_for(write_driver_id, &req.action).await;
         let preview = self
-            .build_preview(write_driver_id, req, action_spec.as_ref())
+            .build_preview(write_driver_id, req, action_spec)
             .await;
-        let approval_id = approval_id_for(req);
+        let approval_id = new_approval_id();
         let risk = action_spec
-            .as_ref()
             .map(|s| s.risk_level)
             .unwrap_or(RiskLevel::Medium);
         let approval =
-            self.record_approval(req, approval_id.clone(), transport, risk, &preview, ApprovalState::Proposed);
+            self.record_approval(req, approval_id.clone(), transport, risk, &preview);
         self.store
             .create_approval(&approval)
             .map_err(|e| RequestError::internal(e.to_string()))?;
@@ -615,7 +678,6 @@ impl ContextdState {
         transport: WriteTransport,
         risk_level: RiskLevel,
         preview: &ActionPreview,
-        _initial: ApprovalState,
     ) -> ApprovalRecord {
         let now = now_ms();
         ApprovalRecord {
@@ -724,6 +786,13 @@ impl ContextdState {
         let write_driver_id = write_driver_id.ok_or_else(|| {
             RequestError::permission_denied("source has no write driver bound")
         })?;
+        // P0-1: never execute through a read-role plugin.
+        {
+            let reg = self.registry.read().await;
+            if let Some(manifest) = reg.plugins.get(&write_driver_id) {
+                ensure_writable_driver(manifest)?;
+            }
+        }
         // transition pending_approval -> executing
         self.store
             .transition_approval(
@@ -775,26 +844,6 @@ impl ContextdState {
             executed_at_ms: None,
             ext: None,
         })
-    }
-
-    /// Execute a claim-approved action (record already in `executing`).
-    async fn execute_approved(
-        &self,
-        write_driver_id: &str,
-        approval_id: &str,
-        transport: WriteTransport,
-    ) -> Result<ActionResult, RequestError> {
-        self.store
-            .transition_approval(
-                approval_id,
-                ApprovalState::Executing,
-                "policy",
-                Some("allow_whitelist"),
-                None,
-            )
-            .map_err(|e| RequestError::internal(e.to_string()))?;
-        self.run_execute(write_driver_id, approval_id, transport)
-            .await
     }
 
     /// Run `actions.execute` on the write driver after `executing` is persisted.
@@ -885,30 +934,67 @@ impl ContextdState {
                 })
             }
             Err(err) => {
-                let message = match &err {
-                    PluginHostError::Rpc { message, .. } => message.clone(),
-                    other => other.to_string(),
-                };
-                let _ = self.store.transition_approval(
-                    approval_id,
-                    ApprovalState::Failed,
-                    "write_driver",
-                    Some(&message),
-                    None,
-                );
-                Ok(ActionResult {
-                    outcome: ActionOutcome::Failed,
-                    approval_id: Some(approval_id.to_string()),
-                    driver_ref: None,
-                    state: Some(ApprovalState::Failed),
-                    error: Some(ActionResultError {
-                        code: "driver_error".into(),
-                        message,
-                        details: None,
-                    }),
-                    executed_at_ms: Some(now_ms()),
-                    ext: None,
-                })
+                // P0-3: an explicit driver error response means the write did
+                // not happen -> terminal `failed`. A timeout or a closed
+                // transport is AMBIGUOUS: the driver may already have
+                // transmitted the write, so keep the idempotency key locked
+                // and move to `awaiting_receipt` pending read-back verification
+                // (never retry automatically).
+                match &err {
+                    PluginHostError::Rpc { message, .. } => {
+                        let message = message.clone();
+                        let _ = self.store.transition_approval(
+                            approval_id,
+                            ApprovalState::Failed,
+                            "write_driver",
+                            Some(&message),
+                            None,
+                        );
+                        Ok(ActionResult {
+                            outcome: ActionOutcome::Failed,
+                            approval_id: Some(approval_id.to_string()),
+                            driver_ref: None,
+                            state: Some(ApprovalState::Failed),
+                            error: Some(ActionResultError {
+                                code: "driver_error".into(),
+                                message,
+                                details: None,
+                            }),
+                            executed_at_ms: Some(now_ms()),
+                            ext: None,
+                        })
+                    }
+                    other => {
+                        let message = format!("ambiguous_write: {other}");
+                        let _ = self.store.transition_approval(
+                            approval_id,
+                            ApprovalState::AwaitingReceipt,
+                            "write_driver",
+                            Some(&message),
+                            None,
+                        );
+                        let state = self
+                            .store
+                            .get_approval(approval_id)
+                            .ok()
+                            .flatten()
+                            .map(|rec| rec.state)
+                            .unwrap_or(ApprovalState::AwaitingReceipt);
+                        Ok(ActionResult {
+                            outcome: ActionOutcome::Failed,
+                            approval_id: Some(approval_id.to_string()),
+                            driver_ref: None,
+                            state: Some(state),
+                            error: Some(ActionResultError {
+                                code: "ambiguous_write".into(),
+                                message,
+                                details: None,
+                            }),
+                            executed_at_ms: Some(now_ms()),
+                            ext: None,
+                        })
+                    }
+                }
             }
         }
     }
@@ -996,12 +1082,31 @@ fn duplicate_outcome(state: ApprovalState) -> ActionOutcome {
     }
 }
 
-fn approval_id_for(_req: &ActionRequest) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("apr_{nanos}")
+/// P0-3: collision-free approval id: timestamp + process-wide atomic counter.
+static APPROVAL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn new_approval_id() -> String {
+    let counter = APPROVAL_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("apr_{}_{}", now_ms(), counter)
+}
+
+/// P0-2: full GUI write-policy rule — `transport: gui` + `allow_whitelist`
+/// requires `unsafe_gui_whitelist == Some(true)` AND exactly one explicit
+/// (non-wildcard) whitelist target. Returns `-32002 permission_denied` on
+/// violation.
+fn ensure_gui_whitelist_policy(policy: &protocol_wire::WritePolicy) -> Result<(), RequestError> {
+    if policy.unsafe_gui_whitelist != Some(true) {
+        return Err(RequestError::permission_denied(
+            "transport=gui forbids allow_whitelist unless unsafe_gui_whitelist is true",
+        ));
+    }
+    let targets = &policy.whitelist_targets;
+    if targets.len() != 1 || matches!(targets[0], WhitelistTarget::Wildcard(_)) {
+        return Err(RequestError::permission_denied(
+            "transport=gui with unsafe_gui_whitelist requires exactly one explicit whitelist target (no wildcard)",
+        ));
+    }
+    Ok(())
 }
 
 fn preview_ext(preview: &ActionPreview) -> JsonObject {
@@ -1038,6 +1143,18 @@ pub fn validate_manifest_role(manifest: &PluginManifest) -> Result<(), RequestEr
         return Err(RequestError::permission_denied(
             "role=read plugins must not declare actions.* capabilities",
         ));
+    }
+    Ok(())
+}
+
+/// P0-1: a plugin whose manifest has `role == read` may NEVER be bound or
+/// invoked as a `write_driver`, regardless of its declared capabilities.
+pub fn ensure_writable_driver(manifest: &PluginManifest) -> Result<(), RequestError> {
+    if manifest.role == DriverRole::Read {
+        return Err(RequestError::permission_denied(format!(
+            "plugin {} has role=read and cannot be bound or invoked as a write_driver",
+            manifest.id
+        )));
     }
     Ok(())
 }

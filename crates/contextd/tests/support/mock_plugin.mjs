@@ -65,11 +65,14 @@ const messages = [
   },
 ];
 
+const actionTransport = process.env.MOCK_ACTION_TRANSPORT || "http";
+const execMode = process.env.MOCK_EXEC_MODE || "";
+
 const actions = [
   {
     name: "send_message",
     description: "Send a message",
-    transport: "http",
+    transport: actionTransport,
     risk_level: "low",
     args_schema: { type: "object", properties: { conversation_urn: { type: "string" }, text: { type: "string" } } },
   },
@@ -106,6 +109,16 @@ function handle(method, params) {
         warnings: [],
       };
     case "actions.execute":
+      if (execMode === "timeout") {
+        // Simulate an ambiguous write: never respond to this request.
+        recordExec({ name: params && params.name, key: params && params.idempotency_key, count: execCount() + 1, mode: "timeout" });
+        return undefined;
+      }
+      if (execMode === "exit") {
+        // Simulate the driver dying mid-request (ambiguous write / closed).
+        recordExec({ name: params && params.name, key: params && params.idempotency_key, count: execCount() + 1, mode: "exit" });
+        process.exit(0);
+      }
       if (process.env.MOCK_EXEC_FAIL === "1") {
         const err = new Error("mock driver refused");
         err.code = -32005;
@@ -135,6 +148,7 @@ rl.on("line", (line) => {
   if (id === undefined) return;
   try {
     const result = handle(frame.method, frame.params);
+    if (result === undefined) return; // intentional silence (ambiguous/timeout mode)
     send({ jsonrpc: "2.0", id, result });
   } catch (err) {
     send({

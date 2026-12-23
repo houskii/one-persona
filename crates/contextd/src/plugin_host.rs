@@ -60,7 +60,8 @@ pub struct PluginInstance {
     writer: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Option<Child>>>,
     closed: Arc<AtomicU64>,
-    request_timeout: Duration,
+    /// Per-request timeout in milliseconds (default 10_000).
+    request_timeout_ms: AtomicU64,
     pub status: PluginStatus,
 }
 
@@ -94,6 +95,15 @@ impl PluginInstance {
         self.status.alive.load(Ordering::SeqCst)
     }
 
+    fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms.load(Ordering::SeqCst))
+    }
+
+    /// Override the per-request timeout (milliseconds).
+    pub fn set_request_timeout_ms(&self, ms: u64) {
+        self.request_timeout_ms.store(ms, Ordering::SeqCst);
+    }
+
     /// Send one outbound JSON-RPC request and await its response.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, PluginHostError> {
         if !self.is_alive() {
@@ -123,7 +133,8 @@ impl PluginInstance {
             pending.remove(&id);
             return Err(PluginHostError::Io(err));
         }
-        match tokio::time::timeout(self.request_timeout, rx).await {
+        let timeout = self.request_timeout();
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 let mut pending = self.pending.lock().await;
@@ -133,7 +144,7 @@ impl PluginInstance {
             Err(_) => {
                 let mut pending = self.pending.lock().await;
                 pending.remove(&id);
-                Err(PluginHostError::Timeout(self.request_timeout))
+                Err(PluginHostError::Timeout(timeout))
             }
         }
     }
@@ -272,12 +283,17 @@ impl PluginHost {
         let reader_pending = pending.clone();
         let event_sink_clone = event_sink.clone();
 
-        // Reader task: NDJSON frames from plugin stdout.
+        // Reader task: NDJSON frames from plugin stdout, bounded to
+        // `MAX_PLUGIN_FRAME_BYTES` per frame (P0-4).
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                let line = match read_bounded_frame(&mut reader).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                };
+                {
+                    {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -319,8 +335,6 @@ impl PluginHost {
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => break,
                 }
             }
             reader_alive.store(false, Ordering::SeqCst);
@@ -337,7 +351,7 @@ impl PluginHost {
             writer: Arc::new(Mutex::new(stdin)),
             child: Arc::new(Mutex::new(Some(child))),
             closed: Arc::new(AtomicU64::new(0)),
-            request_timeout: Duration::from_secs(10),
+            request_timeout_ms: AtomicU64::new(10_000),
             status: PluginStatus {
                 health: PluginHealth {
                     status: protocol_wire::HealthStatus::Starting,
@@ -364,6 +378,41 @@ impl PluginHost {
             }
         }
         Ok(instance)
+    }
+}
+
+/// P0-4: max NDJSON frame size from plugin stdout (bytes, excluding newline).
+pub const MAX_PLUGIN_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read one newline-terminated frame from `reader`, bounded to
+/// [`MAX_PLUGIN_FRAME_BYTES`]. Returns `Ok(None)` on EOF or when a frame
+/// exceeds the limit (the oversized frame is discarded and the reader stops).
+async fn read_bounded_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<String>, std::io::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let newline_pos = available.iter().position(|b| *b == b'\n');
+        let chunk = match newline_pos {
+            Some(pos) => &available[..=pos],
+            None => available,
+        };
+        if buf.len() + chunk.len() > MAX_PLUGIN_FRAME_BYTES + 1 {
+            return Ok(None); // oversized frame -> drop and stop reading
+        }
+        buf.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+        if newline_pos.is_some() {
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
     }
 }
 

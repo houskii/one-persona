@@ -87,6 +87,9 @@ export class PluginRpcError extends Error {
 
 const READ_ROLE_FORBIDDEN = /^actions\./;
 
+/** P0-4: max NDJSON frame size accepted from stdin (bytes, excluding `\n`). */
+export const MAX_STDIO_FRAME_BYTES = 4 * 1024 * 1024;
+
 /** Validate the manifest and enforce read-role isolation at startup. */
 export function validateManifestForPluginServer(manifest: PluginManifest): PluginManifest {
   const parsed = PluginManifestSchema.parse(manifest);
@@ -165,6 +168,14 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
   };
 
   const handle = async (method: string, params: unknown): Promise<unknown> => {
+    // P0-1: a read-role plugin can never serve actions.* — even if handlers
+    // were supplied by the caller.
+    if (manifest.role === "read" && method.startsWith("actions.")) {
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.permissionDenied,
+        `role="read" plugin ${manifest.id} must not handle ${method}`,
+      );
+    }
     switch (method) {
       case "plugin.initialize":
         return {
@@ -258,8 +269,20 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
     while (newlineIndex !== -1) {
       const line = buffer.slice(0, newlineIndex);
       buffer = buffer.slice(newlineIndex + 1);
+      if (Buffer.byteLength(line, "utf8") > MAX_STDIO_FRAME_BYTES) {
+        // P0-4: oversized frame -> reject cleanly and drop buffered data.
+        buffer = "";
+        sendError(null, JSON_RPC_ERROR_CODES.invalidRequest, `frame exceeds max size of ${MAX_STDIO_FRAME_BYTES} bytes`);
+        break;
+      }
       void onLine(line);
       newlineIndex = buffer.indexOf("\n");
+    }
+    // A partial frame that already exceeds the limit without a newline is
+    // dropped immediately so unbounded memory growth is impossible.
+    if (Buffer.byteLength(buffer, "utf8") > MAX_STDIO_FRAME_BYTES) {
+      buffer = "";
+      sendError(null, JSON_RPC_ERROR_CODES.invalidRequest, `frame exceeds max size of ${MAX_STDIO_FRAME_BYTES} bytes`);
     }
   };
 
