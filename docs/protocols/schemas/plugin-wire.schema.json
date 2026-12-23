@@ -195,7 +195,48 @@
             "default",
             "whitelist_targets"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "type": "object",
+                "properties": {
+                  "transport": {
+                    "const": "gui"
+                  },
+                  "default": {
+                    "const": "allow_whitelist"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "default"
+                ]
+              },
+              "then": {
+                "type": "object",
+                "properties": {
+                  "unsafe_gui_whitelist": {
+                    "const": true
+                  },
+                  "whitelist_targets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1,
+                    "items": {
+                      "not": {
+                        "const": "*"
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "unsafe_gui_whitelist",
+                  "whitelist_targets"
+                ]
+              }
+            }
+          ]
         },
         "protocol_versions": {
           "type": "array",
@@ -359,7 +400,16 @@
         "id",
         "result"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ]
     },
     "JsonRpcErrorResponse": {
       "type": "object",
@@ -413,7 +463,16 @@
         "id",
         "error"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "result"
+            ]
+          }
+        }
+      ]
     },
     "JsonRpcResponse": {
       "anyOf": [
@@ -444,7 +503,16 @@
             "id",
             "result"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "error"
+                ]
+              }
+            }
+          ]
         },
         {
           "type": "object",
@@ -498,7 +566,16 @@
             "id",
             "error"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "result"
+                ]
+              }
+            }
+          ]
         }
       ]
     }

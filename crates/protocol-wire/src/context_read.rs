@@ -313,6 +313,9 @@ impl ContextEvent {
         if self.event_id.is_empty() {
             return Err("context_event.event_id must be non-empty".into());
         }
+        if self.source_id.is_empty() {
+            return Err("context_event.source_id must be non-empty".into());
+        }
         if self.driver_id.is_empty() {
             return Err("context_event.driver_id must be non-empty".into());
         }
@@ -357,6 +360,40 @@ impl<T> Page<T> {
             has_more,
         }
     }
+
+    /// TS `next_cursor: PageCursorSchema.nullable().optional()` where
+    /// `PageCursorSchema = z.string().min(1)`: a present cursor must be
+    /// non-empty (`Some("")` is rejected; `None` is fine).
+    pub fn validate_cursor(&self) -> Result<(), String> {
+        if let Some(next_cursor) = &self.next_cursor {
+            if next_cursor.is_empty() {
+                return Err("page.next_cursor must be non-empty when present".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the cursor and run `item_validator` over every item.
+    pub fn validate_with(
+        &self,
+        item_validator: &dyn Fn(&T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.validate_cursor()?;
+        for (index, item) in self.items.iter().enumerate() {
+            item_validator(item).map_err(|e| format!("page.items[{index}]: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject `Some("")` for an optional cursor field (TS `z.string().min(1)`).
+fn check_optional_cursor(cursor: &Option<PageCursor>, what: &str) -> Result<(), String> {
+    if let Some(value) = cursor {
+        if value.is_empty() {
+            return Err(format!("{what} must be non-empty when present"));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -390,9 +427,10 @@ pub struct ReadConversationsListRequest {
 }
 
 impl ReadConversationsListRequest {
-    /// TS `limit: int().min(1).max(500).default(50)`.
+    /// TS `limit: int().min(1).max(500).default(50)` and `cursor: min(1)`.
     pub fn validate(&self) -> Result<(), String> {
-        check_limit(self.limit, 500, "read.conversations.list")
+        check_limit(self.limit, 500, "read.conversations.list")?;
+        check_optional_cursor(&self.cursor, "read.conversations.list.cursor")
     }
 }
 
@@ -419,6 +457,8 @@ impl ReadMessagesListRequest {
     pub fn validate(&self) -> Result<(), String> {
         check_non_empty(&self.conversation_id, "read.messages.list.conversation_id")?;
         check_limit(self.limit, 500, "read.messages.list")?;
+        check_optional_cursor(&self.before_cursor, "read.messages.list.before_cursor")?;
+        check_optional_cursor(&self.after_cursor, "read.messages.list.after_cursor")?;
         if self.before_cursor.is_some() && self.after_cursor.is_some() {
             return Err(
                 "read.messages.list: before_cursor and after_cursor are mutually exclusive".into(),
@@ -543,9 +583,10 @@ pub struct ReadItemsQueryRequest {
 }
 
 impl ReadItemsQueryRequest {
-    /// TS `limit: int().min(1).max(500).default(50)`.
+    /// TS `limit: int().min(1).max(500).default(50)` and `cursor: min(1)`.
     pub fn validate(&self) -> Result<(), String> {
-        check_limit(self.limit, 500, "read.items.query")
+        check_limit(self.limit, 500, "read.items.query")?;
+        check_optional_cursor(&self.cursor, "read.items.query.cursor")
     }
 }
 
@@ -560,9 +601,11 @@ pub struct ReadEventsPullRequest {
 }
 
 impl ReadEventsPullRequest {
-    /// TS `limit: int().min(1).max(1000).default(100)`.
+    /// TS `limit: int().min(1).max(1000).default(100)` and
+    /// `after_cursor: PageCursorSchema.nullable().optional()` (min(1)).
     pub fn validate(&self) -> Result<(), String> {
-        check_limit(self.limit, 1000, "read.events.pull")
+        check_limit(self.limit, 1000, "read.events.pull")?;
+        check_optional_cursor(&self.after_cursor, "read.events.pull.after_cursor")
     }
 }
 
@@ -617,6 +660,110 @@ mod tests {
         assert!(validate_event_sequence(&[event(1), event(1)]).is_err());
         assert!(validate_event_sequence(&[event(2), event(1)]).is_err());
         assert!(validate_event_sequence(&[event(1), event(3), event(2)]).is_err());
+    }
+
+    #[test]
+    fn context_event_rejects_empty_source_id() {
+        let mut ev = event(1);
+        assert!(ev.validate().is_ok());
+        ev.source_id = String::new();
+        assert!(ev.validate().is_err(), "empty source_id must be rejected");
+
+        let mut empty_event_id = event(1);
+        empty_event_id.event_id = String::new();
+        assert!(empty_event_id.validate().is_err());
+
+        let mut empty_driver_id = event(1);
+        empty_driver_id.driver_id = String::new();
+        assert!(empty_driver_id.validate().is_err());
+    }
+
+    #[test]
+    fn requests_reject_empty_cursor_strings() {
+        // read.conversations.list
+        let mut conv = ReadConversationsListRequest {
+            query: None,
+            kind: None,
+            cursor: None,
+            limit: 50,
+        };
+        assert!(conv.validate().is_ok());
+        conv.cursor = Some(String::new());
+        assert!(conv.validate().is_err(), "Some(\"\") cursor must be rejected");
+        conv.cursor = Some("c-1".into());
+        assert!(conv.validate().is_ok());
+
+        // read.messages.list
+        let mut msg = ReadMessagesListRequest {
+            conversation_id: "c1".into(),
+            before_cursor: None,
+            after_cursor: None,
+            limit: 50,
+        };
+        assert!(msg.validate().is_ok());
+        msg.before_cursor = Some(String::new());
+        assert!(msg.validate().is_err(), "Some(\"\") before_cursor must be rejected");
+        msg.before_cursor = None;
+        msg.after_cursor = Some(String::new());
+        assert!(msg.validate().is_err(), "Some(\"\") after_cursor must be rejected");
+        msg.after_cursor = Some("a-1".into());
+        assert!(msg.validate().is_ok());
+
+        // read.items.query
+        let mut items = ReadItemsQueryRequest {
+            query: String::new(),
+            kinds: None,
+            since_ms: None,
+            cursor: None,
+            limit: 50,
+        };
+        assert!(items.validate().is_ok());
+        items.cursor = Some(String::new());
+        assert!(items.validate().is_err(), "Some(\"\") cursor must be rejected");
+
+        // read.events.pull
+        let mut events = ReadEventsPullRequest {
+            after_cursor: None,
+            limit: 100,
+        };
+        assert!(events.validate().is_ok());
+        events.after_cursor = Some(String::new());
+        assert!(events.validate().is_err(), "Some(\"\") after_cursor must be rejected");
+        events.after_cursor = Some("c-9".into());
+        assert!(events.validate().is_ok());
+    }
+
+    #[test]
+    fn page_validate_cursor_and_validate_with() {
+        let ok: Page<u32> = Page::new(vec![1, 2], Some("next".into()), true);
+        assert!(ok.validate_cursor().is_ok());
+        assert!(ok.validate_with(&|_| Ok(())).is_ok());
+
+        let no_cursor: Page<u32> = Page::new(vec![], None, false);
+        assert!(no_cursor.validate_cursor().is_ok());
+
+        let empty_cursor: Page<u32> = Page::new(vec![], Some(String::new()), false);
+        assert!(
+            empty_cursor.validate_cursor().is_err(),
+            "Some(\"\") next_cursor must be rejected"
+        );
+
+        // validate_with propagates item validation failures with an index.
+        let bad_items: Page<u32> = Page::new(vec![1, 2, 3], None, false);
+        let err = bad_items
+            .validate_with(&|n| {
+                if *n == 2 {
+                    Err("bad item".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(err.contains("items[1]"), "got: {err}");
+
+        // validate_with also checks the cursor first.
+        let bad_cursor: Page<u32> = Page::new(vec![1], Some(String::new()), true);
+        assert!(bad_cursor.validate_with(&|_| Ok(())).is_err());
     }
 
     #[test]

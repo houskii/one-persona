@@ -1263,7 +1263,25 @@
         "conversation_id",
         "limit"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "before_cursor": {
+                "type": "string"
+              },
+              "after_cursor": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "before_cursor",
+              "after_cursor"
+            ]
+          }
+        }
+      ]
     },
     "ReadMessagesListResponse": {
       "type": "object",
@@ -1815,7 +1833,23 @@
       "required": [
         "mime_type"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "data_base64"
+              ]
+            },
+            {
+              "required": [
+                "local_path"
+              ]
+            }
+          ]
+        }
+      ]
     },
     "ReadItemsQueryRequest": {
       "type": "object",

@@ -240,3 +240,172 @@ describe("generated JSON Schema (Ajv Draft 2020-12) validates fixtures directly"
     expect(validator.validate(bad)).toBe(false);
   });
 });
+
+describe("JSON Schema enforces the full GUI write-policy rule", () => {
+  const whitelistPolicy = (overrides: Record<string, unknown> = {}) => ({
+    default: "allow_whitelist",
+    whitelist_targets: ["op://demo-im/conversation/7129415562094166017"],
+    transport: "gui",
+    ...overrides,
+  });
+
+  it("write-permission WritePolicy rejects gui + allow_whitelist without switch", () => {
+    const { validate } = buildAjvValidator("WritePolicy");
+    expect(validate(whitelistPolicy())).toBe(false);
+  });
+
+  it("write-permission WritePolicy accepts gui + switch + exactly one explicit target", () => {
+    const { validate } = buildAjvValidator("WritePolicy");
+    expect(validate(whitelistPolicy({ unsafe_gui_whitelist: true }))).toBe(true);
+  });
+
+  it("write-permission WritePolicy rejects gui + switch but empty whitelist_targets", () => {
+    const { validate } = buildAjvValidator("WritePolicy");
+    expect(
+      validate(whitelistPolicy({ unsafe_gui_whitelist: true, whitelist_targets: [] })),
+    ).toBe(false);
+  });
+
+  it("write-permission WritePolicy rejects gui + switch but more than one target", () => {
+    const { validate } = buildAjvValidator("WritePolicy");
+    expect(
+      validate(
+        whitelistPolicy({
+          unsafe_gui_whitelist: true,
+          whitelist_targets: [
+            "op://demo-im/conversation/7129415562094166017",
+            "op://wechat/conversation/10293847",
+          ],
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("write-permission WritePolicy rejects gui + switch but wildcard target", () => {
+    const { validate } = buildAjvValidator("WritePolicy");
+    expect(
+      validate(whitelistPolicy({ unsafe_gui_whitelist: true, whitelist_targets: ["*"] })),
+    ).toBe(false);
+  });
+
+  it("write-permission WritePolicy still accepts non-gui allow_whitelist without switch", () => {
+    const { validate } = buildAjvValidator("WritePolicy");
+    expect(validate(whitelistPolicy({ transport: "http" }))).toBe(true);
+  });
+
+  it("nested write_policy in plugin-manifest schema enforces the same rule", () => {
+    const { validate } = buildAjvValidator("PluginManifest");
+    const base = readFixture("valid/plugin-manifest-write-gui.json") as Record<
+      string,
+      unknown
+    >;
+    // Valid gui manifest (confirm default) passes.
+    expect(validate(base)).toBe(true);
+    // gui manifest with an illegal write_policy is rejected.
+    expect(
+      validate({ ...base, write_policy: whitelistPolicy() }),
+    ).toBe(false);
+    expect(
+      validate({
+        ...base,
+        write_policy: whitelistPolicy({
+          unsafe_gui_whitelist: true,
+          whitelist_targets: [
+            "op://demo-im/conversation/7129415562094166017",
+            "op://wechat/conversation/10293847",
+          ],
+        }),
+      }),
+    ).toBe(false);
+    // gui manifest with a legal whitelisted policy passes.
+    expect(
+      validate({
+        ...base,
+        write_policy: whitelistPolicy({ unsafe_gui_whitelist: true }),
+      }),
+    ).toBe(true);
+  });
+
+  it("nested write_policy in plugin-wire PluginManifest enforces the same rule", () => {
+    const { validate } = buildAjvValidator("PluginManifest");
+    const base = readFixture("valid/plugin-manifest-write-http.json") as Record<
+      string,
+      unknown
+    >;
+    expect(validate(base)).toBe(true);
+    expect(
+      validate({
+        ...base,
+        write_policy: whitelistPolicy({ transport: "gui" }),
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("JSON Schema enforces JSON-RPC response exclusivity", () => {
+  const both = {
+    jsonrpc: "2.0",
+    id: 1,
+    result: { ok: true },
+    error: { code: -32001, message: "auth required" },
+  };
+
+  it("JsonRpcResponse rejects an object carrying both result and error", () => {
+    const { validate } = buildAjvValidator("JsonRpcResponse");
+    expect(validate(both)).toBe(false);
+    expect(validate({ jsonrpc: "2.0", id: 1, result: { ok: true } })).toBe(true);
+    expect(
+      validate({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "auth" } }),
+    ).toBe(true);
+  });
+
+  it("the success branch forbids error and the error branch forbids result", () => {
+    const success = buildAjvValidator("JsonRpcSuccessResponse");
+    const error = buildAjvValidator("JsonRpcErrorResponse");
+    expect(success.validate(both)).toBe(false);
+    expect(error.validate(both)).toBe(false);
+    expect(success.validate({ jsonrpc: "2.0", id: 1, result: { ok: true } })).toBe(true);
+    expect(
+      error.validate({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "auth" } }),
+    ).toBe(true);
+  });
+});
+
+describe("JSON Schema enforces context-read request/response invariants", () => {
+  it("ReadMediaFetchResponse requires data_base64 or local_path", () => {
+    const { validate } = buildAjvValidator("ReadMediaFetchResponse");
+    expect(validate({ mime_type: "image/png" })).toBe(false);
+    expect(validate({ mime_type: "image/png", local_path: "/tmp/x" })).toBe(true);
+    expect(validate({ mime_type: "image/png", data_base64: "AAAA" })).toBe(true);
+  });
+
+  it("ReadMessagesListRequest rejects both before_cursor and after_cursor", () => {
+    const { validate } = buildAjvValidator("ReadMessagesListRequest");
+    expect(
+      validate({
+        conversation_id: "c1",
+        before_cursor: "b",
+        after_cursor: "a",
+        limit: 50,
+      }),
+    ).toBe(false);
+    // A null cursor on one side is fine.
+    expect(
+      validate({
+        conversation_id: "c1",
+        before_cursor: null,
+        after_cursor: "a",
+        limit: 50,
+      }),
+    ).toBe(true);
+    expect(validate({ conversation_id: "c1", before_cursor: "b", limit: 50 })).toBe(true);
+  });
+});
+
+describe("JSON Schema enforces stream subscription uniqueness", () => {
+  it("StreamSubscription.topics has uniqueItems: true", () => {
+    const { validate } = buildAjvValidator("StreamSubscription");
+    expect(validate({ topics: ["context", "context"] })).toBe(false);
+    expect(validate({ topics: ["context", "agent"] })).toBe(true);
+  });
+});

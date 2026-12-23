@@ -80,6 +80,27 @@ export const SCHEMA_TARGETS: Record<string, SchemaTarget> = {
     target: { property: "JsonRpcNotification" },
   },
   JsonRpcResponse: { file: "plugin-wire.schema.json", target: { property: "JsonRpcResponse" } },
+  JsonRpcSuccessResponse: {
+    file: "plugin-wire.schema.json",
+    target: { property: "JsonRpcSuccessResponse" },
+  },
+  JsonRpcErrorResponse: {
+    file: "plugin-wire.schema.json",
+    target: { property: "JsonRpcErrorResponse" },
+  },
+  // Request/response shapes directly targetable by the schema invariant tests.
+  ReadMediaFetchResponse: {
+    file: "context-read.schema.json",
+    target: { property: "ReadMediaFetchResponse" },
+  },
+  ReadMessagesListRequest: {
+    file: "context-read.schema.json",
+    target: { property: "ReadMessagesListRequest" },
+  },
+  StreamSubscription: {
+    file: "interaction-gateway.schema.json",
+    target: { property: "StreamSubscription" },
+  },
 };
 
 /** Build a standalone Ajv 2020-12 validator for the schema a fixture maps to. */

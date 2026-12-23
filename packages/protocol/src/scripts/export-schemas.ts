@@ -152,22 +152,42 @@ function withDraft(schema: Record<string, unknown>): Record<string, unknown> {
 }
 
 /**
- * zod's `.superRefine()` checks are not emitted into JSON Schema. These two
- * rules are security-critical (see §3.3 and §4.1), so we inject their JSON
- * Schema equivalent (`not` clause) after generation. The Zod validator and
- * the exported JSON Schema therefore enforce the same contract.
+ * zod's `.superRefine()` checks are not emitted into JSON Schema. These rules
+ * are security-critical (see §3.3 and §4.1), so we inject their JSON Schema
+ * equivalent after generation. The Zod validator and the exported JSON Schema
+ * therefore enforce the same contract.
  */
-const FORBIDDEN_GUI_WHITELIST = {
-  // transport === "gui" AND default === "allow_whitelist" AND unsafe_gui_whitelist !== true
-  type: "object",
-  properties: {
-    transport: { const: "gui" },
-    default: { const: "allow_whitelist" },
-    unsafe_gui_whitelist: { not: { const: true } },
+
+/**
+ * Full GUI write-policy rule. When `transport == "gui"` AND
+ * `default == "allow_whitelist"`, the only legal shape is:
+ *   unsafe_gui_whitelist == true AND whitelist_targets is exactly one explicit
+ *   target (no wildcard `"*"`).
+ * Expressed as a conditional `if/then` so non-gui `allow_whitelist` policies
+ * stay unconstrained.
+ */
+const GUI_WHITELIST_RULE = {
+  if: {
+    type: "object",
+    properties: {
+      transport: { const: "gui" },
+      default: { const: "allow_whitelist" },
+    },
+    required: ["transport", "default"],
   },
-  required: ["transport", "default"],
-  // Note: `unsafe_gui_whitelist` is absent from `required`; `not: {const:true}`
-  // also matches when the property is missing (undefined), so absence is rejected.
+  then: {
+    type: "object",
+    properties: {
+      unsafe_gui_whitelist: { const: true },
+      whitelist_targets: {
+        type: "array",
+        minItems: 1,
+        maxItems: 1,
+        items: { not: { const: "*" } },
+      },
+    },
+    required: ["unsafe_gui_whitelist", "whitelist_targets"],
+  },
 };
 
 const FORBIDDEN_READ_ACTIONS = {
@@ -183,40 +203,132 @@ const FORBIDDEN_READ_ACTIONS = {
   required: ["role", "capabilities"],
 };
 
-function injectRule(
+/**
+ * Follow a path of property names through nested `.properties` maps to a
+ * sub-schema (e.g. `["PluginManifest", "write_policy"]`).
+ */
+function resolvePath(
   schema: Record<string, unknown>,
-  propertyName: string,
-  forbidden: Record<string, unknown>,
+  path: readonly string[],
 ): Record<string, unknown> {
-  const properties = schema.properties as Record<string, unknown> | undefined;
-  const target = properties?.[propertyName];
-  if (!target || typeof target !== "object") {
-    throw new Error(`cannot inject rule into missing schema target: ${propertyName}`);
+  let current: Record<string, unknown> = schema;
+  for (const key of path) {
+    const properties = current.properties as Record<string, unknown> | undefined;
+    const next = properties?.[key];
+    if (!next || typeof next !== "object") {
+      throw new Error(`cannot resolve schema path: ${path.join(".")}`);
+    }
+    current = next as Record<string, unknown>;
   }
-  const targetObj = target as Record<string, unknown>;
-  targetObj.allOf = [...((targetObj.allOf as unknown[]) ?? []), { not: forbidden }];
+  return current;
+}
+
+function appendAllOf(
+  schema: Record<string, unknown>,
+  path: readonly string[],
+  rule: Record<string, unknown>,
+): Record<string, unknown> {
+  const target = resolvePath(schema, path);
+  target.allOf = [...((target.allOf as unknown[]) ?? []), rule];
   return schema;
 }
 
-const writePermissionSchemaWithRules = injectRule(
+/** Inject `not: {required: ["error"]}` on a success response branch. */
+function injectResponseExclusion(
+  schema: Record<string, unknown>,
+  propertyName: string,
+  forbiddenField: string,
+): Record<string, unknown> {
+  return appendAllOf(schema, [propertyName], {
+    not: { required: [forbiddenField] },
+  });
+}
+
+// --- write-permission.schema.json -----------------------------------------
+const writePermissionSchemaWithRules = appendAllOf(
   structuredClone(writePermissionSchema),
-  "WritePolicy",
-  FORBIDDEN_GUI_WHITELIST,
+  ["WritePolicy"],
+  GUI_WHITELIST_RULE,
 );
 
+// --- plugin-manifest.schema.json ------------------------------------------
 // The standalone PluginManifest document is the manifest root itself, not a
-// property, so inject the read/actions rule straight onto it.
+// property, so both rules attach at the root.
 const manifestSchemaWithRules = (() => {
-  const copy = structuredClone(manifestSchema) as Record<string, unknown>;
+  let copy = structuredClone(manifestSchema) as Record<string, unknown>;
   copy.allOf = [...((copy.allOf as unknown[]) ?? []), { not: FORBIDDEN_READ_ACTIONS }];
+  copy = appendAllOf(copy, ["write_policy"], GUI_WHITELIST_RULE);
   return copy;
 })();
 
-const pluginWireSchemaWithRules = injectRule(
-  structuredClone(pluginWireSchema),
-  "PluginManifest",
-  FORBIDDEN_READ_ACTIONS,
-);
+// --- plugin-wire.schema.json ----------------------------------------------
+const pluginWireSchemaWithRules = (() => {
+  let copy = structuredClone(pluginWireSchema) as Record<string, unknown>;
+  copy = appendAllOf(copy, ["PluginManifest"], {
+    not: FORBIDDEN_READ_ACTIONS,
+  });
+  copy = appendAllOf(
+    copy,
+    ["PluginManifest", "write_policy"],
+    GUI_WHITELIST_RULE,
+  );
+  // JSON-RPC 2.0: a response may not carry both `result` and `error`.
+  copy = injectResponseExclusion(copy, "JsonRpcSuccessResponse", "error");
+  copy = injectResponseExclusion(copy, "JsonRpcErrorResponse", "result");
+  // The `JsonRpcResponse` union is exported as `anyOf` of the two branches.
+  const anyOf = (copy.properties as Record<string, unknown>)["JsonRpcResponse"] as
+    | Record<string, unknown>
+    | undefined;
+  if (anyOf) {
+    const branches = anyOf.anyOf as unknown[] | undefined;
+    if (branches) {
+      for (const branch of branches) {
+        if (!branch || typeof branch !== "object") continue;
+        const b = branch as Record<string, unknown>;
+        const required = (b.required as string[] | undefined) ?? [];
+        // Branch identity is its `required` list: a success branch requires
+        // `result` (forbid `error`), an error branch requires `error`
+        // (forbid `result`). (Both branches declare both properties because
+        // zod emits the optional `undefined` field as `{}`.)
+        if (required.includes("result") && !required.includes("error")) {
+          b.allOf = [...((b.allOf as unknown[]) ?? []), { not: { required: ["error"] } }];
+        } else if (required.includes("error") && !required.includes("result")) {
+          b.allOf = [...((b.allOf as unknown[]) ?? []), { not: { required: ["result"] } }];
+        }
+      }
+    }
+  }
+  return copy;
+})();
+
+// --- context-read.schema.json ----------------------------------------------
+const contextReadSchemaWithRules = (() => {
+  let copy = structuredClone(contextReadSchema) as Record<string, unknown>;
+  // ReadMediaFetchResponse: must carry data_base64 or local_path.
+  copy = appendAllOf(copy, ["ReadMediaFetchResponse"], {
+    anyOf: [{ required: ["data_base64"] }, { required: ["local_path"] }],
+  });
+  // ReadMessagesListRequest: before_cursor and after_cursor (both non-null
+  // strings) are mutually exclusive — null is allowed on either side.
+  copy = appendAllOf(copy, ["ReadMessagesListRequest"], {
+    not: {
+      properties: {
+        before_cursor: { type: "string" },
+        after_cursor: { type: "string" },
+      },
+      required: ["before_cursor", "after_cursor"],
+    },
+  });
+  return copy;
+})();
+
+// --- interaction-gateway.schema.json ---------------------------------------
+const interactionGatewaySchemaWithRules = (() => {
+  const copy = structuredClone(interactionGatewaySchema) as Record<string, unknown>;
+  const sub = resolvePath(copy, ["StreamSubscription", "topics"]);
+  sub.uniqueItems = true;
+  return copy;
+})();
 
 const docs: SchemaDoc[] = [
   {
@@ -232,7 +344,7 @@ const docs: SchemaDoc[] = [
     schema: withDraft({
       $id: "https://one-persona.dev/schemas/v1/context-read.schema.json",
       title: "One Persona Context Read Protocol v1",
-      ...contextReadSchema,
+      ...contextReadSchemaWithRules,
     }),
   },
   {
@@ -248,7 +360,7 @@ const docs: SchemaDoc[] = [
     schema: withDraft({
       $id: "https://one-persona.dev/schemas/v1/interaction-gateway.schema.json",
       title: "One Persona Interaction Gateway Protocol v1",
-      ...interactionGatewaySchema,
+      ...interactionGatewaySchemaWithRules,
     }),
   },
   {

@@ -138,7 +138,8 @@
               "approval",
               "health"
             ]
-          }
+          },
+          "uniqueItems": true
         },
         "after_seq": {
           "type": "integer",
