@@ -1,0 +1,31 @@
+{
+  "name": "@one-persona/orchestration",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One Persona v2 L3 orchestration: unified AgentPool + event pump + 4 unified context scenarios (curator, scheduler, webhooks, auto-reply).",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@one-persona/protocol": "workspace:*",
+    "@one-persona/plugin-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

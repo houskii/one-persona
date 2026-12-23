@@ -1,0 +1,372 @@
+/**
+ * Curator + Auto-Reply scenario tests:
+ *  - Multi-source events (two completely distinct sources `source-a` and
+ *    `wechat`) flow through the EXACT same Curator producing unified digests
+ *    + cross-source topic graph + `memory.upsert`.
+ *  - Auto-Reply `/agent` trigger proposes ONLY via `requestAction`
+ *    (`actions.request`); it never calls `actions.approve`; deterministic
+ *    `idempotency_key` deduplicates replays; read-only source returns
+ *    `denied` cleanly; `ignoreMine` default true; source/conversation filters.
+ */
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import type { ContextEvent } from "@one-persona/protocol";
+
+import { AutoReplyEngine, CuratorScenario, deterministicIdempotencyKey } from "../src/index.js";
+import type { AgentAdapter, AgentRunResult } from "../src/agents/types.js";
+import { AgentPool } from "../src/agents/agent-pool.js";
+import { InMemoryGateway, makeMessage, makeMessageEvent } from "./helpers.js";
+
+const tmpDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+/** Scripted agent adapter: returns a fixed draft built from the prompt. */
+class EchoAgent implements AgentAdapter {
+  readonly kind = "http" as const;
+  readonly descriptor = { id: "echo", kind: "http" as const, label: "echo", implemented: true };
+  readonly prompts: string[] = [];
+  constructor(readonly id = "echo") {}
+  async isAvailable(): Promise<boolean> {
+    return true;
+  }
+  async run(task: { prompt: string }): Promise<AgentRunResult> {
+    this.prompts.push(task.prompt);
+    return {
+      runId: "r",
+      agentId: this.id,
+      status: "completed",
+      output: `DRAFT:${task.prompt.slice(0, 40)}`,
+      elapsedMs: 1,
+      outputBytes: 10,
+    };
+  }
+}
+
+describe("Curator multi-source unified pipeline", () => {
+  it("source-a and wechat flow through the same Curator -> unified digests + cross-source topic graph + memory.upsert", async () => {
+    const dir = tempDir("orch-cur-");
+    const gw = new InMemoryGateway();
+    const busEvents: Array<{ type: string; payload: unknown }> = [];
+    const { OrchestrationEventBus } = await import("../src/util/bus.js");
+    const bus = new OrchestrationEventBus();
+    bus.onAny((e) => {
+      busEvents.push({ type: e.type, payload: e.payload });
+    });
+    const curator2 = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000, bus });
+
+    const mA1 = makeMessage({ sourceId: "source-a", nativeId: "a1", conversationNativeId: "ca", text: "We should discuss the Alpha roadmap launch plan", sender: { id: "alice", name: "Alice" } });
+    const mA2 = makeMessage({ sourceId: "source-a", nativeId: "a2", conversationNativeId: "ca", text: "Agreed, roadmap launch is decided for Friday", sender: { id: "bob", name: "Bob" } });
+    const mW1 = makeMessage({ sourceId: "wechat", nativeId: "w1", conversationNativeId: "cw", text: "Yeah the Alpha roadmap looks good to me too", sender: { id: "carol", name: "Carol" } });
+    const mW2 = makeMessage({ sourceId: "wechat", nativeId: "w2", conversationNativeId: "cw", text: "Please follow up on the roadmap doc", sender: { id: "carol", name: "Carol" } });
+
+    // Feed BOTH sources through the same subscription (fed via EventPump-like batching).
+    const events: ContextEvent[] = [
+      makeMessageEvent({ eventId: "e1", sourceId: "source-a", message: mA1 }),
+      makeMessageEvent({ eventId: "e2", sourceId: "source-a", message: mA2 }),
+      makeMessageEvent({ eventId: "e3", sourceId: "wechat", message: mW1 }),
+      makeMessageEvent({ eventId: "e4", sourceId: "wechat", message: mW2 }),
+    ].map((e, i) => ({ ...e, seq: i + 1 }));
+    curator2.onEvents(events);
+
+    const summary = await curator2.flush();
+    expect(summary).not.toBeNull();
+    expect(summary!.method).toBe("extractive");
+    expect(summary!.messageCount).toBe(4);
+    expect(summary!.sourceIds).toEqual(["source-a", "wechat"]); // BOTH sources unified
+    expect(summary!.topics).toContain("roadmap");
+
+    // Digest items persisted to L4 via memory.upsert (summary + decision + todo).
+    expect(gw.memories.length).toBeGreaterThanOrEqual(1);
+    const summaryItem = gw.memories.find((m) => m.tags?.includes("kind:summary"));
+    expect(summaryItem).toBeDefined();
+    expect(summaryItem!.text).toContain("Alice");
+    expect(summaryItem!.text).toContain("Carol");
+    expect(summaryItem!.ext?.curator).toMatchObject({
+      digest_kind: "summary",
+      related_urns: expect.arrayContaining([
+        "op://source-a/message/a1",
+        "op://wechat/message/w1",
+      ]),
+    });
+    expect(summaryItem!.tags).toEqual(expect.arrayContaining(["origin:source-a", "origin:wechat"]));
+    expect(summaryItem!.parent_urn).toMatch(/^op:\/\/(source-a|wechat)\/conversation\//);
+    expect(gw.queryMemoriesSync({ query: "roadmap" }).length).toBeGreaterThanOrEqual(1);
+
+    const kinds = new Set(gw.memories.flatMap((m) => (m.tags ?? []).filter((t) => t.startsWith("kind:"))));
+    expect(kinds.has("kind:summary")).toBe(true);
+    expect(kinds.has("kind:decision")).toBe(true);
+    expect(kinds.has("kind:todo")).toBe(true);
+
+    // Unified people & topic graph with cross-source topic edges.
+    const graph = curator2.getGraph();
+    expect(graph.nodes.some((n) => n.kind === "topic" && n.label === "roadmap")).toBe(true);
+    const roadmap = graph.nodes.find((n) => n.kind === "topic" && n.label === "roadmap")!;
+    expect(roadmap.sourceIds.sort()).toEqual(["source-a", "wechat"]); // cross-source!
+    expect(graph.nodes.filter((n) => n.kind === "conversation")).toHaveLength(2);
+    expect(graph.nodes.filter((n) => n.kind === "person").map((n) => n.label).sort()).toEqual(["Alice", "Bob", "Carol"]);
+    expect(graph.edges.some((e) => e.kind === "discusses" && e.to === roadmap.id && e.sourceIds.includes("source-a"))).toBe(true);
+    expect(graph.edges.some((e) => e.kind === "discusses" && e.to === roadmap.id && e.sourceIds.includes("wechat"))).toBe(true);
+    const cross = curator2.getCrossSourceTopics();
+    expect(cross.some((c) => c.topic === "roadmap" && c.sourceIds.sort().join(",") === "source-a,wechat")).toBe(true);
+
+    // Query by topic returns the topic + connected nodes/edges; sourceId filter works.
+    const byTopic = curator2.getGraph({ topic: "roadmap" });
+    expect(byTopic.nodes.some((n) => n.id === roadmap.id)).toBe(true);
+    expect(byTopic.edges.length).toBeGreaterThan(0);
+    const onlyWechat = curator2.getGraph({ sourceId: "wechat" });
+    expect(onlyWechat.nodes.every((n) => n.sourceIds.includes("wechat"))).toBe(true);
+
+    // Graph persisted to stateDir/graph.json (and reloads on recreation).
+    const persisted = JSON.parse(readFileSync(join(dir, "graph.json"), "utf8"));
+    expect(persisted.nodes.length).toBe(graph.nodes.length);
+    const reloaded = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000 });
+    expect(reloaded.getGraph().nodes.length).toBe(graph.nodes.length);
+
+    // Domain events emitted on the bus.
+    const types = busEvents.map((e) => e.type);
+    expect(types).toContain("analysis.digest.created");
+    expect(types).toContain("analysis.graph.updated");
+    await curator2.stop();
+  });
+
+  it("uses the optional AgentPool summarizer when available (JSON parsed) and falls back on failure", async () => {
+    const dir = tempDir("orch-cur-");
+    const gw = new InMemoryGateway();
+    const agent = new EchoAgent();
+    const pool = new AgentPool({ adapters: [agent] });
+    // Monkey-patch the agent to return valid JSON.
+    agent.run = async (task: { prompt: string }): Promise<AgentRunResult> => {
+      agent.prompts.push(task.prompt);
+      return {
+        runId: "r",
+        agentId: "echo",
+        status: "completed",
+        output: JSON.stringify({
+          summary: "Alice and Carol aligned on the roadmap.",
+          topics: ["roadmap"],
+          decisions: ["ship Friday"],
+          todos: ["update docs"],
+        }),
+        elapsedMs: 1,
+        outputBytes: 20,
+      };
+    };
+    const curator = new CuratorScenario({
+      gateway: gw,
+      stateDir: dir,
+      batchWindowMs: 60_000,
+      agentPool: pool,
+      summarizerAgentId: "echo",
+    });
+    curator.onEvents([
+      { ...makeMessageEvent({ eventId: "e1", sourceId: "source-a", message: makeMessage({ sourceId: "source-a", nativeId: "a1", text: "roadmap sync" }) }), seq: 1 },
+    ]);
+    const summary = await curator.flush();
+    expect(summary!.method).toBe("agent");
+    expect(agent.prompts[0]).toContain("roadmap sync");
+    expect(gw.memories.some((m) => m.text === "Alice and Carol aligned on the roadmap.")).toBe(true);
+    expect(gw.memories.some((m) => m.text === "ship Friday")).toBe(true);
+    expect(gw.memories.some((m) => m.text === "update docs")).toBe(true);
+    await pool.shutdown();
+    await curator.stop();
+  });
+
+  it("maxBatchSize forces an early flush without waiting for the quiet window", async () => {
+    const dir = tempDir("orch-cur-");
+    const gw = new InMemoryGateway();
+    const curator = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000, maxBatchSize: 2 });
+    const ev = (i: number) => ({
+      ...makeMessageEvent({ eventId: `e${i}`, sourceId: "source-b", message: makeMessage({ sourceId: "source-b", nativeId: `m${i}`, text: `message number ${i} about budget` }) }),
+      seq: i,
+    });
+    curator.onEvents([ev(1), ev(2)]);
+    // Wait a tick: the forced flush fires asynchronously.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(gw.memories.length).toBeGreaterThan(0);
+    expect(curator.pendingCount()).toBe(0);
+    await curator.stop();
+  });
+});
+
+describe("Auto-Reply safety invariants", () => {
+  function setup(opts: { agent?: EchoAgent } = {}) {
+    const dir = tempDir("orch-ar-");
+    const gw = new InMemoryGateway();
+    const pool = opts.agent ? new AgentPool({ adapters: [opts.agent] }) : undefined;
+    const engine = new AutoReplyEngine({
+      gateway: gw,
+      stateDir: dir,
+      agentPool: pool,
+      defaultAgentId: "echo",
+      rules: [
+        {
+          id: "agent-cmd",
+          commandPrefixes: ["/agent"],
+          reply: { mode: "agent", prompt: "Reply to: {{prompt}}" },
+        },
+        {
+          id: "summarize-cmd",
+          commandPrefixes: ["/summarize"],
+          reply: { mode: "template", template: "Summary requested by {{sender}}" },
+        },
+        {
+          id: "keyword-rule",
+          keywords: ["help"],
+          sourceIds: ["source-a"],
+          reply: { mode: "template", template: "help desk" },
+        },
+      ],
+    });
+    return { dir, gw, engine, pool };
+  }
+
+  it("proposes ONLY via requestAction (actions.request), never approve; writable source -> approval_required", async () => {
+    const agent = new EchoAgent();
+    const { gw, engine, pool } = setup({ agent });
+    gw.policy = () => ({
+      outcome: "approval_required",
+      approval_id: "appr_1",
+      state: "pending_approval",
+    });
+    const message = makeMessage({ sourceId: "source-a", nativeId: "m1", text: "/agent summarize my week", sender: { id: "alice", name: "Alice" } });
+    const event = { ...makeMessageEvent({ eventId: "evt-1", sourceId: "source-a", message }), seq: 1 };
+    const summaries = await engine.handleEvent(event);
+    expect(summaries.length).toBe(1);
+    const s = summaries[0]!;
+    expect(s.outcome).toBe("approval_required");
+    expect(s.approvalId).toBe("appr_1");
+    expect(s.state).toBe("pending_approval");
+    expect(s.requestedBy).toBe("auto-reply:agent-cmd");
+    expect(s.idempotencyKey).toBe(deterministicIdempotencyKey("agent-cmd", "evt-1"));
+    expect(s.replyText).toBe("DRAFT:Reply to: summarize my week");
+    expect(s.action).toBe("reply_message");
+
+    // Exactly one gateway write call, and it is requestAction.
+    expect(gw.actionRequests.length).toBe(1);
+    const req = gw.actionRequests[0]!;
+    expect(req.source_id).toBe("source-a");
+    expect(req.action).toBe("reply_message");
+    expect(req.idempotency_key).toBe(s.idempotencyKey);
+    expect(req.requested_by).toBe("auto-reply:agent-cmd");
+    expect(req.args?.conversation_urn).toBe("op://source-a/conversation/conv-1");
+    expect(req.args?.text).toBe(s.replyText);
+    expect(req.args?.reply_to_urn).toBe(message.urn);
+
+    // The gateway client exposes NO approve/reject/call bypass.
+    expect(gw.forbiddenMethods).toEqual([]);
+    await pool!.shutdown();
+    await engine.stop();
+  });
+
+  it("read-only source returns denied cleanly (no throw, no retry, proposal recorded)", async () => {
+    const agent = new EchoAgent();
+    const { gw, engine, pool } = setup({ agent });
+    gw.policy = (params) => {
+      if (params.source_id === "wechat") {
+        return {
+          outcome: "denied",
+          error: { code: "write_unavailable", message: "source has no write driver or write is disabled" },
+        };
+      }
+      return { outcome: "approval_required", approval_id: "a", state: "pending_approval" };
+    };
+    const message = makeMessage({ sourceId: "wechat", nativeId: "w1", text: "/agent what is up", sender: { id: "carol", name: "Carol" } });
+    const event = { ...makeMessageEvent({ eventId: "evt-w", sourceId: "wechat", message }), seq: 1 };
+    const summaries = await engine.handleEvent(event);
+    expect(summaries.length).toBe(1);
+    expect(summaries[0]!.outcome).toBe("denied");
+    expect(summaries[0]!.errorCode).toBe("write_unavailable");
+    expect(gw.actionRequests.length).toBe(1);
+    const proposals = engine.listProposals();
+    expect(proposals.length).toBe(1);
+    expect(proposals[0]!.outcome).toBe("denied");
+    await pool!.shutdown();
+    await engine.stop();
+  });
+
+  it("deterministic idempotency_key deduplicates replayed events (in-process and after restart)", async () => {
+    const agent = new EchoAgent();
+    const { dir, gw, engine, pool } = setup({ agent });
+    const message = makeMessage({ sourceId: "source-a", nativeId: "m2", text: "/agent draft a reply" });
+    const event = { ...makeMessageEvent({ eventId: "evt-dup", sourceId: "source-a", message }), seq: 1 };
+    const first = await engine.handleEvent(event);
+    const second = await engine.handleEvent(event);
+    expect(first.length).toBe(1);
+    expect(second.length).toBe(1);
+    expect(second[0]!.idempotencyKey).toBe(first[0]!.idempotencyKey);
+    // Gateway was called exactly once across both deliveries.
+    expect(gw.actionRequests.length).toBe(1);
+
+    // Restart from same stateDir: replaying the event still does not re-propose.
+    const restarted = new AutoReplyEngine({
+      gateway: gw,
+      stateDir: dir,
+      agentPool: pool,
+      defaultAgentId: "echo",
+      rules: [{ id: "agent-cmd", commandPrefixes: ["/agent"], reply: { mode: "agent", prompt: "Reply to: {{prompt}}" } }],
+    });
+    await restarted.handleEvent({ ...event, seq: 2 });
+    expect(gw.actionRequests.length).toBe(1);
+    expect(restarted.listProposals().length).toBe(1);
+    await pool!.shutdown();
+    await engine.stop();
+    await restarted.stop();
+  });
+
+  it("respects ignoreMine (default true), sourceIds filter, and template rules", async () => {
+    const { gw, engine } = setup();
+    gw.policy = () => ({ outcome: "accepted", state: "awaiting_receipt" });
+    // My own message: ignored by default.
+    const mine = makeMessage({ sourceId: "source-a", nativeId: "m3", text: "/agent hello", isMine: true });
+    expect(await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-mine", sourceId: "source-a", message: mine }), seq: 1 })).toEqual([]);
+    // keyword "help" is scoped to source-a: ignored on wechat.
+    const helpWechat = makeMessage({ sourceId: "wechat", nativeId: "w3", text: "please help me" });
+    expect(await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-help-w", sourceId: "wechat", message: helpWechat }), seq: 2 })).toEqual([]);
+    // keyword "help" on source-a triggers template mode.
+    const helpA = makeMessage({ sourceId: "source-a", nativeId: "a4", text: "please help me", sender: { id: "bob", name: "Bob" } });
+    const out = await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-help-a", sourceId: "source-a", message: helpA }), seq: 3 });
+    expect(out.length).toBe(1);
+    expect(out[0]!.ruleId).toBe("keyword-rule");
+    expect(out[0]!.outcome).toBe("executed");
+    expect(out[0]!.replyText).toBe("help desk");
+    // /summarize template renders {{sender}}.
+    const sum = makeMessage({ sourceId: "source-a", nativeId: "a5", text: "/summarize this", sender: { id: "bob", name: "Bob" } });
+    const out2 = await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-sum", sourceId: "source-a", message: sum }), seq: 4 });
+    expect(out2[0]!.replyText).toBe("Summary requested by Bob");
+    // Non-matching message -> no rule.
+    const plain = makeMessage({ sourceId: "source-a", nativeId: "a6", text: "just chatting" });
+    expect(await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-plain", sourceId: "source-a", message: plain }), seq: 5 })).toEqual([]);
+    expect(gw.actionRequests.length).toBe(2);
+    await engine.stop();
+  });
+
+  it("gateway RPC error is recorded as failed outcome without crashing the engine", async () => {
+    const { gw, engine } = setup();
+    gw.policy = () => {
+      throw new Error("gateway unreachable");
+    };
+    const message = makeMessage({ sourceId: "source-a", nativeId: "a7", text: "/summarize x" });
+    const out = await engine.handleEvent({ ...makeMessageEvent({ eventId: "e-err", sourceId: "source-a", message }), seq: 1 });
+    expect(out.length).toBe(1);
+    expect(out[0]!.outcome).toBe("failed");
+    expect(out[0]!.errorMessage).toContain("gateway unreachable");
+    await engine.stop();
+  });
+});
