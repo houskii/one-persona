@@ -299,9 +299,39 @@ async function cmdStatus(args: { rest: string[]; flags: Record<string, string | 
   const serverUrl = flagString(flags, "server-url", defaultServerUrl()) ?? defaultServerUrl();
   const token = flagString(flags, "token", io.env.ONE_PERSONA_API_KEY);
 
-  // Prefer the running gateway when reachable (full health + approvals).
+  // Prefer the running gateway when reachable; if unauthenticated `/health`
+  // omits source/plugin details and the local contextd socket exists, enrich
+  // from the socket so local `one-persona status` shows full counts.
   const gateway = await tryGatewayStatus(serverUrl, token);
   if (gateway) {
+    if (gateway.sources === undefined && gateway.plugins === undefined && existsSync(socketPath)) {
+      const client = new ContextdClient({ socketPath, requestTimeoutMs: 5_000, connectTimeoutMs: 2_000 });
+      try {
+        const [health, sources, plugins, approvals] = await Promise.all([
+          client.gatewayHealth(),
+          client.listSources(),
+          client.listPlugins(),
+          client.listApprovals({ state: "pending_approval" }),
+        ]);
+        const enriched: StatusPayload = {
+          ...gateway,
+          last_seq: health.last_seq,
+          sources: sources.items,
+          plugins: plugins.items.map((p) => ({
+            id: (p.manifest as { id?: string }).id ?? "unknown",
+            running: p.running,
+            health: p.health,
+          })),
+          pending_approvals: approvals.items.length,
+        };
+        emit(io, flags, formatStatus(enriched), enriched);
+        return 0;
+      } catch {
+        // Fall back to gateway-only status when socket is busy/unreachable.
+      } finally {
+        client.close();
+      }
+    }
     emit(io, flags, formatStatus(gateway), gateway);
     return 0;
   }

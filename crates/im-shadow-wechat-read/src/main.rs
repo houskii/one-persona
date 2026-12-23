@@ -118,8 +118,21 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
                 .poll_interval_ms
                 .store(config.poll_interval().as_millis().max(50) as u64, Ordering::SeqCst);
             *shared.workspace.lock().await = Some(workspace.clone());
-            match WeChatDriver::open(config, workspace) {
-                Ok(driver) => {
+            let workspace_for_open = workspace.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let res = WeChatDriver::open(config, workspace_for_open);
+                let _ = tx.send(res);
+            });
+            let init_timeout = Duration::from_millis(
+                std::env::var("ONE_PERSONA_WECHAT_OPEN_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|ms| *ms >= 500)
+                    .unwrap_or(8_000),
+            );
+            match tokio::time::timeout(init_timeout, rx).await {
+                Ok(Ok(Ok(driver))) => {
                     *shared.driver.lock().await = Some(Arc::new(Mutex::new(driver)));
                     *shared.last_init_error.lock().await = None;
                     (
@@ -130,10 +143,23 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
                         true,
                     )
                 }
-                Err(err) => {
+                Ok(Ok(Err(err))) => {
                     // Auth-required is a normal degraded state: report it via
                     // plugin.health instead of failing the handshake.
                     *shared.last_init_error.lock().await = Some(err.to_string());
+                    *shared.driver.lock().await = None;
+                    (
+                        Some(rpc_result(
+                            id,
+                            json!({"ok": true, "protocol_version": PROTOCOL_VERSION, "status": "auth_required"}),
+                        )),
+                        true,
+                    )
+                }
+                Ok(Err(_)) | Err(_) => {
+                    *shared.last_init_error.lock().await = Some(
+                        "wechat container access timed out (macOS TCC): grant Full Disk Access to im-shadow-wechat-read / op-contextd in System Settings -> Privacy & Security -> Full Disk Access, then restart local.persona.messenger".into(),
+                    );
                     *shared.driver.lock().await = None;
                     (
                         Some(rpc_result(

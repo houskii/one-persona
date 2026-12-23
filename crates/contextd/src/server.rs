@@ -459,17 +459,37 @@ async fn read_conversations_list(
     let host = state.host.read().await;
     let mut all_items: Vec<Value> = Vec::new();
     let mut has_more = false;
+    let mut succeeded = 0usize;
+    let mut first_err: Option<RequestError> = None;
     for id in plugin_ids {
         let Some(instance) = host.get(&id) else { continue };
-        let result = instance
+        match instance
             .call("read.conversations.list", request_value.clone())
             .await
-            .map_err(map_plugin_err)?;
-        if let Some(items) = result.get("items").and_then(|i| i.as_array()) {
-            all_items.extend(items.iter().cloned());
+        {
+            Ok(result) => {
+                succeeded += 1;
+                if let Some(items) = result.get("items").and_then(|i| i.as_array()) {
+                    all_items.extend(items.iter().cloned());
+                }
+                if result.get("has_more").and_then(|h| h.as_bool()) == Some(true) {
+                    has_more = true;
+                }
+            }
+            Err(err) => {
+                let mapped = map_plugin_err(err);
+                if source_id.is_some() {
+                    return Err(mapped);
+                }
+                if first_err.is_none() {
+                    first_err = Some(mapped);
+                }
+            }
         }
-        if result.get("has_more").and_then(|h| h.as_bool()) == Some(true) {
-            has_more = true;
+    }
+    if succeeded == 0 {
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
     // Sort merged items by updated_at_ms desc, pinned first.

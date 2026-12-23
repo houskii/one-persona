@@ -275,11 +275,22 @@ impl SqlCipherMirror {
         }
         let (frames, committed_end, db_size_pages, next_checksum, salt_mismatch, _scanned) =
             parse_frames_from(&wal_bytes, &header, start, state.last_wal_checksum)?;
-        if salt_mismatch {
-            self.rebuild_locked(&mut state)?;
-            return Ok(RefreshOutcome::Rebuilt);
-        }
         if frames.is_empty() {
+            // In a pre-allocated SQLite WAL (after a checkpoint resets salt1
+            // without truncating the file), frames past the current committed
+            // tail carry the previous generation's salt. That is the standard
+            // SQLite end-of-WAL terminator, NOT a reset. Only fall back to a
+            // full rebuild when a frame with the CURRENT header salt failed
+            // checksum at `start` (corrupt_frame with zero new commits).
+            let corrupt_same_salt_at_start = salt_mismatch
+                && start + WAL_FRAME_HEADER_SIZE <= wal_bytes.len()
+                && WalFrameHeader::parse(&wal_bytes[start..start + WAL_FRAME_HEADER_SIZE])
+                    .map(|fh| fh.salt1 == header.salt1 && fh.salt2 == header.salt2)
+                    .unwrap_or(true);
+            if corrupt_same_salt_at_start {
+                self.rebuild_locked(&mut state)?;
+                return Ok(RefreshOutcome::Rebuilt);
+            }
             // Nothing committed past our offset yet; remember fingerprint.
             let after_wal = stat_optional(&self.source_wal)?;
             if after_wal != Some(wal_fp) {

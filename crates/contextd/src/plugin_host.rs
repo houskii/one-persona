@@ -351,7 +351,7 @@ impl PluginHost {
             writer: Arc::new(Mutex::new(stdin)),
             child: Arc::new(Mutex::new(Some(child))),
             closed: Arc::new(AtomicU64::new(0)),
-            request_timeout_ms: AtomicU64::new(10_000),
+            request_timeout_ms: AtomicU64::new(plugin_init_timeout_ms()),
             status: PluginStatus {
                 health: PluginHealth {
                     status: protocol_wire::HealthStatus::Starting,
@@ -364,6 +364,9 @@ impl PluginHost {
         });
 
         // Handshake: plugin.initialize with protocol_version, config and data_dir.
+        // Cold-decrypting large (>500 MB) IM SQLCipher databases under throttled
+        // LaunchAgent I/O can take more than 10s, so `plugin.initialize` uses a
+        // dedicated 60s default timeout before tightening to 10s for steady-state RPCs.
         let init_params = json!({
             "protocol_version": "1.0",
             "config": config,
@@ -371,7 +374,9 @@ impl PluginHost {
             "capabilities": instance.manifest.capabilities,
         });
         match instance.call("plugin.initialize", init_params).await {
-            Ok(_) => {}
+            Ok(_) => {
+                instance.set_request_timeout_ms(DEFAULT_REQUEST_TIMEOUT_MS);
+            }
             Err(err) => {
                 let _ = instance.shutdown(Duration::from_millis(500)).await;
                 return Err(err);
@@ -379,6 +384,17 @@ impl PluginHost {
         }
         Ok(instance)
     }
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_INIT_TIMEOUT_MS: u64 = 60_000;
+
+fn plugin_init_timeout_ms() -> u64 {
+    std::env::var("ONE_PERSONA_PLUGIN_INIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms >= 1_000)
+        .unwrap_or(DEFAULT_INIT_TIMEOUT_MS)
 }
 
 /// P0-4: max NDJSON frame size from plugin stdout (bytes, excluding newline).
