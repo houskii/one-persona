@@ -150,22 +150,30 @@ export function Workbench(props: WorkbenchProps) {
 
   // ---- Load messages when the conversation changes -----------------------
   const loadMessages = useCallback(
-    async (urn: string, append: boolean, beforeCursor?: string | null) => {
+    async (urn: string, sourceId: string | undefined, merge: boolean, beforeCursor?: string | null) => {
       setMsgLoading(true);
       setMsgError(null);
       try {
         const page = await api.messages(urn, {
+          ...(sourceId ? { source_id: sourceId } : {}),
           ...(beforeCursor ? { before_cursor: beforeCursor } : {}),
           limit: 60,
         });
+        const sortAsc = (items: Message[]) =>
+          [...items].sort((a, b) => a.timestamp_ms - b.timestamp_ms || a.urn.localeCompare(b.urn));
         setMessages((prev) => {
-          if (!append) return page.items;
-          const seen = new Set(prev.map((m) => m.urn));
-          const older = page.items.filter((m) => !seen.has(m.urn));
-          return [...older, ...prev];
+          if (!merge) return sortAsc(page.items);
+          const byUrn = new Map<string, Message>();
+          for (const m of prev) byUrn.set(m.urn, m);
+          for (const m of page.items) byUrn.set(m.urn, m);
+          return sortAsc([...byUrn.values()]);
         });
-        setHasMore(page.has_more === true);
-        setNextCursor(page.next_cursor ?? null);
+        // Only update pagination pointers on initial load or explicit "Load older"
+        // fetches; live refreshTick merges of the newest page must not clobber older cursors.
+        if (!merge || beforeCursor) {
+          setHasMore(page.has_more === true);
+          setNextCursor(page.next_cursor ?? null);
+        }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) return;
         setMsgError(err instanceof Error ? err.message : "Failed to load messages");
@@ -176,21 +184,23 @@ export function Workbench(props: WorkbenchProps) {
     [],
   );
 
+  const selectedSourceId = selectedConversation?.source_id;
+
   useEffect(() => {
     setMessages([]);
     setNextCursor(null);
     setHasMore(false);
     setSendError(null);
-    if (selectedUrn) void loadMessages(selectedUrn, false);
-  }, [selectedUrn, loadMessages]);
+    if (selectedUrn) void loadMessages(selectedUrn, selectedSourceId, false);
+  }, [selectedUrn, selectedSourceId, loadMessages]);
 
   useEffect(() => {
     if (selectedUrn && refreshTick > 0) {
       // A live event arrived — refresh the visible thread without losing the
-      // loaded "older" pages: fetch the latest page and merge.
-      void loadMessages(selectedUrn, true);
+      // loaded "older" pages: fetch the latest page and merge chronologically.
+      void loadMessages(selectedUrn, selectedSourceId, true);
     }
-  }, [refreshTick, selectedUrn, loadMessages]);
+  }, [refreshTick, selectedUrn, selectedSourceId, loadMessages]);
 
   // Scroll to bottom when the conversation changes or new messages arrive.
   useEffect(() => {
@@ -269,29 +279,22 @@ export function Workbench(props: WorkbenchProps) {
           try {
             const approval = await api.approval(result.approval_id);
             onApprovalRequired(approval);
+            onToast("Approval requested — review the confirmation dialog.");
           } catch {
-            // Fall back to a minimal record if the approval fetch races.
-            onApprovalRequired({
-              id: result.approval_id,
-              source_id: selectedConversation.source_id,
-              action: "send_message",
-              args: { text, conversation_urn: selectedConversation.urn },
-              risk_level: "medium",
-              transport: "http",
-              state: "pending_approval",
-              idempotency_key: idempotencyKey,
-              requested_by: "web:session",
-              created_at_ms: Date.now(),
-              updated_at_ms: Date.now(),
-              history: [],
-            });
+            // Fail closed: NEVER synthesize a downgraded medium/http approval
+            // record, which could bypass high-risk or GUI confirmation guards.
+            setSendError(
+              `Approval ${result.approval_id} was created, but its preview could not be loaded. Open the Approvals tab to review it safely.`,
+            );
+            onToast("Approval created — open the Approvals tab to review.");
           }
+        } else {
+          onToast("Approval requested — open the Approvals tab to review.");
         }
-        onToast("Approval requested — review the confirmation dialog.");
       } else if (result.outcome === "accepted") {
         setDraft("");
         onToast("Message accepted by the source.");
-        void loadMessages(selectedConversation.urn, true);
+        void loadMessages(selectedConversation.urn, selectedConversation.source_id, true);
       } else if (result.outcome === "denied") {
         setSendError(result.error?.message ?? "Denied by L4 policy.");
       } else {
@@ -503,7 +506,14 @@ export function Workbench(props: WorkbenchProps) {
                       type="button"
                       className="wb-btn sm"
                       disabled={msgLoading}
-                      onClick={() => void loadMessages(selectedConversation.urn, true, nextCursor)}
+                      onClick={() =>
+                        void loadMessages(
+                          selectedConversation.urn,
+                          selectedConversation.source_id,
+                          true,
+                          nextCursor,
+                        )
+                      }
                       data-testid="load-older"
                     >
                       {msgLoading ? "Loading…" : "Load older"}

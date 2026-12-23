@@ -31,6 +31,7 @@ interface MockConfig {
   approvals?: ApprovalRecord[];
   requestedActions?: Array<Record<string, unknown>>;
   actionOutcome?: string;
+  failApprovalFetch?: boolean;
 }
 
 interface MockGateway {
@@ -114,6 +115,11 @@ async function startMock(config: MockConfig): Promise<MockGateway> {
         config.requestedActions.push(body as Record<string, unknown>);
         ok({ outcome: config.actionOutcome ?? "approval_required", approval_id: rec.id });
       } else if (p.startsWith("/api/v1/approvals/")) {
+        if (config.failApprovalFetch) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: { code: "internal_error", message: "boom" } }));
+          return;
+        }
         const id = decodeURIComponent(p.slice("/api/v1/approvals/".length));
         const found = (config.approvals ?? []).find((a) => a.id === id);
         if (found) ok(found);
@@ -570,6 +576,154 @@ describe("Unified 3-column layout + channel switching", () => {
       expect(screen.getByTestId("health-popover")).toBeTruthy();
       expect(screen.getByTestId("health-stream").textContent).toBe("Connecting");
     } finally {
+      restore();
+      await gw.close();
+    }
+  });
+
+  it("fails closed when GET /api/v1/approvals/:id fails (never synthesizes downgraded medium/http modal)", async () => {
+    const writableConv = {
+      urn: "op://demo/conversation/c1",
+      source_id: "demo",
+      native_id: "c1",
+      title: "Demo Chat",
+      kind: "dm",
+      updated_at_ms: 1700000000000,
+      unread_count: 0,
+      muted: false,
+      pinned: false,
+      capabilities: { can_read: true, can_write: true, write_mode: "confirm" },
+    };
+    const gw = await startMock({
+      conversations: [writableConv],
+      messagesByUrn: { [writableConv.urn]: [] },
+      failApprovalFetch: true,
+    });
+    const restore = bindFetch(gw.url);
+    const openedApprovals: ApprovalRecord[] = [];
+    setCsrfToken("opc_test_csrf");
+    try {
+      render(
+        <Workbench
+          channel="all"
+          sources={["demo"]}
+          selectedUrn={writableConv.urn}
+          onSelectConversation={() => undefined}
+          onApprovalRequired={(a) => openedApprovals.push(a)}
+          onToast={() => undefined}
+          refreshTick={0}
+        />,
+      );
+      const input = await waitFor(() => screen.getByTestId("composer-input"));
+      fireEvent.change(input, { target: { value: "hello high risk" } });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("send-button"));
+      });
+      await waitFor(() => expect(screen.getByTestId("composer-error")).toBeTruthy());
+      expect(openedApprovals).toHaveLength(0);
+      expect(screen.getByTestId("composer-error").textContent).toContain("Approvals tab");
+    } finally {
+      setCsrfToken(null);
+      restore();
+      await gw.close();
+    }
+  });
+
+  it("renders DESC gateway messages in chronological order (oldest top, newest bottom) and passes source_id", async () => {
+    const conv = {
+      urn: "op://demo/conversation/c-order",
+      source_id: "demo",
+      native_id: "c-order",
+      title: "Chrono Chat",
+      kind: "dm",
+      updated_at_ms: 1700000003000,
+      unread_count: 0,
+      muted: false,
+      pinned: false,
+      capabilities: { can_read: true, can_write: true, write_mode: "confirm" },
+    };
+    const gw = await startMock({
+      conversations: [conv],
+      // Gateway returns newest-first (DESC)
+      messagesByUrn: {
+        [conv.urn]: [
+          {
+            urn: "op://demo/message/m3",
+            conversation_urn: conv.urn,
+            source_id: "demo",
+            native_id: "m3",
+            sender: { id: "u1", name: "Alice" },
+            is_mine: false,
+            timestamp_ms: 1700000003000,
+            content_type: "text",
+            text: "third newest",
+            status: "normal",
+          },
+          {
+            urn: "op://demo/message/m1",
+            conversation_urn: conv.urn,
+            source_id: "demo",
+            native_id: "m1",
+            sender: { id: "u1", name: "Alice" },
+            is_mine: false,
+            timestamp_ms: 1700000001000,
+            content_type: "text",
+            text: "first oldest",
+            status: "normal",
+          },
+        ],
+      },
+    });
+    const restore = bindFetch(gw.url);
+    try {
+      render(
+        <Workbench
+          channel="all"
+          sources={["demo"]}
+          selectedUrn={conv.urn}
+          onSelectConversation={() => undefined}
+          onApprovalRequired={() => undefined}
+          onToast={() => undefined}
+          refreshTick={0}
+        />,
+      );
+      const rendered = await waitFor(() => {
+        const items = screen.getAllByTestId("message-text");
+        expect(items).toHaveLength(2);
+        return items;
+      });
+      expect(rendered[0]!.textContent).toBe("first oldest");
+      expect(rendered[1]!.textContent).toBe("third newest");
+      expect(
+        gw.requests.some((r) => r.path.includes("/messages?") && r.path.includes("source_id=demo")),
+      ).toBe(true);
+    } finally {
+      restore();
+      await gw.close();
+    }
+  });
+
+  it("preserves CSRF token during AppShell signOut so logout carries X-CSRF-Token", async () => {
+    const { getCsrfToken } = await import("../src/api/session");
+    const gw = await startMock({ conversations: [], messagesByUrn: {} });
+    const restore = bindFetch(gw.url);
+    setCsrfToken("opc_logout_csrf");
+    let csrfDuringSignOut: string | null = null;
+    try {
+      render(
+        <AppShell
+          session={{ client_type: "web", scopes: ["context:read"] }}
+          onSignedOut={() => {
+            csrfDuringSignOut = getCsrfToken();
+          }}
+          createStreamClient={() => null}
+        />,
+      );
+      const btn = await waitFor(() => screen.getByRole("button", { name: /sign out/i }));
+      fireEvent.click(btn);
+      expect(csrfDuringSignOut).toBe("opc_logout_csrf");
+    } finally {
+      setCsrfToken(null);
       restore();
       await gw.close();
     }

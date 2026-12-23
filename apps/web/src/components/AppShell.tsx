@@ -10,7 +10,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
-import { setCsrfToken } from "../api/session";
 import { StreamClient, type StreamStatus } from "../api/stream";
 import { copy } from "../lib/copy";
 import { initialOf } from "../lib/security";
@@ -264,7 +263,9 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
 
   const signOut = async () => {
     streamRef.current?.stop();
-    setCsrfToken(null);
+    // Do NOT clear the in-memory CSRF token before AuthGate posts
+    // `/api/v1/auth/web/logout`, otherwise the logout request loses
+    // `X-CSRF-Token` and fails with 403 without revoking the server session.
     onSignedOut();
   };
 
