@@ -219,8 +219,17 @@ pub struct ParsedWal {
 ///
 /// Returns the frames from `start_offset` up to the last commit frame
 /// (`db_size != 0`), the byte offset past that commit, the resulting database
-/// size in pages, the checksum state after the last parsed frame, and whether
-/// a salt mismatch (WAL reset) was seen.
+/// size in pages, the checksum state **at that commit frame** (so the next
+/// incremental refresh resumes from the committed prefix, not from trailing
+/// uncommitted frames), whether a salt mismatch (WAL reset) was seen, and the
+/// offset scanned up to.
+///
+/// Trailing frames that fail checksum (a corrupt or partially-written frame
+/// after the last commit — SQLite WAL recovery semantics) end the scan: the
+/// valid committed prefix before them is returned. If no new committed frame
+/// was parsed before the corrupt frame, `salt_mismatch` is set so callers
+/// rebuild from scratch. A corrupt frame that is *followed* by a commit is a
+/// hard `WalError::Frame` (a mid-log corruption, not a trailing partial write).
 #[allow(clippy::type_complexity)]
 pub fn parse_frames_from(
     bytes: &[u8],
@@ -234,7 +243,9 @@ pub fn parse_frames_from(
     let mut committed_len = 0usize;
     let mut committed_end_offset = start_offset as u64;
     let mut db_size_pages = 0u32;
+    let mut committed_checksum = start_checksum;
     let mut salt_mismatch = false;
+    let mut corrupt_frame = false;
     let mut pos = start_offset;
     while pos + frame_size <= bytes.len() {
         let frame_index = frames.len() as u64;
@@ -252,10 +263,18 @@ pub fn parse_frames_from(
         buffer.extend_from_slice(page);
         let (c0, c1) = wal_checksum(header.magic, &buffer, checksum);
         if (c0, c1) != (frame_header.checksum1, frame_header.checksum2) {
-            return Err(WalError::Frame {
-                frame: frame_index,
-                msg: "frame checksum mismatch".into(),
-            });
+            // A frame failing checksum ends the valid prefix (partial write).
+            // If a later frame is a valid commit, this is mid-log corruption
+            // rather than a trailing partial frame -> hard error.
+            let later_commit = later_frame_commits(bytes, pos + frame_size, header);
+            if later_commit {
+                return Err(WalError::Frame {
+                    frame: frame_index,
+                    msg: "frame checksum mismatch".into(),
+                });
+            }
+            corrupt_frame = true;
+            break;
         }
         checksum = (c0, c1);
         frames.push(WalFrame {
@@ -267,19 +286,47 @@ pub fn parse_frames_from(
             committed_len = frames.len();
             committed_end_offset = (pos + frame_size) as u64;
             db_size_pages = frame_header.db_size;
+            committed_checksum = checksum;
         }
         pos += frame_size;
     }
     let scanned_to = pos;
     frames.truncate(committed_len);
+    // A corrupt frame with no new committed frame before it: signal a reset so
+    // the caller falls back to a full rebuild (the committed prefix did not
+    // advance, so incremental application cannot make progress).
+    if corrupt_frame && committed_len == 0 {
+        salt_mismatch = true;
+    }
     Ok((
         frames,
         committed_end_offset,
         db_size_pages,
-        checksum,
+        committed_checksum,
         salt_mismatch,
         scanned_to,
     ))
+}
+
+/// True if any complete frame at or after `from` has the header salt generation
+/// and a non-zero `db_size` (a commit marker).
+fn later_frame_commits(bytes: &[u8], from: usize, header: &WalHeader) -> bool {
+    let frame_size = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+    let mut pos = from;
+    while pos + frame_size <= bytes.len() {
+        let fh = match WalFrameHeader::parse(&bytes[pos..pos + WAL_FRAME_HEADER_SIZE]) {
+            Ok(fh) => fh,
+            Err(_) => return false,
+        };
+        if fh.salt1 != header.salt1 || fh.salt2 != header.salt2 {
+            return false;
+        }
+        if fh.db_size != 0 {
+            return true;
+        }
+        pos += frame_size;
+    }
+    false
 }
 
 /// Parse a WAL byte slice and return only the committed prefix (frames up to
@@ -294,57 +341,16 @@ pub fn parse_wal(bytes: &[u8]) -> Result<Option<ParsedWal>, WalError> {
         return Err(WalError::Header("truncated WAL header".into()));
     }
     let header = WalHeader::parse(&bytes[..WAL_HEADER_SIZE])?;
-    let frame_size = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
-    let mut checksum = (header.checksum1, header.checksum2);
-
-    // Collect all structurally-valid frames in order; track committed end.
-    let mut frames: Vec<WalFrame> = Vec::new();
-    let mut committed_len = 0usize;
-    let mut committed_end_offset = WAL_HEADER_SIZE as u64;
-    let mut db_size_pages = 0u32;
-    let mut salt_mismatch = false;
-
-    let mut pos = WAL_HEADER_SIZE;
-    while pos + frame_size <= bytes.len() {
-        let frame_index = frames.len() as u64;
-        let frame_header_bytes = &bytes[pos..pos + WAL_FRAME_HEADER_SIZE];
-        let frame_header = WalFrameHeader::parse(frame_header_bytes)?;
-        if frame_header.salt1 != header.salt1 || frame_header.salt2 != header.salt2 {
-            // Salt generation changed mid-file: stop, this is a WAL reset.
-            salt_mismatch = true;
-            break;
-        }
-        let page = &bytes[pos + WAL_FRAME_HEADER_SIZE..pos + frame_size];
-        // Frame checksum covers frame header bytes 0..8 (page number + db size)
-        // followed by the page data (salts at 8..16 are not covered).
-        let mut buffer = Vec::with_capacity(8 + PAGE_SIZE);
-        buffer.extend_from_slice(&frame_header_bytes[0..8]);
-        buffer.extend_from_slice(page);
-        let (c0, c1) = wal_checksum(header.magic, &buffer, checksum);
-        if (c0, c1) != (frame_header.checksum1, frame_header.checksum2) {
-            // A corrupt/partial frame ends the valid prefix.
-            return Err(WalError::Frame {
-                frame: frame_index,
-                msg: "frame checksum mismatch".into(),
-            });
-        }
-        checksum = (c0, c1);
-        frames.push(WalFrame {
-            offset: pos as u64,
-            header: frame_header,
-            page: page.to_vec(),
-        });
-        if frame_header.db_size != 0 {
-            committed_len = frames.len();
-            committed_end_offset = (pos + frame_size) as u64;
-            db_size_pages = frame_header.db_size;
-        }
-        pos += frame_size;
-    }
-    frames.truncate(committed_len);
+    let (committed, committed_end_offset, db_size_pages, _checksum, salt_mismatch, _scanned) =
+        parse_frames_from(
+            bytes,
+            &header,
+            WAL_HEADER_SIZE,
+            (header.checksum1, header.checksum2),
+        )?;
     Ok(Some(ParsedWal {
         header,
-        committed: frames,
+        committed,
         db_size_pages,
         committed_end_offset,
         salt_mismatch,

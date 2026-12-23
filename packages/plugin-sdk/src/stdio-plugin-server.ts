@@ -48,8 +48,8 @@ export interface StdioPluginHandlers {
     idempotency_key: string;
     approval_id?: string;
   }) => unknown | Promise<unknown>;
-  /** Optional custom health callback. */
-  health?: () => PluginHealth;
+  /** Optional custom health callback (sync or async). */
+  health?: () => PluginHealth | Promise<PluginHealth>;
   /**
    * Optional hook invoked when `plugin.initialize` arrives. Receives the
    * gateway-provided `config`, `data_dir` and protocol metadata (the gateway
@@ -206,7 +206,7 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
       }
       case "plugin.health": {
         const health: PluginHealth = handlers.health
-          ? handlers.health()
+          ? await handlers.health()
           : { status: "ok", checked_at_ms: Date.now() };
         return PluginHealthSchema.parse(health);
       }

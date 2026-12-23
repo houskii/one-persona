@@ -1,5 +1,5 @@
 //! Test-only helpers: build hermetic encrypted WeChat-4 account fixtures using
-//! the `sqlcipher-wal` page cipher.
+//! the `sqlcipher-wal` page cipher with the REAL WeChat 4 SQLite schemas.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,12 +32,16 @@ fn temp_root(tag: &str) -> PathBuf {
     dir
 }
 
-fn key_for(seed: u8) -> [u8; 32] {
+pub fn test_key(seed: u8) -> [u8; 32] {
     let mut k = [0u8; 32];
     for (i, b) in k.iter_mut().enumerate() {
         *b = seed.wrapping_add(i as u8);
     }
     k
+}
+
+fn key_for(seed: u8) -> [u8; 32] {
+    test_key(seed)
 }
 
 fn build_plain_db(path: &Path, reserve: u8, schema: &str, seed_sql: &str) -> Vec<u8> {
@@ -108,7 +112,8 @@ fn write_encrypted(
     fs::write(out_wal, &enc_wal).unwrap();
 }
 
-pub fn fixture_account(tag: &str) -> FixtureAccount {
+/// Build a fixture account encrypted with `key`.
+pub fn fixture_account_with_key(tag: &str, key: [u8; 32]) -> FixtureAccount {
     let root = temp_root(tag);
     let account_dir = root.join("account");
     let plain_dir = root.join("plain");
@@ -118,31 +123,32 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
     fs::create_dir_all(account_dir.join("db_storage/message")).unwrap();
     fs::create_dir_all(&plain_dir).unwrap();
 
-    let key = key_for(7);
     let hex_key = hex::encode(key);
     let keys_path = root.join("keys.json");
 
-    // session.db
+    // session.db: real `SessionTable` schema (username, type, unread_count,
+    // summary, last_timestamp, sort_timestamp, last_msg_sender,
+    // last_sender_display_name).
     let session_plain = plain_dir.join("session.db");
     build_plain_db(
         &session_plain,
         80,
         "CREATE TABLE SessionTable (
             username TEXT PRIMARY KEY,
-            alias TEXT,
-            nick_name TEXT,
-            remark TEXT,
+            type INTEGER DEFAULT 0,
+            unread_count INTEGER DEFAULT 0,
+            summary TEXT,
             last_timestamp INTEGER,
-            is_muted INTEGER,
-            unread_cnt INTEGER,
-            is_pinned INTEGER,
-            session_type TEXT,
-            last_msg_preview TEXT
+            sort_timestamp INTEGER,
+            last_msg_sender TEXT,
+            last_sender_display_name TEXT
         );",
-        "INSERT INTO SessionTable VALUES
-            ('wxid_grp', 'grp_alias', 'Pinned Group Nick', NULL, 1735000005000, 0, 3, 1, 'group', 'hello group');
-         INSERT INTO SessionTable VALUES
-            ('wxid_bob', NULL, 'Bob', 'Bobby', 1735000001000, 1, 0, 0, 'dm', 'yo');",
+        "INSERT INTO SessionTable (username, type, unread_count, summary, last_timestamp, sort_timestamp, last_msg_sender, last_sender_display_name)
+            VALUES ('wxid_grp', 2, 3, 'hello group', 1735000005, 1735000005, 'wxid_me', 'Me');
+         INSERT INTO SessionTable (username, type, unread_count, summary, last_timestamp, sort_timestamp, last_msg_sender, last_sender_display_name)
+            VALUES ('wxid_bob', 0, 0, 'yo', 1735000001, 1735000001, 'wxid_bob', 'Bob');
+         INSERT INTO SessionTable (username, type, unread_count, summary, last_timestamp, sort_timestamp, last_msg_sender, last_sender_display_name)
+            VALUES ('123@chatroom', 0, 0, 'hi room', 1735000002, 1735000002, 'wxid_alice', 'Alice');",
     );
     write_encrypted(
         CipherProfile::WeChat4,
@@ -153,7 +159,8 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
         &account_dir.join("db_storage/session/session.db-wal"),
     );
 
-    // contact.db
+    // contact.db: real `contact` schema (username, alias, nick_name, remark,
+    // description) — NO is_bot column.
     let contact_plain = plain_dir.join("contact.db");
     build_plain_db(
         &contact_plain,
@@ -163,14 +170,16 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
             alias TEXT,
             nick_name TEXT,
             remark TEXT,
-            is_bot INTEGER
+            description TEXT
         );",
         "INSERT INTO contact VALUES
-            ('wxid_alice', 'alice_a', 'Alice', NULL, 0);
+            ('wxid_alice', 'alice_a', 'Alice', NULL, NULL);
          INSERT INTO contact VALUES
-            ('wxid_bob', 'bob_b', 'Bob', 'Bobby', 0);
+            ('wxid_bob', 'bob_b', 'Bob', 'Bobby', NULL);
          INSERT INTO contact VALUES
-            ('wxid_bot', NULL, 'Helper', NULL, 1);",
+            ('wxid_me', NULL, 'Me', NULL, NULL);
+         INSERT INTO contact VALUES
+            ('123@chatroom', NULL, 'Room Nick', 'Room Remark', NULL);",
     );
     write_encrypted(
         CipherProfile::WeChat4,
@@ -181,49 +190,49 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
         &account_dir.join("db_storage/contact/contact.db-wal"),
     );
 
-    // message_0.db with Msg_<md5(wxid_grp)> and Msg_<md5(wxid_bob)>
+    // message_0.db: real `Msg_<md5(username)>` schema (local_id, server_id,
+    // local_type, sort_seq, create_time, real_sender_id, message_content) +
+    // `Name2Id` (rowid -> user_name).
     let msg_plain = plain_dir.join("message_0.db");
     let grp_table = msg_table_for("wxid_grp");
     let bob_table = msg_table_for("wxid_bob");
+    let room_table = msg_table_for("123@chatroom");
+    let table_schema = |t: &str| {
+        format!(
+            "CREATE TABLE {t} (
+                local_id INTEGER PRIMARY KEY,
+                server_id TEXT,
+                local_type INTEGER,
+                sort_seq INTEGER,
+                create_time INTEGER,
+                real_sender_id INTEGER,
+                message_content TEXT
+            );"
+        )
+    };
     let schema = format!(
-        "CREATE TABLE {grp_table} (
-            local_id INTEGER PRIMARY KEY,
-            server_id TEXT,
-            talker_id TEXT,
-            sender_id TEXT,
-            sender_name TEXT,
-            create_time INTEGER,
-            local_type INTEGER,
-            content TEXT,
-            status TEXT,
-            refer_msg_id TEXT,
-            voice_ms INTEGER,
-            ext_json TEXT
-        );
-        CREATE TABLE {bob_table} (
-            local_id INTEGER PRIMARY KEY,
-            server_id TEXT,
-            talker_id TEXT,
-            sender_id TEXT,
-            sender_name TEXT,
-            create_time INTEGER,
-            local_type INTEGER,
-            content TEXT,
-            status TEXT,
-            refer_msg_id TEXT,
-            voice_ms INTEGER,
-            ext_json TEXT
-        );"
+        "{} {} {}
+        CREATE TABLE Name2Id (user_name TEXT);",
+        table_schema(&grp_table),
+        table_schema(&bob_table),
+        table_schema(&room_table),
     );
     let seed = format!(
-        "INSERT INTO {grp_table} VALUES
-            (1, 'srv-1001', 'wxid_grp', 'wxid_alice', 'Alice', 1735000001000, 1, 'hello', 'normal', NULL, NULL, NULL);
+        "INSERT INTO Name2Id (rowid, user_name) VALUES (1, 'wxid_alice'), (2, 'wxid_bob'), (3, 'wxid_me');
          INSERT INTO {grp_table} VALUES
-            (2, 'srv-1002', 'wxid_grp', 'wxid_bob', NULL, 1735000002000, 34, '[voice]', 'normal', 'srv-1001', 3200, NULL);
+            (1, 'srv-1001', 1, 100, 1735000001, 1, 'hello');
          INSERT INTO {grp_table} VALUES
-            (3, 'srv-1003', 'wxid_grp', 'wxid_me', NULL, 1735000003000, 1, 'hello group', 'normal', NULL, NULL, NULL);
+            (2, 'srv-1002', 34, 200, 1735000002, 2, '[voice]');
+         INSERT INTO {grp_table} VALUES
+            (3, 'srv-1003', 1, 300, 1735000003, 3, 'hello group');
+         INSERT INTO {grp_table} VALUES
+            (4, 'srv-1004', 1, 400, 1735000004, 2, 'fourth message');
+         INSERT INTO {grp_table} VALUES
+            (5, 'srv-1005', 1, 500, 1735000005, 2, 'fifth newest');
          INSERT INTO {bob_table} VALUES
-            (1, 'srv-2001', 'wxid_bob', 'wxid_bob', 'Bob', 1735000004000, 1, 'yo', 'normal', NULL, NULL, NULL);"
+            (1, 'srv-2001', 1, 100, 1735000004, 2, 'yo');
+         INSERT INTO {room_table} VALUES
+            (1, 'srv-3001', 1, 100, 1735000002, 1, 'hi room');",
     );
     build_plain_db(&msg_plain, 80, &schema, &seed);
     write_encrypted(
@@ -238,7 +247,7 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
     fs::write(
         &keys_path,
         format!(
-            "{{\"session.db\":\"{hex_key}\",\"contact.db\":\"{hex_key}\",\"message_0.db\":\"{hex_key}\"}}"
+            "{{\"db_storage/session/session.db\":{{\"key_hex\":\"{hex_key}\"}},\"db_storage/contact/contact.db\":{{\"key_hex\":\"{hex_key}\"}},\"db_storage/message/message_0.db\":{{\"key_hex\":\"{hex_key}\"}}}}"
         ),
     )
     .unwrap();
@@ -253,8 +262,11 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
     }
 }
 
+pub fn fixture_account(tag: &str) -> FixtureAccount {
+    fixture_account_with_key(tag, key_for(7))
+}
+
 impl FixtureAccount {
-    #[allow(dead_code)]
     pub fn config(&self) -> DriverConfig {
         DriverConfig {
             source_dir: Some(self.account_dir.display().to_string()),
@@ -264,6 +276,8 @@ impl FixtureAccount {
         }
     }
 
+    /// Append a message to the plaintext shard and re-encrypt, so a running
+    /// driver's next poll sees it.
     #[allow(clippy::too_many_arguments)]
     pub fn append_message(
         &self,
@@ -278,15 +292,29 @@ impl FixtureAccount {
         let plain = self.plain_dir.join("message_0.db");
         let table = msg_table_for(talker);
         let conn = Connection::open(&plain).unwrap();
+        // Resolve (or insert) the sender's Name2Id rowid.
+        let sender_rowid: i64 = conn
+            .query_row(
+                "SELECT rowid FROM Name2Id WHERE user_name = ?1",
+                [sender_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| {
+                conn.execute("INSERT INTO Name2Id (user_name) VALUES (?1)", [sender_id]).unwrap();
+                conn.last_insert_rowid()
+            });
         let next_id: i64 = conn
             .query_row(&format!("SELECT COALESCE(MAX(local_id), 0) + 1 FROM {table}"), [], |r| r.get(0))
             .unwrap();
+        let next_sort: i64 = conn
+            .query_row(&format!("SELECT COALESCE(MAX(sort_seq), 0) + 100 FROM {table}"), [], |r| r.get(0))
+            .unwrap();
         conn.execute(
             &format!(
-                "INSERT INTO {table} (local_id, server_id, talker_id, sender_id, sender_name, create_time, local_type, content, status)
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, 'normal')"
+                "INSERT INTO {table} (local_id, server_id, local_type, sort_seq, create_time, real_sender_id, message_content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
             ),
-            rusqlite::params![next_id, server_id, talker, sender_id, create_time_ms as i64, local_type, content],
+            rusqlite::params![next_id, server_id, local_type, next_sort, create_time_ms as i64, sender_rowid, content],
         )
         .unwrap();
         drop(conn);

@@ -103,7 +103,12 @@ export interface CookieWriteRuntime {
     idempotency_key: string;
     approval_id?: string;
   }): Promise<unknown>;
-  health(): { status: "ok" | "auth_required"; message?: string; details?: Record<string, unknown> };
+  health(): Promise<{
+    status: "ok" | "auth_required";
+    message?: string;
+    checked_at_ms?: number;
+    details?: Record<string, unknown>;
+  }>;
 }
 
 export function defaultCookiePath(): string {
@@ -161,6 +166,19 @@ export async function readCookieFromFile(path: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * A normalized `Cookie` header is usable when it contains at least one
+ * non-empty `name=value` pair (a bare or empty value is treated as invalid).
+ */
+export function isUsableCookie(cookie: string | null): boolean {
+  if (!cookie) return false;
+  return cookie.split(";").some((part) => {
+    const idx = part.indexOf("=");
+    if (idx <= 0) return false;
+    return part.slice(0, idx).trim().length > 0 && part.slice(idx + 1).trim().length > 0;
+  });
 }
 
 function urnTail(value: unknown, marker: string): string | null {
@@ -326,11 +344,12 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         );
       }
       if (!response.ok) {
-        const textBody = await response.text().catch(() => "");
+        // P0-5: never embed raw upstream response body text in the error
+        // (it could leak tokens/PII/HTML). Report only the status + action.
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
-          `xrm-cookie-write: ${name} failed with HTTP ${response.status}: ${textBody.slice(0, 200)}`,
-          { status: response.status },
+          `xrm-cookie-write: ${name} failed with HTTP ${response.status}`,
+          { status: response.status, action: name },
         );
       }
       let payload: Record<string, unknown> = {};
@@ -351,12 +370,28 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
       };
     },
 
-    health() {
+    async health() {
       const cookiePath = runtime.config.cookie_path || defaultCookiePath();
+      const cookie = options.readCookieFile
+        ? await options.readCookieFile(cookiePath)
+        : await readCookieFromFile(cookiePath);
+      const baseDetails = {
+        cookie_path: cookiePath,
+        gateway_configured: Boolean(runtime.config.gateway_base_url),
+      };
+      if (!cookie || !isUsableCookie(cookie)) {
+        return {
+          status: "auth_required" as const,
+          message: `xrm web cookie is missing or invalid at ${cookiePath}; login to the xrm web channel or export web-cookies.json`,
+          details: baseDetails,
+          checked_at_ms: Date.now(),
+        };
+      }
       return {
-        status: "ok",
+        status: "ok" as const,
         message: "xrm-cookie-write ready",
-        details: { cookie_path: cookiePath, gateway_configured: Boolean(runtime.config.gateway_base_url) },
+        details: baseDetails,
+        checked_at_ms: Date.now(),
       };
     },
   };

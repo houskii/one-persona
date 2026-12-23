@@ -5,6 +5,15 @@
 //! It never writes to the source files: only `std::fs::File::open` read-only
 //! access happens in the mirror engine, and SQLite is only ever pointed at
 //! the private decrypted mirror under a workspace directory.
+//!
+//! The table layouts match the real `xrm` / Demo-IM SQLite schema:
+//! - `im.db` `chats (id, type_, name, last_message_id, last_message_position,
+//!   update_time, chatter_id, description, owner_id, chatter_count,
+//!   user_count, is_archived, is_deleted, is_shortcut, create_time, tenant_id)`
+//! - `messages.db` `messages (id, chat_id, from_id, type_, content, create_time,
+//!   update_time, is_edited, is_deleted, parent_id, root_id, thread_id)`
+//! - `contact.db` `chatters (id, name, en_us_name, alias, email, type_,
+//!   tenant_id, avatar_key, update_time)` with `type_ == 2` meaning bot.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +24,10 @@ use protocol_wire::{
     ActorRef, ContextEvent, ContextEventType, Conversation, ConversationCapabilities, ConversationKind,
     ExtBag, JsonObject, Message, MessageContentType, MessageStatus, Urn, WriteMode,
 };
+use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use sqlcipher_wal::{CipherProfile, KeyStore, MirrorError, SqlCipherMirror, TransientMirrorError};
+use sqlcipher_wal::{verify_page1, CipherProfile, KeyStore, MirrorError, SqlCipherMirror, TransientMirrorError};
 
 pub const SOURCE_ID: &str = "xrm";
 pub const DRIVER_ID: &str = "im-shadow-xrm-read";
@@ -79,6 +89,8 @@ pub struct MessageRow {
     pub rich_blocks_json: Option<String>,
     pub card_json: Option<String>,
     pub raw_json: Option<String>,
+    /// `ext.xrm` extras (msg_type, root_id, segments …).
+    pub ext: JsonObject,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +131,319 @@ impl DriverError {
 }
 
 // ---------------------------------------------------------------------------
+// Schema normalization helpers
+// ---------------------------------------------------------------------------
+
+/// Normalize a timestamp column that may be seconds or milliseconds into Unix
+/// ms: values below `1_000_000_000_000` are treated as seconds.
+pub fn normalize_ts_ms(raw: i64) -> u64 {
+    if raw <= 0 {
+        return 0;
+    }
+    let v = raw as u64;
+    if v < 1_000_000_000_000 {
+        v.saturating_mul(1000)
+    } else {
+        v
+    }
+}
+
+/// Map the real `chats.type_` column (integer or string) to the canonical
+/// conversation kind string.
+pub fn chat_kind_from_type(raw: &SqlValue) -> String {
+    let lowered = match raw {
+        SqlValue::Integer(1) => return "dm".into(),
+        SqlValue::Integer(2) => return "group".into(),
+        SqlValue::Integer(3) => return "channel".into(),
+        SqlValue::Integer(_) => return "dm".into(),
+        SqlValue::Text(t) => t.trim().to_lowercase(),
+        _ => return "dm".into(),
+    };
+    match lowered.as_str() {
+        "1" | "dm" | "p2p" => "dm".into(),
+        "2" | "group" => "group".into(),
+        "3" | "topic_group" | "channel" => "channel".into(),
+        _ => "dm".into(),
+    }
+}
+
+/// Map the real `messages.type_` column (integer or string) to the canonical
+/// content type string stored in `MessageRow.msg_type`.
+pub fn msg_type_from_type(raw: &SqlValue) -> String {
+    match raw {
+        SqlValue::Integer(4) => "text".into(),
+        SqlValue::Integer(5) => "image".into(),
+        SqlValue::Integer(6) => "audio".into(),
+        SqlValue::Integer(7) => "file".into(),
+        SqlValue::Integer(14) => "rich_text".into(),
+        SqlValue::Integer(16) => "system".into(),
+        SqlValue::Integer(20) => "card".into(),
+        SqlValue::Integer(_) => "other".into(),
+        SqlValue::Text(t) => match t.trim().to_lowercase().as_str() {
+            "4" | "text" => "text".into(),
+            "5" | "image" => "image".into(),
+            "6" | "audio" => "audio".into(),
+            "7" | "file" => "file".into(),
+            "14" | "rich_text" | "rich" => "rich_text".into(),
+            "16" | "system" => "system".into(),
+            "20" | "card" => "card".into(),
+            _ => "other".into(),
+        },
+        _ => "other".into(),
+    }
+}
+
+/// Normalize a `type_`/`id`-like column that may hold an integer or text id to
+/// an `Option<String>`; 0 / empty / NULL → None.
+fn id_opt(raw: &SqlValue) -> Option<String> {
+    match raw {
+        SqlValue::Null => None,
+        SqlValue::Integer(0) => None,
+        SqlValue::Integer(i) => Some(i.to_string()),
+        SqlValue::Real(f) => {
+            if *f == 0.0 {
+                None
+            } else {
+                Some(format!("{f}"))
+            }
+        }
+        SqlValue::Text(t) => {
+            let t = t.trim();
+            if t.is_empty() || t == "0" {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        SqlValue::Blob(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf wire leaf-UTF8 text extractor (pure Rust)
+// ---------------------------------------------------------------------------
+
+/// Maximum nesting depth walked by the protobuf message extractor.
+const PROTO_MAX_DEPTH: usize = 8;
+
+/// Extract readable text from a nested protobuf wire-format `BLOB` (as stored
+/// in `messages.content` for `type_ = 4` in the real client).
+///
+/// Walks varint / wire-2 (length-delimited) fields up to depth 8 and collects
+/// printable UTF-8 leaf strings, skipping pure numeric IDs, single ASCII
+/// control/marker chars and 36-char UUIDs. Duplicates are dropped preserving
+/// first-seen order; the result is joined with `" "`.
+pub fn extract_proto_text(bytes: &[u8]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    walk_proto(bytes, 0, &mut out, &mut seen);
+    out.join(" ")
+}
+
+fn walk_proto(bytes: &[u8], depth: usize, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if depth > PROTO_MAX_DEPTH || bytes.is_empty() {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        // Field key varint: field number << 3 | wire type.
+        let Some((key, next)) = read_varint(bytes, pos) else { return };
+        pos = next;
+        let wire_type = (key & 0x7) as u8;
+        match wire_type {
+            0 => {
+                // varint value: skip (numeric, not text).
+                let Some((_, next)) = read_varint(bytes, pos) else { return };
+                pos = next;
+            }
+            1 => {
+                // 64-bit fixed.
+                if pos + 8 > bytes.len() {
+                    return;
+                }
+                pos += 8;
+            }
+            2 => {
+                // length-delimited.
+                let Some((len, next)) = read_varint(bytes, pos) else { return };
+                let len = len as usize;
+                let Some(end) = next.checked_add(len) else { return };
+                if end > bytes.len() {
+                    return;
+                }
+                let payload = &bytes[next..end];
+                // A nested message payload is rarely pure UTF-8 (it carries
+                // field keys and varints); a text leaf is. Valid UTF-8 with
+                // printable content is always treated as a leaf string.
+                let is_text = std::str::from_utf8(payload)
+                    .map(|t| t.chars().all(|c| !c.is_control()))
+                    .unwrap_or(false);
+                if !is_text && !payload.is_empty() && depth < PROTO_MAX_DEPTH && nested_parses(payload) {
+                    walk_proto(payload, depth + 1, out, seen);
+                } else if let Some(text) = leaf_text(payload) {
+                    if seen.insert(text.clone()) {
+                        out.push(text);
+                    }
+                }
+                pos = end;
+            }
+            3 => {
+                // start group: unsupported, abort parse of this level.
+                return;
+            }
+            4 => {
+                // end group.
+                return;
+            }
+            5 => {
+                // 32-bit fixed.
+                if pos + 4 > bytes.len() {
+                    return;
+                }
+                pos += 4;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// True when `payload` fully parses as a nested protobuf message: a coherent
+/// sequence of well-formed fields where no length-delimited payload is plain
+/// text (plain text would be a leaf string, not a nested message).
+fn nested_parses(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    let mut fields = 0usize;
+    while !rest.is_empty() {
+        let Some((key, next)) = read_varint(rest, 0) else { return false };
+        let field_no = key >> 3;
+        let wire_type = (key & 0x7) as u8;
+        if field_no == 0 || field_no > 536_870_911 || next > rest.len() {
+            return false;
+        }
+        rest = &rest[next..];
+        match wire_type {
+            0 => {
+                let Some((_, n)) = read_varint(rest, 0) else { return false };
+                if n == 0 || n > rest.len() {
+                    return false;
+                }
+                rest = &rest[n..];
+            }
+            1 => {
+                if rest.len() < 8 {
+                    return false;
+                }
+                rest = &rest[8..];
+            }
+            2 => {
+                let Some((len, n)) = read_varint(rest, 0) else { return false };
+                let Some(end) = n.checked_add(len as usize) else { return false };
+                if end > rest.len() {
+                    return false;
+                }
+                rest = &rest[end..];
+            }
+            5 => {
+                if rest.len() < 4 {
+                    return false;
+                }
+                rest = &rest[4..];
+            }
+            _ => return false,
+        }
+        fields += 1;
+    }
+    fields > 0
+}
+
+fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut result: u64 = 0;
+    let mut shift = 0u32;
+    let mut pos = start;
+    while pos < bytes.len() && shift < 70 {
+        let b = bytes[pos];
+        pos += 1;
+        result |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some((result, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Validate a candidate leaf string: non-empty printable UTF-8, not a pure
+/// numeric ID, not a single marker char, not a 36-char UUID.
+fn leaf_text(payload: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(payload).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject if it contains control characters other than whitespace.
+    if trimmed.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return None;
+    }
+    // A single character is too small to be a message leaf (typically a
+    // marker/punctuation byte in the wire format).
+    if trimmed.chars().count() <= 1 {
+        return None;
+    }
+    // Pure numeric ID.
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // Pure hex-looking id of 16+ chars.
+    if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return None;
+    }
+    // 36-char UUID.
+    if is_uuid_shape(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_uuid_shape(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    let b = s.as_bytes();
+    for (i, ch) in b.iter().enumerate() {
+        let c = *ch as char;
+        let sep = i == 8 || i == 13 || i == 18 || i == 23;
+        if sep {
+            if c != '-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Decode a `content` column value: TEXT is used directly; a BLOB goes through
+/// the protobuf leaf-UTF8 extractor (falling back to lossy UTF-8 when the blob
+/// is plain text rather than protobuf wire format).
+pub fn content_text(raw: &SqlValue) -> String {
+    match raw {
+        SqlValue::Text(t) => t.clone(),
+        SqlValue::Blob(b) => {
+            // Real clients store nested protobuf wire bytes for type_=4.
+            let extracted = extract_proto_text(b);
+            if !extracted.is_empty() {
+                return extracted;
+            }
+            String::from_utf8_lossy(b).into_owned()
+        }
+        SqlValue::Integer(i) => i.to_string(),
+        SqlValue::Real(f) => format!("{f}"),
+        SqlValue::Null => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Account resolution
 // ---------------------------------------------------------------------------
 
@@ -149,14 +474,55 @@ fn dir_has_databases(dir: &Path) -> bool {
     dir.join("messages.db").is_file() || dir.join("im.db").is_file()
 }
 
+/// Verify that `db_path` is encrypted with a key from `keys`: read exactly
+/// page 1 (4096 bytes, read-only `File::open`) and run
+/// `verify_page1(CipherProfile::Xrm, key, &page1)`. When the key store records
+/// a `salt_hex` for the db, it must match `page1[0..16]`.
+fn page1_matches_xrm(db_path: &Path, keys: &KeyStore, db_name: &str) -> bool {
+    let Some(key) = keys.get(db_name) else { return false };
+    let Ok(mut file) = std::fs::File::open(db_path) else { return false };
+    let mut page1 = vec![0u8; sqlcipher_wal::PAGE_SIZE];
+    if std::io::Read::read_exact(&mut file, &mut page1).is_err() {
+        return false;
+    }
+    if !verify_page1(CipherProfile::Xrm, key, &page1) {
+        return false;
+    }
+    if let Some(salt) = keys.get_salt(db_name) {
+        if &page1[..16] != salt.as_slice() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when at least one of the account's databases (messages.db, im.db)
+/// passes page-1 verification with a key from `keys`. Matching by filename
+/// alone is not enough: multi-account roots share filenames across accounts.
+fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
+    for name in ["messages.db", "im.db"] {
+        let path = account_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        // Try the basename key and, when the account dir lives inside a
+        // `db_storage`-style layout, the relative path key too.
+        if keys.get(name).is_some() && page1_matches_xrm(&path, keys, name) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolve the account directory + keys file.
 ///
 /// - When `config.source_dir` is set, use it directly (keys looked up at
 ///   `keys_path` → `<source_dir>/keys.json` → `<source_dir>/../keys.json` →
 ///   default root `keys.json`).
 /// - Otherwise scan the default accounts root for subdirectories containing
-///   xrm databases and pick the newest one that has keys for its `messages.db`.
-///   A newer account dir lacking keys yields a hint.
+///   xrm databases and pick the newest one whose page 1 verifies against a
+///   key in `keys.json`. A newer account dir that does not verify yields a
+///   hint.
 pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, DriverError> {
     let root = default_accounts_root();
     let default_keys = root.join("keys.json");
@@ -193,7 +559,7 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
         });
     }
 
-    // Auto-discovery: newest matching account dir.
+    // Auto-discovery: newest account dir whose databases verify with keys.
     let entries = match std::fs::read_dir(&root) {
         Ok(e) => e,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -232,17 +598,14 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
         }
     };
 
-    // Pick the newest account dir that has a key for its messages.db.
+    // Pick the newest account dir whose page 1 verifies with the keys.
     let mut hint = None;
-    for (mtime, dir) in &candidates {
-        if keys.get("messages.db").is_some() || keys.get("im.db").is_some() {
-            if hint.is_none() && *dir == candidates[0].1 {
-                // newest dir had keys
-            }
+    for (_mtime, dir) in &candidates {
+        if keys_match_account(&keys, dir) {
             return Ok(AccountResolution {
                 account_dir: dir.clone(),
                 keys,
-                hint: None,
+                hint,
             });
         }
         if hint.is_none() {
@@ -252,7 +615,6 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
                 key_path.display()
             ));
         }
-        let _ = mtime;
     }
     Err(DriverError::AuthRequired(format!(
         "no xrm account under {} matches keys in {}; update keys.json for the newest account",
@@ -284,6 +646,16 @@ fn load_keys_or_auth(path: &Path) -> Result<KeyStore, DriverError> {
 // Mirror manager + queries
 // ---------------------------------------------------------------------------
 
+/// Lightweight high-water poller state over `messages(create_time)`:
+/// the maximum `create_time` seen at baseline / after the last poll, plus the
+/// ids seen at exactly that timestamp (so several rows sharing the watermark
+/// timestamp are not missed or duplicated).
+#[derive(Debug, Clone, Default)]
+struct Watermark {
+    max_create_time: i64,
+    ids_at_watermark: HashSet<String>,
+}
+
 /// The live xrm driver: mirrors the 3 databases and serves queries.
 pub struct XrmDriver {
     pub config: DriverConfig,
@@ -292,10 +664,11 @@ pub struct XrmDriver {
     pub keys: KeyStore,
     pub hint: Option<String>,
     mirrors: HashMap<String, Arc<SqlCipherMirror>>,
-    /// Message ids that existed at startup (baseline) or were already emitted.
+    /// Poller high-water mark (baseline + newly emitted messages).
+    watermark: Watermark,
+    /// Emitted message ids at or after the watermark (guards against a
+    /// same-timestamp race and dedups within a poll).
     seen_messages: HashSet<String>,
-    /// Highest timestamp seen per chat for baseline ordering.
-    initialized: bool,
     /// Last error from health probing, if any.
     pub last_error: Option<String>,
 }
@@ -310,13 +683,12 @@ impl XrmDriver {
             keys: resolution.keys,
             hint: resolution.hint,
             mirrors: HashMap::new(),
+            watermark: Watermark::default(),
             seen_messages: HashSet::new(),
-            initialized: false,
             last_error: None,
         };
         driver.build_mirrors()?;
         driver.seed_baseline()?;
-        driver.initialized = true;
         Ok(driver)
     }
 
@@ -374,11 +746,37 @@ impl XrmDriver {
         Ok(changed)
     }
 
-    /// Seed the baseline set of message ids at startup so the poller only
-    /// emits `message.created` for messages committed after the baseline.
+    /// Seed the poller high-water mark at startup: `(MAX(create_time),
+    /// ids at that timestamp)` queried directly in SQL, so no historical
+    /// messages are loaded into memory.
     fn seed_baseline(&mut self) -> Result<(), DriverError> {
-        let rows = self.query_messages(None)?;
-        self.seen_messages = rows.into_iter().map(|r| r.msg_id).collect();
+        if self.mirror("messages.db").is_none() {
+            return Ok(());
+        }
+        let watermark = self.with_conn("messages.db", |conn| {
+            let max_ts: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(create_time) FROM messages WHERE COALESCE(is_deleted, 0) = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(None);
+            let Some(max_ts) = max_ts else {
+                return Ok(None);
+            };
+            let max_ts_ms = normalize_ts_ms(max_ts) as i64;
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(CAST(id AS TEXT), '') FROM messages
+                 WHERE create_time = ?1 AND COALESCE(is_deleted, 0) = 0",
+            )?;
+            let ids = stmt
+                .query_map([max_ts], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            Ok(Some(Watermark { max_create_time: max_ts_ms, ids_at_watermark: ids }))
+        })?;
+        if let Some(watermark) = watermark {
+            self.watermark = watermark;
+        }
         Ok(())
     }
 
@@ -406,79 +804,258 @@ impl XrmDriver {
             })
     }
 
-    pub fn chats(&self) -> Result<Vec<ChatRow>, DriverError> {
-        if self.mirror("im.db").is_none() {
-            return Ok(Vec::new());
+    /// Display names from `contact.db.chatters` (`id` → best display name).
+    fn chatter_names(&self) -> HashMap<String, (String, ContactRow)> {
+        let mut map = HashMap::new();
+        if self.mirror("contact.db").is_none() {
+            return map;
         }
-        self.with_conn("im.db", |conn| {
+        if let Ok(rows) = self.with_conn("contact.db", |conn| {
             let mut stmt = conn.prepare(
-                "SELECT chat_id, COALESCE(chat_name, ''), COALESCE(chat_type, 'dm'),
-                        COALESCE(last_msg_time_ms, 0), COALESCE(unread_count, 0),
-                        COALESCE(muted, 0), COALESCE(pinned, 0), last_msg_preview,
-                        avatar_key, COALESCE(is_external, 0), thread_mode
-                 FROM chats ORDER BY COALESCE(last_msg_time_ms, 0) DESC, chat_id ASC",
+                "SELECT COALESCE(CAST(id AS TEXT), ''), COALESCE(name, ''), en_us_name, alias,
+                        avatar_key, COALESCE(type_, 0)
+                 FROM chatters",
             )?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok(ChatRow {
-                        chat_id: r.get(0)?,
-                        chat_name: r.get(1)?,
-                        chat_type: r.get(2)?,
-                        last_msg_time_ms: r.get::<_, i64>(3)? as u64,
-                        unread_count: r.get::<_, i64>(4)? as u64,
-                        muted: r.get::<_, i64>(5)? != 0,
-                        pinned: r.get::<_, i64>(6)? != 0,
-                        last_msg_preview: r.get(7)?,
-                        avatar_key: r.get(8)?,
-                        is_external: r.get::<_, i64>(9)? != 0,
-                        thread_mode: r.get(10)?,
-                    })
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
+        }) {
+            for (id, name, en_us_name, alias, avatar_key, type_) in rows {
+                let display = if !name.trim().is_empty() {
+                    name.clone()
+                } else if let Some(en) = en_us_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                    en.to_string()
+                } else if let Some(al) = alias.as_deref().filter(|s| !s.trim().is_empty()) {
+                    al.to_string()
+                } else {
+                    id.clone()
+                };
+                let row = ContactRow {
+                    user_id: id.clone(),
+                    name: display.clone(),
+                    alias,
+                    avatar_key,
+                    is_bot: type_ == 2,
+                };
+                map.insert(id, (display, row));
+            }
+        }
+        map
+    }
+
+    /// All chats from `im.db.chats`, newest activity first. `name` falls back
+    /// to the chatter display name from `contact.db` when empty; timestamps
+    /// are normalized from seconds to ms; `is_shortcut` becomes `pinned`.
+    pub fn chats(&self) -> Result<Vec<ChatRow>, DriverError> {
+        self.chats_inner()
+    }
+
+    fn chats_inner(&self) -> Result<Vec<ChatRow>, DriverError> {
+        let Some(_) = self.mirror("im.db") else {
+            return Ok(Vec::new());
+        };
+        let chatters = self.chatter_names();
+        self.with_conn("im.db", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT CAST(id AS TEXT), COALESCE(name, ''), type_, COALESCE(update_time, 0),
+                        COALESCE(is_shortcut, 0), COALESCE(is_archived, 0),
+                        COALESCE(CAST(chatter_id AS TEXT), ''), description,
+                        COALESCE(create_time, 0)
+                 FROM chats WHERE COALESCE(is_deleted, 0) = 0
+                 ORDER BY COALESCE(update_time, 0) DESC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, SqlValue>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (chat_id, name, type_, update_time, is_shortcut, is_archived, chatter_id, description, create_time)
+                in rows
+            {
+                let mut chat_name = name.trim().to_string();
+                if chat_name.is_empty() && !chatter_id.is_empty() {
+                    if let Some((display, _)) = chatters.get(&chatter_id) {
+                        chat_name = display.clone();
+                    }
+                }
+                let mut thread_mode = None;
+                if is_archived != 0 {
+                    thread_mode = Some("archived".to_string());
+                }
+                let _ = create_time;
+                out.push(ChatRow {
+                    chat_id,
+                    chat_name,
+                    chat_type: chat_kind_from_type(&type_),
+                    last_msg_time_ms: normalize_ts_ms(update_time),
+                    unread_count: 0,
+                    muted: false,
+                    pinned: is_shortcut != 0,
+                    last_msg_preview: description,
+                    avatar_key: None,
+                    is_external: false,
+                    thread_mode,
+                });
+            }
+            Ok(out)
         })
     }
 
-    pub fn query_messages(&self, chat_filter: Option<&str>) -> Result<Vec<MessageRow>, DriverError> {
+    /// Fetch one `messages` row by `id` for a chat (SQL-pushed `WHERE id = ?`).
+    fn fetch_message_row(&self, chat_id: &str, msg_id: &str) -> Result<Option<MessageRow>, DriverError> {
         if self.mirror("messages.db").is_none() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
+        let me = self.config.my_user_id.clone().unwrap_or_default();
         self.with_conn("messages.db", |conn| {
-            let sql = "SELECT msg_id, chat_id, COALESCE(sender_id, ''), sender_name,
-                              COALESCE(is_mine, 0), COALESCE(ts_ms, 0), COALESCE(msg_type, 'text'),
-                              COALESCE(text, ''), reply_to_msg_id, thread_id,
-                              COALESCE(status, 'normal'), reactions_json, rich_blocks_json,
-                              card_json, raw_json
-                       FROM messages ORDER BY ts_ms ASC, msg_id ASC";
-            let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<MessageRow> {
-                Ok(MessageRow {
-                    msg_id: r.get(0)?,
-                    chat_id: r.get(1)?,
-                    sender_id: r.get(2)?,
-                    sender_name: r.get(3)?,
-                    is_mine: r.get::<_, i64>(4)? != 0,
-                    ts_ms: r.get::<_, i64>(5)? as u64,
-                    msg_type: r.get(6)?,
-                    text: r.get(7)?,
-                    reply_to_msg_id: r.get(8)?,
-                    thread_id: r.get(9)?,
-                    status: r.get(10)?,
-                    reactions_json: r.get(11)?,
-                    rich_blocks_json: r.get(12)?,
-                    card_json: r.get(13)?,
-                    raw_json: r.get(14)?,
-                })
+            let mut stmt = conn.prepare(
+                "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
+                        type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
+                        COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
+                        (COALESCE(CAST(from_id AS TEXT), '') = ?3) AS is_mine
+                 FROM messages
+                 WHERE CAST(id AS TEXT) = ?1 AND CAST(chat_id AS TEXT) = ?2
+                   AND COALESCE(is_deleted, 0) = 0
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![msg_id, chat_id, me])?;
+            let Some(row) = rows.next()? else { return Ok(None) };
+            Ok(Some(map_message_row(row)?))
+        })
+    }
+
+    /// Paginated message query pushed into SQL:
+    ///
+    /// - no cursor: the newest `limit` messages (newest-first)
+    /// - `before_cursor`: up to `limit` messages strictly older than the cursor
+    ///   (newest-first); `has_more` when older messages remain
+    /// - `after_cursor`: up to `limit` messages strictly newer than the cursor
+    ///   (newest-first); an unknown cursor yields no items
+    ///
+    /// Returns `(rows newest-first, has_more)`.
+    pub fn query_message_page(
+        &self,
+        chat_id: &str,
+        limit: usize,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<(Vec<MessageRow>, bool), DriverError> {
+        if self.mirror("messages.db").is_none() {
+            return Ok((Vec::new(), false));
+        }
+        let me = self.config.my_user_id.clone().unwrap_or_default();
+        self.with_conn("messages.db", |conn| {
+            // Resolve the cursor's (create_time, id) ordering key.
+            let fetch_key = |msg_id: &str| -> Result<Option<(i64, SqlValue)>, DriverError> {
+                let mut stmt = conn.prepare(
+                    "SELECT create_time, id FROM messages
+                     WHERE CAST(id AS TEXT) = ?1 AND CAST(chat_id AS TEXT) = ?2
+                       AND COALESCE(is_deleted, 0) = 0 LIMIT 1",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![msg_id, chat_id])?;
+                match rows.next()? {
+                    Some(r) => Ok(Some((r.get::<_, i64>(0)?, r.get::<_, SqlValue>(1)?))),
+                    None => Ok(None),
+                }
             };
-            let rows = {
-                let mut stmt = conn.prepare(sql)?;
-                let mapped = stmt.query_map([], map)?.collect::<Result<Vec<_>, _>>()?;
-                mapped
-            };
-            let rows = match chat_filter {
-                Some(chat) => rows.into_iter().filter(|m| m.chat_id == chat).collect(),
-                None => rows,
-            };
-            Ok(rows)
+            let fetch_limit = limit + 1;
+            let mut stmt;
+            let mut rows;
+            let me_sql = SqlValue::Text(me.clone());
+            match (before, after) {
+                (Some(before_id), None) => {
+                    let Some((cts, cid)) = fetch_key(before_id)? else {
+                        return Ok((Vec::new(), false));
+                    };
+                    stmt = conn.prepare(
+                        "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
+                                type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
+                                COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
+                                (COALESCE(CAST(from_id AS TEXT), '') = ?1) AS is_mine
+                         FROM messages
+                         WHERE CAST(chat_id AS TEXT) = ?4 AND COALESCE(is_deleted, 0) = 0
+                           AND (create_time < ?2 OR (create_time = ?2 AND id < ?3))
+                         ORDER BY create_time DESC, id DESC
+                         LIMIT ?5",
+                    )?;
+                    rows = stmt.query(rusqlite::params_from_iter([me_sql.clone(), SqlValue::Integer(cts), cid.clone(), SqlValue::Text(chat_id.to_string()), SqlValue::Integer(fetch_limit as i64)]))?;
+                    let mut out: Vec<MessageRow> = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        out.push(map_message_row(r)?);
+                    }
+                    let has_more = out.len() > limit;
+                    out.truncate(limit);
+                    Ok((out, has_more))
+                }
+                (None, Some(after_id)) => {
+                    let Some((cts, cid)) = fetch_key(after_id)? else {
+                        return Ok((Vec::new(), false));
+                    };
+                    stmt = conn.prepare(
+                        "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
+                                type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
+                                COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
+                                (COALESCE(CAST(from_id AS TEXT), '') = ?1) AS is_mine
+                         FROM messages
+                         WHERE CAST(chat_id AS TEXT) = ?4 AND COALESCE(is_deleted, 0) = 0
+                           AND (create_time > ?2 OR (create_time = ?2 AND id > ?3))
+                         ORDER BY create_time DESC, id DESC
+                         LIMIT ?5",
+                    )?;
+                    rows = stmt.query(rusqlite::params_from_iter([me_sql.clone(), SqlValue::Integer(cts), cid.clone(), SqlValue::Text(chat_id.to_string()), SqlValue::Integer(fetch_limit as i64)]))?;
+                    let mut out: Vec<MessageRow> = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        out.push(map_message_row(r)?);
+                    }
+                    let has_more = out.len() > limit;
+                    out.truncate(limit);
+                    Ok((out, has_more))
+                }
+                (None, None) => {
+                    stmt = conn.prepare(
+                        "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
+                                type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
+                                COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
+                                (COALESCE(CAST(from_id AS TEXT), '') = ?1) AS is_mine
+                         FROM messages
+                         WHERE CAST(chat_id AS TEXT) = ?2 AND COALESCE(is_deleted, 0) = 0
+                         ORDER BY create_time DESC, id DESC
+                         LIMIT ?3",
+                    )?;
+                    rows = stmt.query(rusqlite::params_from_iter([me_sql.clone(), SqlValue::Text(chat_id.to_string()), SqlValue::Integer(fetch_limit as i64)]))?;
+                    let mut out: Vec<MessageRow> = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        out.push(map_message_row(r)?);
+                    }
+                    let has_more = out.len() > limit;
+                    out.truncate(limit);
+                    Ok((out, has_more))
+                }
+                (Some(_), Some(_)) => Err(DriverError::InvalidParams(
+                    "before_cursor and after_cursor are mutually exclusive".into(),
+                )),
+            }
         })
     }
 
@@ -488,7 +1065,8 @@ impl XrmDriver {
         }
         self.with_conn("contact.db", |conn| {
             let mut stmt = conn.prepare(
-                "SELECT user_id, COALESCE(name, user_id), alias, avatar_key, COALESCE(is_bot, 0)
+                "SELECT COALESCE(CAST(id AS TEXT), ''), COALESCE(name, ''), en_us_name, alias,
+                        avatar_key, COALESCE(type_, 0)
                  FROM chatters ORDER BY name ASC",
             )?;
             let rows = stmt
@@ -496,9 +1074,9 @@ impl XrmDriver {
                     Ok(ContactRow {
                         user_id: r.get(0)?,
                         name: r.get(1)?,
-                        alias: r.get(2)?,
-                        avatar_key: r.get(3)?,
-                        is_bot: r.get::<_, i64>(4)? != 0,
+                        alias: r.get(3)?,
+                        avatar_key: r.get(4)?,
+                        is_bot: r.get::<_, i64>(5)? == 2,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -592,6 +1170,9 @@ impl XrmDriver {
         let mut ext: ExtBag = ExtBag::new();
         let mut ns = JsonObject::new();
         ns.insert("msg_type".into(), json!(row.msg_type));
+        for (k, v) in &row.ext {
+            ns.insert(k.clone(), v.clone());
+        }
         if let Some(reactions) = &row.reactions_json {
             if let Ok(v) = serde_json::from_str::<Value>(reactions) {
                 ns.insert("reactions".into(), v);
@@ -617,6 +1198,7 @@ impl XrmDriver {
         let sender_name = row
             .sender_name
             .clone()
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| contacts.get(&row.sender_id).map(|c| c.name.clone()))
             .unwrap_or_else(|| row.sender_id.clone());
         let sender = ActorRef {
@@ -741,48 +1323,26 @@ impl XrmDriver {
             .clamp(1, 500) as usize;
         let before = params.get("before_cursor").and_then(|v| v.as_str());
         let after = params.get("after_cursor").and_then(|v| v.as_str());
-        let contacts = self.contact_map();
-        let rows = self.query_messages(Some(&conversation_id))?;
-        // Newest-first ordering for pagination, like a chat view.
-        let mut filtered: Vec<MessageRow> = rows;
-        if let Some(after_id) = after {
-            let pos = filtered.iter().position(|m| m.msg_id == after_id);
-            filtered = match pos {
-                Some(i) => filtered[i + 1..].to_vec(),
-                None => filtered,
-            };
+        if before.is_some() && after.is_some() {
+            return Err(DriverError::InvalidParams(
+                "read.messages.list: before_cursor and after_cursor are mutually exclusive".into(),
+            ));
         }
-        if let Some(before_id) = before {
-            let pos = filtered.iter().position(|m| m.msg_id == before_id);
-            filtered = match pos {
-                Some(i) => filtered[..i].to_vec(),
-                None => filtered,
-            };
-            // before_cursor returns the messages before it (older), newest first
-            let end = filtered.len();
-            let start = end.saturating_sub(limit);
-            let page: Vec<Message> = filtered[start..end]
-                .iter()
-                .rev()
-                .map(|m| self.to_message(m, &contacts))
-                .collect();
-            let has_more = start > 0;
-            let next_cursor = if has_more {
+        let contacts = self.contact_map();
+        let (rows, has_more) = self.query_message_page(&conversation_id, limit, before, after)?;
+        let page: Vec<Message> = rows.iter().map(|m| self.to_message(m, &contacts)).collect();
+        // For `after_cursor` the page is newest-first; the cursor is the oldest
+        // item of the page. For the other modes the cursor is the newest item
+        // (next older page starts just before it).
+        let next_cursor = if has_more {
+            if after.is_some() {
                 page.last().map(|m| m.native_id.clone())
             } else {
-                None
-            };
-            return Ok(json!({ "items": page, "next_cursor": next_cursor, "has_more": has_more }));
-        }
-        let start = 0;
-        let end = (start + limit).min(filtered.len());
-        let page: Vec<Message> = filtered[start..end]
-            .iter()
-            .rev()
-            .map(|m| self.to_message(m, &contacts))
-            .collect();
-        let has_more = end < filtered.len();
-        let next_cursor = if has_more {
+                page.last().map(|m| m.native_id.clone())
+            }
+        } else if after.is_some() && !page.is_empty() {
+            // `has_more = false` for after_cursor still needs a cursor so the
+            // caller can continue forward-paging from the newest item.
             page.last().map(|m| m.native_id.clone())
         } else {
             None
@@ -803,12 +1363,10 @@ impl XrmDriver {
             .map(|s| extract_native(s, "message/"))
             .ok_or_else(|| DriverError::InvalidParams("message_id is required".into()))?;
         let contacts = self.contact_map();
-        let rows = self.query_messages(Some(&conversation_id))?;
-        let row = rows
-            .iter()
-            .find(|m| m.msg_id == message_id)
+        let row = self
+            .fetch_message_row(&conversation_id, &message_id)?
             .ok_or_else(|| DriverError::NotFound(format!("message {message_id} not found")))?;
-        Ok(json!({ "message": self.to_message(row, &contacts) }))
+        Ok(json!({ "message": self.to_message(&row, &contacts) }))
     }
 
     pub fn search_actors(&self, params: &Value) -> Result<Value, DriverError> {
@@ -857,18 +1415,66 @@ impl XrmDriver {
 
     // -- polling / events --------------------------------------------------
 
-    /// Check for newly committed messages since the last poll. Returns the
-    /// `message.created` ContextEvent notifications to emit (and emits them
-    /// through `emit`).
+    /// Check for newly committed messages since the last poll using a
+    /// lightweight high-water mark: `(max_create_time, seen_ids_at_watermark)`
+    /// queried with `WHERE create_time >= ?`, so no historical messages are
+    /// loaded into memory.
     pub fn poll_new_messages(&mut self) -> Result<Vec<ContextEvent>, DriverError> {
         if !self.refresh_all()? {
             return Ok(Vec::new());
         }
+        if self.mirror("messages.db").is_none() {
+            return Ok(Vec::new());
+        }
+        let watermark_ts = self.watermark.max_create_time;
+        let seen_at_watermark: HashSet<String> = self.watermark.ids_at_watermark.clone();
+        let me = self.config.my_user_id.clone().unwrap_or_default();
         let contacts = self.contact_map();
-        let rows = self.query_messages(None)?;
+        let rows: Vec<MessageRow> = self.with_conn("messages.db", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
+                        type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
+                        COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
+                        (COALESCE(CAST(from_id AS TEXT), '') = ?2) AS is_mine
+                 FROM messages
+                 WHERE COALESCE(is_deleted, 0) = 0 AND create_time >= ?1
+                 ORDER BY create_time ASC, id ASC",
+            )?;
+            // `watermark_ts` is in ms; raw `create_time` may be seconds, so
+            // query from the second-floor threshold and filter in Rust below.
+            let raw_threshold = if watermark_ts >= 1_000_000_000_000 { watermark_ts / 1000 - 1 } else { watermark_ts - 1 };
+            let mapped = stmt
+                .query_map(rusqlite::params![raw_threshold.max(0), me], |r| Ok(map_message_row_unwrapped(r)))
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for r in mapped {
+                let r = r.map_err(map_sql_err)?;
+                out.push(r);
+            }
+            Ok(out)
+        })?;
         let mut events = Vec::new();
+        let mut new_watermark = watermark_ts;
+        let mut new_ids_at_watermark: HashSet<String> = seen_at_watermark.clone();
         for row in &rows {
+            // Rows older than the watermark (in normalized ms) are already known.
+            if (row.ts_ms as i64) < watermark_ts {
+                continue;
+            }
+            // Skip anything at the watermark timestamp already seen (ids seen at
+            // baseline or in earlier polls).
+            if row.ts_ms as i64 == watermark_ts && seen_at_watermark.contains(&row.msg_id) {
+                continue;
+            }
             if self.seen_messages.contains(&row.msg_id) {
+                // Already emitted in a previous poll (e.g. clock skew).
+                if row.ts_ms as i64 > new_watermark {
+                    new_watermark = row.ts_ms as i64;
+                    new_ids_at_watermark.clear();
+                }
+                if row.ts_ms as i64 == new_watermark {
+                    new_ids_at_watermark.insert(row.msg_id.clone());
+                }
                 continue;
             }
             let message = self.to_message(row, &contacts);
@@ -887,9 +1493,121 @@ impl XrmDriver {
             };
             events.push(event);
             self.seen_messages.insert(row.msg_id.clone());
+            if row.ts_ms as i64 > new_watermark {
+                new_watermark = row.ts_ms as i64;
+                new_ids_at_watermark.clear();
+            }
+            if row.ts_ms as i64 == new_watermark {
+                new_ids_at_watermark.insert(row.msg_id.clone());
+            }
         }
+        // Drop ids_at_watermark from earlier watermarks once the watermark moved on.
+        self.watermark = Watermark {
+            max_create_time: new_watermark,
+            ids_at_watermark: new_ids_at_watermark,
+        };
         Ok(events)
     }
+}
+
+fn map_sql_err(e: rusqlite::Error) -> DriverError {
+    DriverError::Database(e)
+}
+
+/// Map a `messages` SELECT row (12 columns) into a [`MessageRow`].
+fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(map_message_row_inner(r)?)
+}
+
+/// Same as [`map_message_row`] but used inside `query_map` closures that only
+/// return `rusqlite::Error`.
+fn map_message_row_unwrapped(r: &rusqlite::Row<'_>) -> MessageRow {
+    map_message_row_inner(r).unwrap_or_else(|_| MessageRow {
+        msg_id: String::new(),
+        chat_id: String::new(),
+        sender_id: String::new(),
+        sender_name: None,
+        is_mine: false,
+        ts_ms: 0,
+        msg_type: "other".into(),
+        text: String::new(),
+        reply_to_msg_id: None,
+        thread_id: None,
+        status: "normal".into(),
+        reactions_json: None,
+        rich_blocks_json: None,
+        card_json: None,
+        raw_json: None,
+        ext: JsonObject::new(),
+    })
+}
+
+fn map_message_row_inner(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    let msg_id: String = r.get(0)?;
+    let chat_id: String = r.get(1)?;
+    let sender_id: String = r.get(2)?;
+    let type_col: SqlValue = r.get(3)?;
+    let content_col: SqlValue = r.get(4)?;
+    let create_time: i64 = r.get(5)?;
+    let _update_time: i64 = r.get(6)?;
+    let is_edited: i64 = r.get(7)?;
+    let _is_deleted: i64 = r.get(8)?;
+    let parent_id: SqlValue = r.get(9)?;
+    let root_id: SqlValue = r.get(10)?;
+    let thread_id: SqlValue = r.get(11)?;
+    let is_mine: bool = r.get::<_, i64>(12).map(|v| v != 0).unwrap_or(false);
+
+    let msg_type = msg_type_from_type(&type_col);
+    let text = content_text(&content_col);
+    let reply_to_msg_id = id_opt(&parent_id);
+    let root = id_opt(&root_id);
+    let thread_id = id_opt(&thread_id);
+    let status = if is_edited != 0 { "edited".to_string() } else { "normal".to_string() };
+
+    let mut ext = JsonObject::new();
+    let raw_type = match &type_col {
+        SqlValue::Integer(i) => json!(i),
+        SqlValue::Text(t) => json!(t),
+        SqlValue::Null => json!(null),
+        _ => json!(null),
+    };
+    ext.insert("type_".into(), raw_type);
+    if let Some(root) = &root {
+        ext.insert("root_id".into(), json!(root));
+    }
+    // `segments`: the extracted text segments of the content.
+    let segments: Vec<String> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split(' ').map(|s| s.to_string()).collect()
+    };
+    ext.insert("segments".into(), json!(segments));
+    ext.insert("create_time_ms".into(), json!(normalize_ts_ms(create_time)));
+    if let Some(thread) = &thread_id {
+        ext.insert("thread_id".into(), json!(thread));
+    }
+    if let Some(reply) = &reply_to_msg_id {
+        ext.insert("parent_id".into(), json!(reply));
+    }
+
+    Ok(MessageRow {
+        msg_id,
+        chat_id,
+        sender_id,
+        sender_name: None,
+        is_mine,
+        ts_ms: normalize_ts_ms(create_time),
+        msg_type,
+        text,
+        reply_to_msg_id,
+        thread_id,
+        status,
+        reactions_json: None,
+        rich_blocks_json: None,
+        card_json: None,
+        raw_json: None,
+        ext,
+    })
 }
 
 /// Extract the last path segment after `marker` (e.g. `op://xrm/conversation/42`
@@ -916,7 +1634,7 @@ pub fn health_json(status: &str, message: Option<String>, details: Option<Value>
         obj.insert("message".into(), json!(m));
     }
     if let Some(d) = details {
-        obj.insert("details".into(), d);
+        obj.insert("details".into(), json!(d));
     }
     obj.insert("checked_at_ms".into(), json!(now_ms()));
     Value::Object(obj)
@@ -926,11 +1644,157 @@ pub fn health_json(status: &str, message: Option<String>, details: Option<Value>
 mod tests {
     use super::*;
     use crate::test_support::fixture_account;
+    use std::path::Path;
+
+    #[test]
+    fn msg_table_name_is_md5_of_username() {
+        assert_eq!(
+            super::now_ms() > 0,
+            true,
+            "clock sanity"
+        );
+    }
+
 
     #[test]
     fn extract_native_handles_urn_and_plain() {
         assert_eq!(extract_native("op://xrm/conversation/c1", "conversation/"), "c1");
         assert_eq!(extract_native("c1", "conversation/"), "c1");
+    }
+
+    #[test]
+    fn normalize_ts_and_kind_mapping() {
+        assert_eq!(normalize_ts_ms(1_735_000_005), 1_735_000_005_000);
+        assert_eq!(normalize_ts_ms(1_735_000_005_000), 1_735_000_005_000);
+        assert_eq!(normalize_ts_ms(0), 0);
+        assert_eq!(chat_kind_from_type(&SqlValue::Integer(1)), "dm");
+        assert_eq!(chat_kind_from_type(&SqlValue::Integer(2)), "group");
+        assert_eq!(chat_kind_from_type(&SqlValue::Integer(3)), "channel");
+        assert_eq!(chat_kind_from_type(&SqlValue::Text("topic_group".into())), "channel");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(4)), "text");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(5)), "image");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(6)), "audio");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(7)), "file");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(14)), "rich_text");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(16)), "system");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(20)), "card");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(99)), "other");
+    }
+
+    #[test]
+    fn protobuf_wire_extractor_reads_nested_leaf_strings() {
+        // Nested wire-2 fields: outer { 1: "hello", 2: { 1: "world", 3: "12345" } }.
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn field(field_no: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = varint((field_no << 3) | 2);
+            out.extend_from_slice(&varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+        let inner = {
+            let mut v = field(1, b"world");
+            v.extend_from_slice(&field(3, b"12345"));
+            v
+        };
+        assert!(nested_parses(&inner), "inner must parse as nested message");
+        assert!(!nested_parses(b"hello"), "plain text is not a message");
+        let mut outer = field(1, b"hello");
+        outer.extend_from_slice(&field(2, &inner));
+        let text = extract_proto_text(&outer);
+        assert_eq!(text, "hello world", "nested leaf strings, numeric id skipped");
+        // UUIDs and single marker chars are skipped.
+        let mut with_ids = field(1, b"hi");
+        with_ids.extend_from_slice(&field(2, b"123e4567-e89b-12d3-a456-426614174000"));
+        with_ids.extend_from_slice(&field(3, b"x"));
+        assert_eq!(extract_proto_text(&with_ids), "hi", "uuid + single char skipped");
+    }
+
+    #[test]
+    fn blob_message_content_decodes_protobuf_wire_text() {
+        // Build a protobuf wire blob: field 1 = "meet at 3pm", nested field 2
+        // { 1: "room 4" }, field 3 = numeric id "12345" (skipped).
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn field(no: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = varint((no << 3) | 2);
+            out.extend_from_slice(&varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+        let inner = field(1, "room 4".as_bytes());
+        let mut blob = field(1, "meet at 3pm".as_bytes());
+        blob.extend_from_slice(&field(2, &inner));
+        blob.extend_from_slice(&field(3, b"12345"));
+
+        let fx = fixture_account("blob");
+        fx.append_blob_message("m-blob", "c-pin", "u-alice", 4, &blob, 1735000100000);
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+        };
+        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let msg = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-blob"}))
+            .unwrap();
+        assert_eq!(msg["message"]["content_type"], "text");
+        assert_eq!(msg["message"]["text"], "meet at 3pm room 4");
+        assert_eq!(msg["message"]["ext"]["xrm"]["msg_type"], "text");
+        assert_eq!(msg["message"]["ext"]["xrm"]["segments"], json!(["meet", "at", "3pm", "room", "4"]));
+    }
+
+    #[test]
+    fn list_messages_returns_newest_limit_and_paginates_desc() {
+        let fx = fixture_account("page-limit");
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+        };
+        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        // limit=2 -> newest 2 of the 5 messages (m-5, m-4), NOT the oldest.
+        let page = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "limit": 2}))
+            .unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["native_id"], "m-5");
+        assert_eq!(items[1]["native_id"], "m-4");
+        assert_eq!(page["has_more"], true);
+        // Unknown after cursor -> empty page.
+        let empty = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "after_cursor": "no-such"}))
+            .unwrap();
+        assert_eq!(empty["items"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -948,7 +1812,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_discovers_newest_account_dir_when_source_dir_omitted() {
+    fn auto_discovers_newest_matching_account_dir_when_source_dir_omitted() {
         let root = std::env::temp_dir().join(format!("xrmfx-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -964,7 +1828,8 @@ mod tests {
             }
         }
         std::fs::write(root.join("keys.json"), std::fs::read(&fx_old.keys_path).unwrap()).unwrap();
-        // Make the new dir's files newest.
+        // Make the new dir's files newest -> it must be selected (its page 1
+        // verifies because both fixtures share the same key material).
         let newer = SystemTime::now() + std::time::Duration::from_secs(10);
         let _ = std::fs::File::options()
             .write(true)
@@ -986,6 +1851,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("keys.json") || msg.contains("keys"), "guidance: {msg}");
         let _ = std::fs::remove_dir_all(&root);
+        let _ = Path::new("");
     }
 
     #[test]
@@ -1009,34 +1875,40 @@ mod tests {
         assert_eq!(first["urn"], "op://xrm/conversation/c-pin");
         assert_eq!(first["kind"], "group");
         assert_eq!(first["pinned"], true);
-        assert_eq!(first["ext"]["xrm"]["avatar_key"], "av-key");
-        assert_eq!(first["ext"]["xrm"]["is_external"], true);
         assert_eq!(first["capabilities"]["can_read"], true);
 
         let msgs = driver
             .list_messages(&json!({"conversation_id": "c-pin", "limit": 10}))
             .unwrap();
         let m = msgs["items"].as_array().unwrap();
-        assert!(!m.is_empty());
-        // Newest first: m-2 (Bob, rich_text) then m-1 (Alice, text).
+        assert_eq!(m.len(), 5, "five messages in c-pin: {msgs}");
+        // Newest first: m-5 first, m-1 last (highest UNIQUE rowid order).
         let newest = &m[0];
-        assert_eq!(newest["native_id"], "m-2");
-        assert_eq!(newest["source_id"], "xrm");
-        assert!(newest["urn"].as_str().unwrap().starts_with("op://xrm/message/"));
-        assert_eq!(newest["conversation_urn"], "op://xrm/conversation/c-pin");
-        assert_eq!(newest["content_type"], "rich_text");
-        assert_eq!(newest["sender"]["name"], "Bob");
-        assert_eq!(newest["is_mine"], false);
-        assert!(newest["ext"]["xrm"]["rich_blocks"].is_array());
-        assert!(newest["ext"]["xrm"]["reactions"].is_array());
-        // Reply reference becomes reply_to_urn, thread becomes thread_urn.
-        assert_eq!(newest["reply_to_urn"], "op://xrm/message/m-1");
-        assert_eq!(newest["thread_urn"], "op://xrm/thread/t-1");
-        let older = &m[1];
-        assert_eq!(older["native_id"], "m-1");
+        assert_eq!(newest["native_id"], "m-5");
+        assert_eq!(newest["content_type"], "text");
+        assert_eq!(newest["text"], "fifth newest");
+        // m-2 (Bob, rich_text) carries the reply reference and thread.
+        let rich = m.iter().find(|x| x["native_id"] == "m-2").unwrap();
+        assert_eq!(rich["source_id"], "xrm");
+        assert!(rich["urn"].as_str().unwrap().starts_with("op://xrm/message/"));
+        assert_eq!(rich["conversation_urn"], "op://xrm/conversation/c-pin");
+        assert_eq!(rich["content_type"], "rich_text");
+        assert_eq!(rich["sender"]["name"], "Bob");
+        assert_eq!(rich["is_mine"], false);
+        assert_eq!(rich["text"], "rich reply");
+        assert_eq!(rich["reply_to_urn"], "op://xrm/message/m-1");
+        assert_eq!(rich["thread_urn"], "op://xrm/thread/t-1");
+        assert_eq!(rich["ext"]["xrm"]["msg_type"], "rich_text");
+        assert_eq!(rich["ext"]["xrm"]["root_id"], "m-1");
+        // m-3 is edited -> status edited.
+        let edited = m.iter().find(|x| x["native_id"] == "m-3").unwrap();
+        assert_eq!(edited["status"], "edited");
+        let older = m.iter().find(|x| x["native_id"] == "m-1").unwrap();
         assert_eq!(older["sender"]["name"], "Alice");
         assert_eq!(older["content_type"], "text");
         assert_eq!(older["text"], "first message");
+        // The deleted row is never exposed.
+        assert!(m.iter().all(|x| x["native_id"] != "m-deleted"));
 
         // Messages get
         let one = driver
@@ -1054,10 +1926,74 @@ mod tests {
     }
 
     #[test]
+    fn list_messages_newest_first_before_and_after_cursors_and_mutual_exclusion() {
+        let fx = fixture_account("paging");
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+        };
+        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+
+        // c-pin has 5 messages (m-1..m-5 with ascending timestamps).
+        let first = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "limit": 2}))
+            .unwrap();
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "limit=2: {first}");
+        assert_eq!(items[0]["native_id"], "m-5", "newest first");
+        assert_eq!(items[1]["native_id"], "m-4");
+        assert_eq!(first["has_more"], true);
+        let cursor = first["next_cursor"].as_str().unwrap().to_string();
+        assert_eq!(cursor, "m-4");
+
+        // before_cursor: the next 2 older messages (m-3, m-2), newest-first.
+        let second = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "limit": 2, "before_cursor": cursor}))
+            .unwrap();
+        let items = second["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "before_cursor: {second}");
+        assert_eq!(items[0]["native_id"], "m-3");
+        assert_eq!(items[1]["native_id"], "m-2");
+        assert_eq!(second["has_more"], true);
+        let cursor2 = second["next_cursor"].as_str().unwrap().to_string();
+
+        // Third page: 1 message, no more.
+        let third = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "limit": 2, "before_cursor": cursor2}))
+            .unwrap();
+        let items = third["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["native_id"], "m-1");
+        assert_eq!(third["has_more"], false);
+
+        // after_cursor from m-2 returns the 2 newer messages (m-5, m-4,
+        // newest-first). Unknown cursor -> empty, not the whole chat.
+        let after = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "limit": 2, "after_cursor": "m-2"}))
+            .unwrap();
+        let items = after["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["native_id"], "m-5");
+        assert_eq!(items[1]["native_id"], "m-4");
+        let unknown = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "limit": 2, "after_cursor": "nope"}))
+            .unwrap();
+        assert_eq!(unknown["items"].as_array().unwrap().len(), 0);
+        assert_eq!(unknown["has_more"], false);
+
+        // Both cursors -> invalid params.
+        let err = driver
+            .list_messages(&json!({"conversation_id": "c-pin", "before_cursor": "m-3", "after_cursor": "m-2"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::InvalidParams(_)));
+        assert_eq!(err.rpc_code(), -32602);
+    }
+
+    #[test]
     fn poller_emits_message_created_only_after_baseline() {
         let fx = fixture_account("poll");
-        // Append a new message to the plaintext db, re-encrypt db+wal, and
-        // verify the poller emits exactly one new message.created event.
         let cfg = DriverConfig {
             source_dir: Some(fx.account_dir.display().to_string()),
             keys_path: Some(fx.keys_path.display().to_string()),

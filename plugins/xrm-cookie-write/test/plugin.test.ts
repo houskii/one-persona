@@ -246,6 +246,78 @@ describe("xrm-cookie-write plugin", () => {
     expect(res.outcome).toBe("accepted");
   });
 
+  it("health() reports auth_required when cookie is missing and ok when present", async () => {
+    // Cookie present -> ok.
+    const okRuntime = createCookieWriteRuntime({ config: config() });
+    const okHealth = await okRuntime.health();
+    expect(okHealth.status).toBe("ok");
+    expect(okHealth.details).toMatchObject({
+      cookie_path: cookiePath,
+      gateway_configured: true,
+    });
+    expect(typeof okHealth.checked_at_ms).toBe("number");
+
+    // Cookie file missing -> auth_required.
+    const missingPath = join(root, "health-missing-cookies.json");
+    const missingRuntime = createCookieWriteRuntime({
+      config: { cookie_path: missingPath, gateway_base_url: `http://127.0.0.1:${port}` },
+    });
+    const missingHealth = await missingRuntime.health();
+    expect(missingHealth.status).toBe("auth_required");
+    expect(missingHealth.details).toMatchObject({
+      cookie_path: missingPath,
+      gateway_configured: true,
+    });
+    expect(missingHealth.message).toContain("web-cookies.json");
+
+    // Empty / invalid cookie file -> auth_required.
+    const emptyPath = join(root, "health-empty-cookies.json");
+    writeFileSync(emptyPath, "   ", "utf8");
+    const emptyRuntime = createCookieWriteRuntime({
+      config: { cookie_path: emptyPath, gateway_base_url: `http://127.0.0.1:${port}` },
+    });
+    expect((await emptyRuntime.health()).status).toBe("auth_required");
+
+    // Injectable reader: stub returns null -> auth_required, stub returns cookie -> ok.
+    const stubMissing = createCookieWriteRuntime({
+      config: config(),
+      readCookieFile: async () => null,
+    });
+    expect((await stubMissing.health()).status).toBe("auth_required");
+    const stubPresent = createCookieWriteRuntime({
+      config: config(),
+      readCookieFile: async () => "sid=abc; csrf=xyz",
+    });
+    expect((await stubPresent.health()).status).toBe("ok");
+  });
+
+  it("non-2xx upstream error body is never leaked into the JSON-RPC error", async () => {
+    const secret = "SECRET_UPSTREAM_TOKEN_9f3a7c";
+    const runtime = createCookieWriteRuntime({
+      config: config(),
+      fetchImpl: async () =>
+        new Response(`<html>upstream error token=${secret}</html>`, { status: 500 }),
+    });
+    let caught: unknown;
+    try {
+      await runtime.executeAction({
+        name: "send_message",
+        args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi" },
+        idempotency_key: "unit-idem-500",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeDefined();
+    const err = caught as { code: number; message: string; data?: Record<string, unknown> };
+    expect(err.code).toBe(JSON_RPC_ERROR_CODES.plugin.transientMirrorError);
+    expect(err.message).toContain("HTTP 500");
+    expect(err.message).toContain("send_message");
+    expect(err.message).not.toContain(secret);
+    expect(JSON.stringify(err)).not.toContain(secret);
+    expect(JSON.stringify(err.data ?? {})).not.toContain(secret);
+  });
+
   it("readCookieFromFile handles flat map and raw string files", async () => {
     const p1 = join(root, "raw-cookies.txt");
     writeFileSync(p1, "a=1; b=2", "utf8");

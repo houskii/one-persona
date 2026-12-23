@@ -288,26 +288,48 @@ impl SqlCipherMirror {
             return Ok(RefreshOutcome::Unchanged);
         }
 
-        // Decrypt + apply only the new committed frames to the mirror.
-        let mut mirror = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.mirror_path)?;
-        let mut applied = 0usize;
+        // Decrypt ALL new committed frames in memory FIRST, then re-verify the
+        // source snapshot is unchanged BEFORE opening/mutating the mirror on
+        // disk. A decryption error or a mid-refresh source checkpoint/append
+        // therefore can never leave the mirror half-patched.
+        let mut decoded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(frames.len());
         for frame in &frames {
             let plain = decrypt_page(self.profile, &self.key, frame.header.page_no, &frame.page)?;
             let plain = normalize_mirror_page1(self.profile, frame.header.page_no, plain);
-            let offset = (frame.header.page_no as u64 - 1) * PAGE_SIZE as u64;
-            mirror.seek(SeekFrom::Start(offset))?;
-            mirror.write_all(&plain)?;
-            applied += 1;
+            decoded.push((frame.header.page_no, plain));
         }
-        if db_size_pages > 0 {
-            let target_len = db_size_pages as u64 * PAGE_SIZE as u64;
-            mirror.set_len(target_len)?;
+        // A zero page number would seek to a negative offset; treat it as a
+        // transient (retryable) anomaly rather than corrupting the mirror.
+        if decoded.iter().any(|(page_no, _)| *page_no == 0) {
+            return Err(MirrorError::Transient(TransientMirrorError(
+                "WAL frame references page 0".into(),
+            )));
         }
-        mirror.flush()?;
-        drop(mirror);
+        let after_db = stat_optional(&self.source_db)?;
+        let after_wal = stat_optional(&self.source_wal)?;
+        if after_db != Some(db_fp) || after_wal != Some(wal_fp) {
+            return Err(MirrorError::Transient(TransientMirrorError(
+                "source changed while decoding WAL frames".into(),
+            )));
+        }
+        let mut applied = 0usize;
+        {
+            let mut mirror = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.mirror_path)?;
+            for (page_no, plain) in &decoded {
+                let offset = (*page_no as u64 - 1) * PAGE_SIZE as u64;
+                mirror.seek(SeekFrom::Start(offset))?;
+                mirror.write_all(plain)?;
+                applied += 1;
+            }
+            if db_size_pages > 0 {
+                let target_len = db_size_pages as u64 * PAGE_SIZE as u64;
+                mirror.set_len(target_len)?;
+            }
+            mirror.flush()?;
+        }
         remove_mirror_sidecars(&self.mirror_path);
         set_private_file(&self.mirror_path)?;
 

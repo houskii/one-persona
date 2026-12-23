@@ -970,6 +970,47 @@ impl ContextdState {
                 // and move to `awaiting_receipt` pending read-back verification
                 // (never retry automatically).
                 match &err {
+                    // P0-5: a driver that returns JSON-RPC `-32007
+                    // ambiguous_write` has already (possibly) transmitted the
+                    // write — keep the idempotency key locked and move to
+                    // `awaiting_receipt` so read-back verification can resolve
+                    // it, exactly like an ambiguous transport failure.
+                    PluginHostError::Rpc { code, message }
+                        if *code == json_rpc_error_codes::AMBIGUOUS_WRITE =>
+                    {
+                        let message = if message.trim().is_empty() {
+                            "ambiguous_write: driver reported -32007".to_string()
+                        } else {
+                            message.clone()
+                        };
+                        let _ = self.store.transition_approval(
+                            approval_id,
+                            ApprovalState::AwaitingReceipt,
+                            "write_driver",
+                            Some(&message),
+                            None,
+                        );
+                        let state = self
+                            .store
+                            .get_approval(approval_id)
+                            .ok()
+                            .flatten()
+                            .map(|rec| rec.state)
+                            .unwrap_or(ApprovalState::AwaitingReceipt);
+                        Ok(ActionResult {
+                            outcome: ActionOutcome::Failed,
+                            approval_id: Some(approval_id.to_string()),
+                            driver_ref: None,
+                            state: Some(state),
+                            error: Some(ActionResultError {
+                                code: "ambiguous_write".into(),
+                                message,
+                                details: None,
+                            }),
+                            executed_at_ms: Some(now_ms()),
+                            ext: None,
+                        })
+                    }
                     PluginHostError::Rpc { message, .. } => {
                         let message = message.clone();
                         let _ = self.store.transition_approval(

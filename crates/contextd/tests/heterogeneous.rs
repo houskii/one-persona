@@ -148,14 +148,16 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
         &im_plain,
         16,
         "CREATE TABLE chats (
-            chat_id TEXT PRIMARY KEY, chat_name TEXT, chat_type TEXT, last_msg_time_ms INTEGER,
-            unread_count INTEGER, muted INTEGER, pinned INTEGER, last_msg_preview TEXT,
-            avatar_key TEXT, is_external INTEGER, thread_mode TEXT
+            id TEXT PRIMARY KEY, type_ INTEGER, name TEXT, last_message_id TEXT,
+            last_message_position INTEGER, update_time INTEGER, chatter_id TEXT,
+            description TEXT, owner_id TEXT, chatter_count INTEGER, user_count INTEGER,
+            is_archived INTEGER DEFAULT 0, is_deleted INTEGER DEFAULT 0,
+            is_shortcut INTEGER DEFAULT 0, create_time INTEGER, tenant_id TEXT
         );",
-        "INSERT INTO chats VALUES
-            ('ch-pin', 'Pinned Group', 'group', 1735000005000, 2, 0, 1, 'latest preview', 'av-key', 1, 'threaded');
-         INSERT INTO chats VALUES
-            ('ch-dm', 'Bob', 'dm', 1735000001000, 0, 1, 0, 'hi bob', 'av-bob', 0, NULL);",
+        "INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
+            VALUES ('ch-pin', 2, 'Pinned Group', 1735000005, 'u-bob', 'latest preview', 1, 0, 1734000000);
+         INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
+            VALUES ('ch-dm', 1, '', 1735000001, 'u-bob', 'hi bob', 0, 0, 1734000000);",
     );
     write_encrypted(CipherProfile::Xrm, &key, &im_plain, &account_dir.join("im.db"));
 
@@ -164,17 +166,17 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
         &msg_plain,
         16,
         "CREATE TABLE messages (
-            msg_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, sender_id TEXT, sender_name TEXT,
-            is_mine INTEGER, ts_ms INTEGER, msg_type TEXT, text TEXT, reply_to_msg_id TEXT,
-            thread_id TEXT, status TEXT, reactions_json TEXT, rich_blocks_json TEXT,
-            card_json TEXT, raw_json TEXT
+            id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, from_id TEXT, type_ INTEGER,
+            content BLOB, create_time INTEGER, update_time INTEGER,
+            is_edited INTEGER DEFAULT 0, is_deleted INTEGER DEFAULT 0,
+            parent_id TEXT, root_id TEXT, thread_id TEXT
         );",
-        "INSERT INTO messages VALUES
-            ('m-1', 'ch-pin', 'u-alice', 'Alice', 0, 1735000001000, 'text', 'first message', NULL, NULL, 'normal', NULL, NULL, NULL, NULL);
-         INSERT INTO messages VALUES
-            ('m-2', 'ch-pin', 'u-bob', 'Bob', 0, 1735000002000, 'rich_text', 'rich reply', 'm-1', 't-1', 'normal', '[{\"emoji\":\"like\",\"count\":2}]', '[{\"type\":\"text\",\"text\":\"rich reply\"}]', NULL, NULL);
-         INSERT INTO messages VALUES
-            ('m-3', 'ch-dm', 'u-bob', 'Bob', 0, 1735000003000, 'text', 'hi bob', NULL, NULL, 'normal', NULL, NULL, NULL, NULL);",
+        "INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-1', 'ch-pin', 'u-alice', 4, 'first message', 1735000001, 1735000001, 0, 0, NULL, NULL, NULL);
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-2', 'ch-pin', 'u-bob', 14, 'rich reply', 1735000002, 1735000002, 0, 0, 'm-1', 'm-1', 't-1');
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-3', 'ch-dm', 'u-bob', 4, 'hi bob', 1735000003, 1735000003, 0, 0, NULL, NULL, NULL);",
     );
     write_encrypted(CipherProfile::Xrm, &key, &msg_plain, &account_dir.join("messages.db"));
 
@@ -183,11 +185,15 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
         &contact_plain,
         16,
         "CREATE TABLE chatters (
-            user_id TEXT PRIMARY KEY, name TEXT, alias TEXT, avatar_key TEXT, is_bot INTEGER
+            id TEXT PRIMARY KEY, name TEXT, en_us_name TEXT, alias TEXT, email TEXT,
+            type_ INTEGER DEFAULT 1, tenant_id TEXT, avatar_key TEXT, update_time INTEGER
         );",
-        "INSERT INTO chatters VALUES ('u-alice', 'Alice', 'ali', 'av-alice', 0);
-         INSERT INTO chatters VALUES ('u-bob', 'Bob', NULL, 'av-bob', 0);
-         INSERT INTO chatters VALUES ('u-bot', 'Helper Bot', NULL, NULL, 1);",
+        "INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
+            VALUES ('u-alice', 'Alice', 'Alice EN', 'ali', 1, 'av-alice', 1735000000);
+         INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
+            VALUES ('u-bob', 'Bob', NULL, NULL, 1, 'av-bob', 1735000000);
+         INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
+            VALUES ('u-bot', 'Helper Bot', NULL, NULL, 2, NULL, 1735000000);",
     );
     write_encrypted(CipherProfile::Xrm, &key, &contact_plain, &account_dir.join("contact.db"));
 
@@ -209,8 +215,8 @@ impl XrmFixture {
         let plain = self.plain_dir.join("messages.db");
         let conn = Connection::open(&plain).unwrap();
         conn.execute(
-            "INSERT INTO messages (msg_id, chat_id, sender_id, sender_name, is_mine, ts_ms, msg_type, text, status)
-             VALUES (?1, ?2, ?3, ?3, 1, 1735000999000, 'text', ?4, 'normal')",
+            "INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted)
+             VALUES (?1, ?2, ?3, 4, ?4, 1735000999, 1735000999, 0, 0)",
             rusqlite::params![msg_id, chat_id, sender_id, text],
         )
         .unwrap();
@@ -251,15 +257,16 @@ fn build_wechat_fixture(root: &Path) -> WeChatFixture {
         &session_plain,
         80,
         "CREATE TABLE SessionTable (
-            username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT,
-            last_timestamp INTEGER, is_muted INTEGER, unread_cnt INTEGER, is_pinned INTEGER,
-            session_type TEXT, last_msg_preview TEXT
+            username TEXT PRIMARY KEY, type INTEGER DEFAULT 0, unread_count INTEGER DEFAULT 0,
+            summary TEXT, last_timestamp INTEGER, sort_timestamp INTEGER,
+            last_msg_sender TEXT, last_sender_display_name TEXT
         );",
-        "INSERT INTO SessionTable VALUES
-            ('wxid_grp', 'grp_alias', 'Pinned Group Nick', NULL, 1735000005000, 0, 3, 1, 'group', 'hello group');
-         INSERT INTO SessionTable VALUES
-            ('wxid_bob', NULL, 'Bob', 'Bobby', 1735000001000, 1, 0, 0, 'dm', 'yo');",
+        "INSERT INTO SessionTable (username, type, unread_count, summary, last_timestamp, sort_timestamp, last_msg_sender, last_sender_display_name)
+            VALUES ('wxid_grp', 2, 3, 'hello group', 1735000005, 1735000005, 'wxid_me', 'Me');
+         INSERT INTO SessionTable (username, type, unread_count, summary, last_timestamp, sort_timestamp, last_msg_sender, last_sender_display_name)
+            VALUES ('wxid_bob', 0, 0, 'yo', 1735000001, 1735000001, 'wxid_bob', 'Bob');",
     );
+
     write_encrypted(
         CipherProfile::WeChat4,
         &key,
@@ -272,11 +279,13 @@ fn build_wechat_fixture(root: &Path) -> WeChatFixture {
         &contact_plain,
         80,
         "CREATE TABLE contact (
-            username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, is_bot INTEGER
+            username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, description TEXT
         );",
-        "INSERT INTO contact VALUES ('wxid_alice', 'alice_a', 'Alice', NULL, 0);
-         INSERT INTO contact VALUES ('wxid_bob', 'bob_b', 'Bob', 'Bobby', 0);",
+        "INSERT INTO contact VALUES ('wxid_alice', 'alice_a', 'Alice', NULL, NULL);
+         INSERT INTO contact VALUES ('wxid_bob', 'bob_b', 'Bob', 'Bobby', NULL);
+         INSERT INTO contact VALUES ('wxid_me', NULL, 'Me', NULL, NULL);",
     );
+
     write_encrypted(
         CipherProfile::WeChat4,
         &key,
@@ -287,29 +296,29 @@ fn build_wechat_fixture(root: &Path) -> WeChatFixture {
     let grp_table = format!("Msg_{}", md5_hex("wxid_grp"));
     let bob_table = format!("Msg_{}", md5_hex("wxid_bob"));
     let msg_plain = plain_dir.join("message_0.db");
+    let tbl = |t: &str| {
+        format!(
+            "CREATE TABLE {t} (
+                local_id INTEGER PRIMARY KEY, server_id TEXT, local_type INTEGER,
+                sort_seq INTEGER, create_time INTEGER, real_sender_id INTEGER,
+                message_content TEXT
+            );"
+        )
+    };
     let schema = format!(
-        "CREATE TABLE {grp_table} (
-            local_id INTEGER PRIMARY KEY, server_id TEXT, talker_id TEXT, sender_id TEXT,
-            sender_name TEXT, create_time INTEGER, local_type INTEGER, content TEXT,
-            status TEXT, refer_msg_id TEXT, voice_ms INTEGER, ext_json TEXT
-        );
-        CREATE TABLE {bob_table} (
-            local_id INTEGER PRIMARY KEY, server_id TEXT, talker_id TEXT, sender_id TEXT,
-            sender_name TEXT, create_time INTEGER, local_type INTEGER, content TEXT,
-            status TEXT, refer_msg_id TEXT, voice_ms INTEGER, ext_json TEXT
-        );"
+        "{} {} CREATE TABLE Name2Id (user_name TEXT);",
+        tbl(&grp_table),
+        tbl(&bob_table),
     );
     let seed = format!(
-        "INSERT INTO {grp_table} VALUES
-            (1, 'srv-1001', 'wxid_grp', 'wxid_alice', 'Alice', 1735000001000, 1, 'hello', 'normal', NULL, NULL, NULL);
-         INSERT INTO {grp_table} VALUES
-            (2, 'srv-1002', 'wxid_grp', 'wxid_bob', NULL, 1735000002000, 34, '[voice]', 'normal', 'srv-1001', 3200, NULL);
-         INSERT INTO {grp_table} VALUES
-            (3, 'srv-1003', 'wxid_grp', 'wxid_me', NULL, 1735000003000, 1, 'hello group', 'normal', NULL, NULL, NULL);
-         INSERT INTO {bob_table} VALUES
-            (1, 'srv-2001', 'wxid_bob', 'wxid_bob', 'Bob', 1735000004000, 1, 'yo', 'normal', NULL, NULL, NULL);"
+        "INSERT INTO Name2Id (rowid, user_name) VALUES (1, 'wxid_alice'), (2, 'wxid_bob'), (3, 'wxid_me');
+         INSERT INTO {grp_table} VALUES (1, 'srv-1001', 1, 100, 1735000001, 1, 'hello');
+         INSERT INTO {grp_table} VALUES (2, 'srv-1002', 34, 200, 1735000002, 2, '[voice]');
+         INSERT INTO {grp_table} VALUES (3, 'srv-1003', 1, 300, 1735000003, 3, 'hello group');
+         INSERT INTO {bob_table} VALUES (1, 'srv-2001', 1, 100, 1735000004, 2, 'yo');"
     );
     build_plain_db(&msg_plain, 80, &schema, &seed);
+
     write_encrypted(
         CipherProfile::WeChat4,
         &key,
@@ -321,7 +330,7 @@ fn build_wechat_fixture(root: &Path) -> WeChatFixture {
     fs::write(
         &keys_path,
         format!(
-            "{{\"session.db\":\"{hex_key}\",\"contact.db\":\"{hex_key}\",\"message_0.db\":\"{hex_key}\"}}"
+            "{{\"found\":{{\"db_storage/session/session.db\":{{\"key_hex\":\"{hex_key}\"}},\"db_storage/contact/contact.db\":{{\"key_hex\":\"{hex_key}\"}},\"db_storage/message/message_0.db\":{{\"key_hex\":\"{hex_key}\"}}}}}}"
         ),
     )
     .unwrap();
@@ -758,6 +767,9 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     assert_eq!(pinned["capabilities"]["can_write"], false);
     assert_eq!(pinned["capabilities"]["write_mode"], "none");
     assert_eq!(pinned["ext"]["wechat"]["session_type"], "group");
+    // sort_timestamp DESC: wxid_grp (..05) before wxid_bob (..01).
+    assert_eq!(convs[0]["native_id"], "wxid_grp");
+    assert_eq!(convs[1]["native_id"], "wxid_bob");
 
     let resp = rpc(
         &socket_path,
@@ -773,9 +785,14 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     assert_eq!(newest["content_type"], "text");
     assert_eq!(newest["text"], "hello group");
     assert_eq!(newest["ext"]["wechat"]["local_type"], 1);
+    assert_eq!(newest["is_mine"], true, "Name2Id resolves to wxid_me");
+    // audio message: sender resolved via Name2Id to wxid_bob → contact remark.
     let voice = msgs.iter().find(|m| m["content_type"] == "audio").unwrap();
-    assert_eq!(voice["ext"]["wechat"]["voice_ms"], 3200);
+    assert_eq!(voice["ext"]["wechat"]["local_type"], 34);
+    assert_eq!(voice["sender"]["id"], "wxid_bob");
     assert_eq!(voice["sender"]["name"], "Bobby");
+    // oldest message is last (newest-first ordering).
+    assert_eq!(msgs[2]["native_id"], "srv-1001");
 
     // event.emit: the wechat read driver's poller emits message.created for
     // newly committed messages after its startup baseline. Append a message
@@ -787,7 +804,7 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
         let table = format!("Msg_{}", md5_hex("wxid_grp"));
         let conn = Connection::open(&plain).unwrap();
         conn.execute(
-            &format!("INSERT INTO {table} (local_id, server_id, talker_id, sender_id, sender_name, create_time, local_type, content, status) VALUES (10, 'srv-new-1', 'wxid_grp', 'wxid_alice', 'Alice', 1735000200000, 1, 'wechat event message', 'normal')"),
+            &format!("INSERT INTO {table} (local_id, server_id, local_type, sort_seq, create_time, real_sender_id, message_content) VALUES (10, 'srv-new-1', 1, 1000, 1735000200, 1, 'wechat event message')"),
             [],
         )
         .unwrap();
@@ -884,8 +901,14 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     let pinned = convs.iter().find(|c| c["native_id"] == "ch-pin").unwrap();
     assert_eq!(pinned["source_id"], "xrm");
     assert_eq!(pinned["urn"], "op://xrm/conversation/ch-pin");
-    assert_eq!(pinned["ext"]["xrm"]["avatar_key"], "av-key");
-    assert_eq!(pinned["ext"]["xrm"]["is_external"], true);
+    assert_eq!(pinned["kind"], "group");
+    assert_eq!(pinned["pinned"], true, "is_shortcut maps to pinned");
+    assert_eq!(pinned["title"], "Pinned Group");
+    assert_eq!(pinned["capabilities"]["can_write"], true);
+    // ch-dm has an empty name → chatter display name from contact.db.
+    let dm = convs.iter().find(|c| c["native_id"] == "ch-dm").unwrap();
+    assert_eq!(dm["title"], "Bob", "empty name falls back to chatter display name");
+    assert_eq!(dm["kind"], "dm");
 
     let resp = rpc(
         &socket_path,
@@ -894,12 +917,17 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     .await;
     let msgs = resp["result"]["items"].as_array().cloned().unwrap_or_default();
     assert_eq!(msgs.len(), 2, "xrm messages: {resp}");
+    // Newest first: m-2 then m-1.
     let newest = &msgs[0];
     assert_eq!(newest["native_id"], "m-2");
     assert_eq!(newest["source_id"], "xrm");
     assert_eq!(newest["content_type"], "rich_text");
-    assert_eq!(newest["ext"]["xrm"]["reactions"][0]["emoji"], "like");
+    assert_eq!(newest["text"], "rich reply");
+    assert_eq!(newest["ext"]["xrm"]["msg_type"], "rich_text");
+    assert_eq!(newest["ext"]["xrm"]["root_id"], "m-1");
     assert_eq!(newest["reply_to_urn"], "op://xrm/message/m-1");
+    assert_eq!(newest["thread_urn"], "op://xrm/thread/t-1");
+    assert_eq!(msgs[1]["native_id"], "m-1");
 
     // xrm write: request -> approval_required -> approve -> awaiting_receipt
     let resp = rpc(

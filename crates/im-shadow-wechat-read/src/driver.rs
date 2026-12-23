@@ -3,9 +3,21 @@
 //! shard through [`sqlcipher_wal`] (`CipherProfile::WeChat4`) and serves the
 //! canonical `read.*` RPCs plus `message.created` events.
 //!
-//! Multi-account resolution checks the newest account dir first, falls back to
-//! any candidate matching `keys.json`, and surfaces a hint when a newer account
-//! lacks keys.
+//! Table layouts match the real WeChat 4 schema:
+//! - `session.db` `SessionTable (username, type, unread_count, summary,
+//!   last_timestamp, sort_timestamp, last_msg_sender,
+//!   last_sender_display_name)`
+//! - `contact.db` `contact (username, alias, nick_name, remark, description)`
+//! - `message_*.db` `Msg_<md5(username)> (local_id, server_id, local_type,
+//!   sort_seq, create_time, real_sender_id, message_content)` with an optional
+//!   `Name2Id` table (`rowid -> user_name`) used to resolve `real_sender_id`.
+//!
+//! Multi-account resolution scans the real macOS WeChat account root
+//! (`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files`,
+//! falling back to `~/.im-shadow/wechat`), newest account first, and verifies
+//! page 1 of `session.db` (or the first message shard) with
+//! `verify_page1(CipherProfile::WeChat4, key, &page1)` before accepting an
+//! account. Matching by filename alone is not enough: accounts share names.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,9 +29,10 @@ use protocol_wire::{
     ActorRef, ContextEvent, ContextEventType, Conversation, ConversationCapabilities, ConversationKind,
     ExtBag, JsonObject, Message, MessageContentType, MessageStatus, Urn, WriteMode,
 };
+use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use sqlcipher_wal::{CipherProfile, KeyStore, MirrorError, SqlCipherMirror, TransientMirrorError};
+use sqlcipher_wal::{verify_page1, CipherProfile, KeyStore, MirrorError, SqlCipherMirror, TransientMirrorError};
 
 pub const SOURCE_ID: &str = "wechat";
 pub const DRIVER_ID: &str = "im-shadow-wechat-read";
@@ -50,15 +63,16 @@ pub struct AccountResolution {
 #[derive(Debug, Clone)]
 pub struct SessionRow {
     pub username: String,
-    pub alias: Option<String>,
-    pub nick_name: Option<String>,
-    pub remark: Option<String>,
-    pub last_timestamp_ms: u64,
-    pub is_muted: bool,
+    pub type_: i64,
     pub unread_cnt: u64,
-    pub is_pinned: bool,
-    pub session_type: String,
-    pub last_msg_preview: Option<String>,
+    pub summary: String,
+    pub last_timestamp_ms: u64,
+    pub sort_timestamp_ms: u64,
+    pub last_sender_display_name: Option<String>,
+    /// Display title enriched from `contact.db` (remark → nick_name → alias →
+    /// username), or the raw username when no contact exists.
+    pub title: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -67,9 +81,10 @@ pub struct ContactRow {
     pub alias: Option<String>,
     pub nick_name: Option<String>,
     pub remark: Option<String>,
-    pub is_bot: bool,
+    pub description: Option<String>,
 }
 
+/// One message row read from a `Msg_<md5>` shard table.
 #[derive(Debug, Clone)]
 pub struct WeChatMessageRow {
     pub native_id: String,
@@ -77,14 +92,10 @@ pub struct WeChatMessageRow {
     pub server_id: Option<String>,
     pub talker_id: String,
     pub sender_id: String,
-    pub sender_name: Option<String>,
     pub create_time_ms: u64,
     pub local_type: i64,
+    pub sort_seq: i64,
     pub content: String,
-    pub status: String,
-    pub refer_msg_id: Option<String>,
-    pub voice_ms: Option<i64>,
-    pub ext_json: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +126,46 @@ impl DriverError {
 }
 
 // ---------------------------------------------------------------------------
+// Normalization helpers
+// ---------------------------------------------------------------------------
+
+/// Normalize a timestamp recorded in seconds or milliseconds to Unix ms.
+pub fn normalize_ts_ms(raw: i64) -> u64 {
+    if raw <= 0 {
+        return 0;
+    }
+    let v = raw as u64;
+    if v < 1_000_000_000_000 {
+        v.saturating_mul(1000)
+    } else {
+        v
+    }
+}
+
+/// Conversation kind for a WeChat session: `@chatroom` usernames or
+/// `type == 2` are groups, `gh_` official accounts are channels, else DM.
+pub fn session_kind(username: &str, type_: i64) -> String {
+    if username.ends_with("@chatroom") || type_ == 2 {
+        "group".into()
+    } else if username.starts_with("gh_") {
+        "channel".into()
+    } else {
+        "dm".into()
+    }
+}
+
+/// Decode a `message_content` column that may be TEXT or BLOB (UTF-8 lossy).
+fn content_string(raw: &SqlValue) -> String {
+    match raw {
+        SqlValue::Text(t) => t.clone(),
+        SqlValue::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        SqlValue::Integer(i) => i.to_string(),
+        SqlValue::Real(f) => format!("{f}"),
+        SqlValue::Null => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Account resolution
 // ---------------------------------------------------------------------------
 
@@ -122,9 +173,27 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// The real macOS WeChat 4 account container root.
+fn macos_wechat_root() -> PathBuf {
+    home_dir().unwrap_or_else(|| PathBuf::from("."))
+        .join("Library")
+        .join("Containers")
+        .join("com.tencent.xinWeChat")
+        .join("Data")
+        .join("Documents")
+        .join("xwechat_files")
+}
+
+/// Default accounts root: the real macOS WeChat container path when it
+/// exists, else the legacy `~/.im-shadow/wechat`; `IM_SHADOW_WECHAT_ROOT`
+/// always wins.
 fn default_accounts_root() -> PathBuf {
     if let Some(root) = std::env::var_os("IM_SHADOW_WECHAT_ROOT") {
         return PathBuf::from(root);
+    }
+    let mac_root = macos_wechat_root();
+    if mac_root.is_dir() {
+        return mac_root;
     }
     home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -132,6 +201,18 @@ fn default_accounts_root() -> PathBuf {
         .join("wechat")
 }
 
+/// Default `keys.json` lookup location (`~/.im-shadow/wechat/keys.json`),
+/// independent of the account root.
+fn default_keys_path() -> PathBuf {
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".im-shadow")
+        .join("wechat")
+        .join("keys.json")
+}
+
+/// `db_storage` directory for an account dir. Real macOS account dirs use
+/// `db_storage` nested under the account folder.
 fn db_storage_of(account_dir: &Path) -> PathBuf {
     account_dir.join("db_storage")
 }
@@ -174,17 +255,64 @@ fn load_keys(path: &Path) -> Result<KeyStore, DriverError> {
     KeyStore::load(path).map_err(|e| DriverError::AuthRequired(format!("{}: {e}", path.display())))
 }
 
-fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
-    if keys.get("session.db").is_some() {
+/// Read the first 4096 bytes of `db_path` with a read-only `File::open`.
+fn read_page1(db_path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(db_path).ok()?;
+    let mut page1 = vec![0u8; sqlcipher_wal::PAGE_SIZE];
+    file.read_exact(&mut page1).ok()?;
+    Some(page1)
+}
+
+/// Verify page 1 of `db_path` using the key for `db_name` (full relative path
+/// or basename) with `verify_page1(CipherProfile::WeChat4, key, &page1)`. If
+/// the key store records a `salt_hex`, `page1[0..16]` must equal it too.
+fn page1_matches_wechat(path: &Path, keys: &KeyStore, names: &[&str]) -> bool {
+    let Some(page1) = read_page1(path) else { return false };
+    for name in names {
+        let Some(key) = keys.get(name) else { continue };
+        if !verify_page1(CipherProfile::WeChat4, key, &page1) {
+            continue;
+        }
+        if let Some(salt) = keys.get_salt(name) {
+            if page1.len() < 16 || &page1[..16] != salt.as_slice() {
+                continue;
+            }
+        }
         return true;
     }
-    let msg_dir = db_storage_of(account_dir).join("message");
-    if let Ok(entries) = std::fs::read_dir(&msg_dir) {
-        for e in entries.flatten() {
-            if let Some(name) = e.file_name().to_str() {
-                if name.ends_with(".db") && keys.get(name).is_some() {
-                    return true;
-                }
+    false
+}
+
+/// True when page 1 of the account's `session.db` (or the first message shard)
+/// verifies against a key from `keys`. Matching by filename alone is not
+/// enough: multiple accounts share database filenames.
+fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
+    let db_storage = db_storage_of(account_dir);
+    let session_candidates = [
+        ("db_storage/session/session.db".to_string(), db_storage.join("session").join("session.db")),
+        ("session.db".to_string(), db_storage.join("session").join("session.db")),
+    ];
+    for (rel, path) in &session_candidates {
+        if path.is_file() && page1_matches_wechat(path, keys, &["db_storage/session/session.db", "session.db", rel.as_str()]) {
+            return true;
+        }
+    }
+    // Fall back to the first message shard.
+    let msg_dir = db_storage.join("message");
+    if let Ok(mut entries) = std::fs::read_dir(&msg_dir) {
+        let mut shards: Vec<String> = entries
+            .by_ref()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("message_") && n.ends_with(".db") && !n.ends_with("-wal"))
+            .collect();
+        shards.sort();
+        for shard in shards {
+            let path = msg_dir.join(&shard);
+            let rel = format!("db_storage/message/{shard}");
+            if page1_matches_wechat(&path, keys, &[rel.as_str(), shard.as_str()]) {
+                return true;
             }
         }
     }
@@ -195,11 +323,12 @@ fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
 ///
 /// - `config.source_dir` set: use it directly.
 /// - otherwise scan the default accounts root, newest account first; pick the
-///   first whose databases match `keys.json`. If the newest account lacks a
-///   matching key, fall back to an older candidate and surface a hint.
+///   first whose databases verify page 1 against `keys.json`. If the newest
+///   account lacks a matching key, fall back to an older candidate and surface
+///   a hint.
 pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, DriverError> {
     let root = default_accounts_root();
-    let default_keys = root.join("keys.json");
+    let default_keys = default_keys_path();
     let explicit_keys = config
         .keys_path
         .as_ref()
@@ -223,6 +352,12 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
             .or_else(|| {
                 let parent = dir.parent().map(|p| p.join("keys.json"));
                 parent.filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                // The real keys file lives at ~/.im-shadow/wechat/keys.json
+                // even when the account dir is the macOS container path.
+                let defaults = default_keys.clone();
+                defaults.is_file().then_some(defaults)
             })
             .unwrap_or(default_keys.clone());
         let keys = load_keys(&key_path).map_err(|_| {
@@ -263,7 +398,21 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
         )));
     }
 
-    let key_path = explicit_keys.clone().unwrap_or(default_keys.clone());
+    // Key lookup: explicit path (config / env) first, then the default
+    // `~/.im-shadow/wechat/keys.json`, then `<root>/keys.json` for test/dev
+    // roots that keep keys beside the account dirs.
+    let key_path = explicit_keys.clone().unwrap_or_else(|| {
+        if default_keys.is_file() {
+            default_keys.clone()
+        } else {
+            let root_keys = root.join("keys.json");
+            if root_keys.is_file() {
+                root_keys
+            } else {
+                default_keys.clone()
+            }
+        }
+    });
     let keys = load_keys(&key_path).map_err(|_| {
         DriverError::AuthRequired(format!(
             "wechat keys.json not found or invalid at {}; provide the SQLCipher keys file (config.keys_path) to read the encrypted databases",
@@ -299,6 +448,17 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
 // Driver
 // ---------------------------------------------------------------------------
 
+/// Pending watermark for one message shard table: `(max_sort_seq,
+/// max_local_id)`. Polling queries `sort_seq > ? OR (sort_seq = ? AND
+/// local_id > ?)` and only falls back to a bounded create_time lookback when
+/// the table is empty.
+#[derive(Debug, Clone, Copy, Default)]
+struct ShardWatermark {
+    max_sort_seq: i64,
+    max_local_id: i64,
+    has_rows: bool,
+}
+
 pub struct WeChatDriver {
     pub config: DriverConfig,
     pub workspace: PathBuf,
@@ -309,6 +469,9 @@ pub struct WeChatDriver {
     mirrors: HashMap<String, Arc<SqlCipherMirror>>,
     /// message shard db basenames (e.g. "message_0.db")
     shard_names: Vec<String>,
+    /// per-shard `(max_sort_seq, max_local_id)` high-water state
+    watermarks: HashMap<String, ShardWatermark>,
+    /// msg table names recently seen empty (so pollers avoid re-scanning)
     seen_messages: HashSet<String>,
     pub last_error: Option<String>,
 }
@@ -345,6 +508,7 @@ impl WeChatDriver {
             hint: resolution.hint,
             mirrors: HashMap::new(),
             shard_names: Vec::new(),
+            watermarks: HashMap::new(),
             seen_messages: HashSet::new(),
             last_error: None,
         };
@@ -359,9 +523,17 @@ impl WeChatDriver {
 
     fn build_mirrors(&mut self) -> Result<(), DriverError> {
         // session.db + contact.db
-        for (logical, path) in [
-            ("session.db", self.db_storage().join("session").join("session.db")),
-            ("contact.db", self.db_storage().join("contact").join("contact.db")),
+        for (logical, rel, path) in [
+            (
+                "session.db",
+                "db_storage/session/session.db",
+                self.db_storage().join("session").join("session.db"),
+            ),
+            (
+                "contact.db",
+                "db_storage/contact/contact.db",
+                self.db_storage().join("contact").join("contact.db"),
+            ),
         ] {
             if !path.is_file() {
                 if logical == "session.db" {
@@ -372,7 +544,7 @@ impl WeChatDriver {
                 }
                 continue;
             }
-            let Some(key) = self.keys.get(logical).copied() else {
+            let Some(key) = self.keys.get(rel).or_else(|| self.keys.get(logical)).copied() else {
                 if logical == "session.db" {
                     return Err(DriverError::AuthRequired(format!(
                         "wechat keys.json has no key for {logical}"
@@ -399,7 +571,8 @@ impl WeChatDriver {
         shards.sort();
         for name in &shards {
             let path = msg_dir.join(name);
-            let Some(key) = self.keys.get(name).copied() else {
+            let rel = format!("db_storage/message/{name}");
+            let Some(key) = self.keys.get(&rel).or_else(|| self.keys.get(name)).copied() else {
                 // A shard without a key is skipped (other shards still work).
                 continue;
             };
@@ -432,9 +605,47 @@ impl WeChatDriver {
         Ok(changed)
     }
 
+    /// Seed the poller high-water marks: per shard, `(MAX(sort_seq),
+    /// MAX(local_id))` queried directly in SQL — no historical messages are
+    /// loaded into memory.
     fn seed_baseline(&mut self) -> Result<(), DriverError> {
-        let rows = self.query_messages(None)?;
-        self.seen_messages = rows.into_iter().map(|r| r.native_id).collect();
+        let mut watermarks: HashMap<String, ShardWatermark> = HashMap::new();
+        for shard in &self.shard_names {
+            let wm = self.with_conn(shard, |conn| {
+                let tables = msg_tables(conn)?;
+                let mut wm = ShardWatermark::default();
+                for table in tables {
+                    let (max_sort, max_local): (i64, i64) = conn.query_row(
+                        &format!(
+                            "SELECT COALESCE(MAX(sort_seq), 0), COALESCE(MAX(local_id), 0) FROM {table}"
+                        ),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let has_rows: i64 = conn.query_row(
+                        &format!("SELECT COUNT(*) FROM {table}"),
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if has_rows > 0 {
+                        if !wm.has_rows {
+                            wm = ShardWatermark { max_sort_seq: max_sort, max_local_id: max_local, has_rows: true };
+                        } else {
+                            // Keep the global maximum per shard.
+                            if max_sort > wm.max_sort_seq {
+                                wm.max_sort_seq = max_sort;
+                            }
+                            if max_local > wm.max_local_id {
+                                wm.max_local_id = max_local;
+                            }
+                        }
+                    }
+                }
+                Ok(wm)
+            })?;
+            watermarks.insert(shard.clone(), wm);
+        }
+        self.watermarks = watermarks;
         Ok(())
     }
 
@@ -460,46 +671,74 @@ impl WeChatDriver {
             })
     }
 
+    /// Sessions from `session.db.SessionTable`, enriched with contact display
+    /// names and ordered `sort_timestamp DESC, username ASC`.
     pub fn sessions(&self) -> Result<Vec<SessionRow>, DriverError> {
         if self.mirror("session.db").is_none() {
             return Ok(Vec::new());
         }
+        let contacts = self.contact_map();
         self.with_conn("session.db", |conn| {
             let mut stmt = conn.prepare(
-                "SELECT username, alias, nick_name, remark,
-                        COALESCE(last_timestamp, 0), COALESCE(is_muted, 0),
-                        COALESCE(unread_cnt, 0), COALESCE(is_pinned, 0),
-                        COALESCE(session_type, 'dm'), last_msg_preview
+                "SELECT username, COALESCE(type, 0), COALESCE(unread_count, 0), summary,
+                        COALESCE(last_timestamp, 0), COALESCE(sort_timestamp, 0),
+                        last_msg_sender, last_sender_display_name
                  FROM SessionTable
-                 ORDER BY COALESCE(last_timestamp, 0) DESC, username ASC",
+                 ORDER BY COALESCE(sort_timestamp, 0) DESC, username ASC",
             )?;
-            let rows = stmt
+            let raw = stmt
                 .query_map([], |r| {
-                    Ok(SessionRow {
-                        username: r.get(0)?,
-                        alias: r.get(1)?,
-                        nick_name: r.get(2)?,
-                        remark: r.get(3)?,
-                        last_timestamp_ms: r.get::<_, i64>(4)? as u64,
-                        is_muted: r.get::<_, i64>(5)? != 0,
-                        unread_cnt: r.get::<_, i64>(6)? as u64,
-                        is_pinned: r.get::<_, i64>(7)? != 0,
-                        session_type: r.get(8)?,
-                        last_msg_preview: r.get(9)?,
-                    })
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            let mut out = Vec::with_capacity(raw.len());
+            for (username, type_, unread_cnt, summary, last_ts, sort_ts, _last_sender, last_sender_display_name) in raw
+            {
+                let contact = contacts.get(&username);
+                let title = contact
+                    .and_then(|c| {
+                        c.remark
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| c.nick_name.clone().filter(|s| !s.is_empty()))
+                            .or_else(|| c.alias.clone().filter(|s| !s.is_empty()))
+                    })
+                    .unwrap_or_else(|| username.clone());
+                let kind = session_kind(&username, type_);
+                out.push(SessionRow {
+                    username,
+                    type_,
+                    unread_cnt: unread_cnt as u64,
+                    summary: summary.filter(|s| !s.is_empty()).unwrap_or_default(),
+                    last_timestamp_ms: normalize_ts_ms(last_ts),
+                    sort_timestamp_ms: normalize_ts_ms(sort_ts),
+                    last_sender_display_name,
+                    title,
+                    kind,
+                });
+            }
+            Ok(out)
         })
     }
 
+    /// Contacts from `contact.db.contact` (real columns: `username, alias,
+    /// nick_name, remark, description` — there is no `is_bot` column).
     pub fn contacts(&self) -> Result<Vec<ContactRow>, DriverError> {
         if self.mirror("contact.db").is_none() {
             return Ok(Vec::new());
         }
         self.with_conn("contact.db", |conn| {
             let mut stmt = conn.prepare(
-                "SELECT username, alias, nick_name, remark, COALESCE(is_bot, 0) FROM contact ORDER BY username ASC",
+                "SELECT username, alias, nick_name, remark, description FROM contact ORDER BY username ASC",
             )?;
             let rows = stmt
                 .query_map([], |r| {
@@ -508,7 +747,7 @@ impl WeChatDriver {
                         alias: r.get(1)?,
                         nick_name: r.get(2)?,
                         remark: r.get(3)?,
-                        is_bot: r.get::<_, i64>(4)? != 0,
+                        description: r.get(4)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -516,74 +755,236 @@ impl WeChatDriver {
         })
     }
 
-    /// Query messages for one chat (all shards whose `Msg_<md5(chat)>` table
-    /// exists) or all shards (when `chat_filter` is None).
-    pub fn query_messages(&self, chat_filter: Option<&str>) -> Result<Vec<WeChatMessageRow>, DriverError> {
-        let mut out: Vec<WeChatMessageRow> = Vec::new();
+    fn contact_map(&self) -> HashMap<String, ContactRow> {
+        self.contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.username.clone(), c))
+            .collect()
+    }
+
+    /// Query one `Msg_<md5(conversation)>` table with SQL-pushed filtering and
+    /// ordering, across every shard that contains the table:
+    ///
+    /// - no cursor: the newest `limit` messages (newest-first)
+    /// - `before_cursor`: strictly older than the cursor (newest-first)
+    /// - `after_cursor`: strictly newer than the cursor (newest-first); an
+    ///   unknown cursor yields an empty page
+    ///
+    /// Returns `(rows newest-first, has_more)`.
+    pub fn query_message_page(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<(Vec<WeChatMessageRow>, bool), DriverError> {
+        let table = msg_table_for(conversation_id);
+        let mut merged: Vec<WeChatMessageRow> = Vec::new();
+        let mut has_more = false;
         for shard in &self.shard_names {
-            let Some(_mirror) = self.mirror(shard) else { continue };
-            let tables: Vec<String> = self.with_conn(shard, |conn| {
-                let mut stmt = conn
-                    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")?;
-                let names = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(names)
-            })?;
-            let wanted_table = chat_filter.map(msg_table_for);
-            for table in tables {
-                // When a chat filter is given, only query its Msg_<md5> shard
-                // table; rows are additionally verified by talker_id below.
-                if let Some(wanted) = &wanted_table {
-                    if &table != wanted {
-                        continue;
+            if self.mirror(shard).is_none() {
+                continue;
+            }
+            let (rows, more) = self.with_conn(shard, |conn| {
+                let tables = msg_tables(conn)?;
+                if !tables.iter().any(|t| t == &table) {
+                    return Ok((Vec::new(), false));
+                }
+                let has_name2id = table_exists(conn, "Name2Id")?;
+                let sender_expr = if has_name2id {
+                    "COALESCE(n.user_name, '')"
+                } else {
+                    "''"
+                };
+                let join = if has_name2id {
+                    "LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id"
+                } else {
+                    ""
+                };
+                // Resolve the cursor row's (sort order key, local_id) in this
+                // shard: cursor id is either a `server_id` or `{username}:{local_id}`.
+                let resolve_cursor = |cursor: &str| -> Result<Option<(i64, i64)>, DriverError> {
+                    let (local_id_opt, server_opt) = parse_cursor(cursor, conversation_id);
+                    let mut stmt = if server_opt.is_some() {
+                        conn.prepare(&format!(
+                            "SELECT COALESCE(sort_seq, 0), COALESCE(local_id, 0) FROM {} m
+                             WHERE CAST(m.server_id AS TEXT) = ?1 LIMIT 1",
+                            table
+                        ))?
+                    } else {
+                        conn.prepare(&format!(
+                            "SELECT COALESCE(sort_seq, 0), COALESCE(local_id, 0) FROM {} m
+                             WHERE m.local_id = ?1 LIMIT 1",
+                            table
+                        ))?
+                    };
+                    let mut rows = if let Some(server) = &server_opt {
+                        stmt.query([server.clone()])?
+                    } else {
+                        stmt.query([local_id_opt.unwrap_or(0)])?
+                    };
+                    match rows.next()? {
+                        Some(r) => Ok(Some((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))),
+                        None => Ok(None),
+                    }
+                };
+                let fetch_limit = limit as i64 + 1;
+                let select_sql = |where_clause: &str| {
+                    format!(
+                        "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
+                                COALESCE(m.create_time, 0), m.message_content,
+                                {sender_expr}
+                         FROM {table} m {join}
+                         WHERE {where_clause}
+                         ORDER BY m.sort_seq DESC, m.local_id DESC
+                         LIMIT ?"
+                    )
+                };
+                let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<WeChatMessageRow> {
+                    let local_id: i64 = r.get(0)?;
+                    let server_id: Option<String> = r.get(1)?;
+                    let local_type: i64 = r.get(2)?;
+                    let sort_seq: i64 = r.get(3)?;
+                    let create_time: i64 = r.get(4)?;
+                    let content_col: SqlValue = r.get(5)?;
+                    let sender_id: String = r.get(6)?;
+                    let native_id = match &server_id {
+                        Some(sid) if !sid.is_empty() => sid.clone(),
+                        _ => format!("{conversation_id}:{local_id}"),
+                    };
+                    Ok(WeChatMessageRow {
+                        native_id,
+                        local_id,
+                        server_id: server_id.filter(|s| !s.is_empty()),
+                        talker_id: conversation_id.to_string(),
+                        sender_id,
+                        create_time_ms: normalize_ts_ms(create_time),
+                        local_type,
+                        sort_seq,
+                        content: content_string(&content_col),
+                    })
+                };
+                let mut out: Vec<WeChatMessageRow> = Vec::new();
+                let more;
+                match (before, after) {
+                    (Some(before_id), None) => {
+                        let Some((sort_seq, local_id)) = resolve_cursor(before_id)? else {
+                            return Ok((Vec::new(), false));
+                        };
+                        let sql = select_sql(
+                            "(m.sort_seq < ?1 OR (m.sort_seq = ?1 AND m.local_id < ?2))",
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        let mapped = stmt
+                            .query_map(rusqlite::params![sort_seq, local_id, fetch_limit], map_row)?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        more = mapped.len() as i64 > limit as i64;
+                        out.extend(mapped.into_iter().take(limit));
+                    }
+                    (None, Some(after_id)) => {
+                        let Some((sort_seq, local_id)) = resolve_cursor(after_id)? else {
+                            return Ok((Vec::new(), false));
+                        };
+                        let sql = select_sql(
+                            "(m.sort_seq > ?1 OR (m.sort_seq = ?1 AND m.local_id > ?2))",
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        let mapped = stmt
+                            .query_map(rusqlite::params![sort_seq, local_id, fetch_limit], map_row)?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        more = mapped.len() as i64 > limit as i64;
+                        out.extend(mapped.into_iter().take(limit));
+                    }
+                    (None, None) => {
+                        let sql = select_sql("1 = 1");
+                        let mut stmt = conn.prepare(&sql)?;
+                        let mapped = stmt
+                            .query_map(rusqlite::params![fetch_limit], map_row)?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        more = mapped.len() as i64 > limit as i64;
+                        out.extend(mapped.into_iter().take(limit));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(DriverError::InvalidParams(
+                            "before_cursor and after_cursor are mutually exclusive".into(),
+                        ))
                     }
                 }
-                let rows = self.with_conn(shard, |conn| {
-                    let sql = format!(
-                        "SELECT local_id, server_id, COALESCE(talker_id, ''), COALESCE(sender_id, ''),
-                                sender_name, COALESCE(create_time, 0), COALESCE(local_type, 0),
-                                COALESCE(content, ''), COALESCE(status, 'normal'),
-                                refer_msg_id, voice_ms, ext_json
-                         FROM {table} ORDER BY create_time ASC, local_id ASC"
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let mapped = stmt
-                        .query_map([], |r| {
-                            let local_id: i64 = r.get(0)?;
-                            let server_id: Option<String> = r.get(1)?;
-                            let talker_id: String = r.get(2)?;
-                            let native_id = match &server_id {
-                                Some(sid) if !sid.is_empty() => sid.clone(),
-                                _ => format!("{talker_id}:{local_id}"),
+                Ok((out, more))
+            })?;
+            has_more = has_more || more;
+            merged.extend(rows);
+        }
+        merged.sort_by(|a, b| {
+            b.sort_seq
+                .cmp(&a.sort_seq)
+                .then(b.local_id.cmp(&a.local_id))
+        });
+        if merged.len() > limit {
+            merged.truncate(limit);
+            has_more = true;
+        }
+        Ok((merged, has_more))
+    }
+
+    /// Convenience: query messages for one chat (newest-first, bounded).
+    pub fn query_messages(&self, chat_filter: Option<&str>) -> Result<Vec<WeChatMessageRow>, DriverError> {
+        match chat_filter {
+            Some(chat) => Ok(self.query_message_page(chat, 500, None, None)?.0),
+            None => {
+                // All chats across shards: one page per known session table.
+                let mut out = Vec::new();
+                for shard in &self.shard_names {
+                    let tables: Vec<String> = self.with_conn(shard, |conn| msg_tables(conn))?;
+                    for table in tables {
+                        let rows = self.with_conn(shard, |conn| {
+                            let has_name2id = table_exists(conn, "Name2Id")?;
+                            let sender_expr = if has_name2id {
+                                "COALESCE(n.user_name, '')"
+                            } else {
+                                "''"
                             };
-                            Ok(WeChatMessageRow {
-                                native_id,
-                                local_id,
-                                server_id,
-                                talker_id,
-                                sender_id: r.get(3)?,
-                                sender_name: r.get(4)?,
-                                create_time_ms: r.get::<_, i64>(5)? as u64,
-                                local_type: r.get::<_, i64>(6)?,
-                                content: r.get(7)?,
-                                status: r.get(8)?,
-                                refer_msg_id: r.get(9)?,
-                                voice_ms: r.get(10)?,
-                                ext_json: r.get(11)?,
-                            })
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(mapped)
-                })?;
-                out.extend(rows.into_iter().filter(|m| match chat_filter {
-                    Some(chat) => m.talker_id == chat,
-                    None => true,
-                }));
+                            let join = if has_name2id {
+                                "LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id"
+                            } else {
+                                ""
+                            };
+                            let sql = format!(
+                                "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
+                                        COALESCE(m.create_time, 0), m.message_content, {sender_expr}
+                                 FROM {table} m {join} ORDER BY m.sort_seq ASC, m.local_id ASC LIMIT 500"
+                            );
+                            let mut stmt = conn.prepare(&sql)?;
+                            let mapped = stmt
+                                .query_map([], |r| {
+                                    let local_id: i64 = r.get(0)?;
+                                    let server_id: Option<String> = r.get(1)?;
+                                    let native_id = match &server_id {
+                                        Some(sid) if !sid.is_empty() => sid.clone(),
+                                        _ => format!("{table}:{local_id}"),
+                                    };
+                                    Ok(WeChatMessageRow {
+                                        native_id,
+                                        local_id,
+                                        server_id: server_id.filter(|s| !s.is_empty()),
+                                        talker_id: table.clone(),
+                                        sender_id: r.get(6)?,
+                                        create_time_ms: normalize_ts_ms(r.get::<_, i64>(4)?),
+                                        local_type: r.get(2)?,
+                                        sort_seq: r.get(3)?,
+                                        content: content_string(&r.get::<_, SqlValue>(5)?),
+                                    })
+                                })?
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok(mapped)
+                        })?;
+                        out.extend(rows);
+                    }
+                }
+                Ok(out)
             }
         }
-        out.sort_by(|a, b| a.create_time_ms.cmp(&b.create_time_ms).then(a.native_id.cmp(&b.native_id)));
-        Ok(out)
     }
 
     // -- canonical conversions --------------------------------------------
@@ -598,15 +999,6 @@ impl WeChatDriver {
         }
     }
 
-    fn status(raw: &str) -> MessageStatus {
-        match raw {
-            "edited" => MessageStatus::Edited,
-            "recalled" => MessageStatus::Recalled,
-            "deleted" => MessageStatus::Deleted,
-            _ => MessageStatus::Normal,
-        }
-    }
-
     fn conversation_urn(username: &str) -> Urn {
         Urn::new(&format!("op://{SOURCE_ID}/conversation/{username}"))
             .expect("username must be a valid URN segment")
@@ -618,36 +1010,26 @@ impl WeChatDriver {
     }
 
     pub fn to_conversation(&self, s: &SessionRow) -> Conversation {
-        let title = s
-            .remark
-            .clone()
-            .filter(|x| !x.is_empty())
-            .or_else(|| s.nick_name.clone().filter(|x| !x.is_empty()))
-            .unwrap_or_else(|| s.username.clone());
         let mut ext: ExtBag = ExtBag::new();
         let mut ns = JsonObject::new();
-        ns.insert("session_type".into(), json!(s.session_type));
-        if let Some(alias) = &s.alias {
-            ns.insert("alias".into(), json!(alias));
-        }
-        if let Some(nick) = &s.nick_name {
-            ns.insert("nick_name".into(), json!(nick));
-        }
-        if let Some(remark) = &s.remark {
-            ns.insert("remark".into(), json!(remark));
+        ns.insert("session_type".into(), json!(s.kind));
+        ns.insert("type".into(), json!(s.type_));
+        ns.insert("sort_timestamp".into(), json!(s.sort_timestamp_ms));
+        if let Some(last_sender) = &s.last_sender_display_name {
+            ns.insert("last_sender_display_name".into(), json!(last_sender));
         }
         ext.insert(SOURCE_ID.to_string(), ns);
         Conversation {
             urn: Self::conversation_urn(&s.username),
             source_id: SOURCE_ID.to_string(),
             native_id: s.username.clone(),
-            title,
-            kind: Self::conversation_kind(&s.session_type),
-            updated_at_ms: s.last_timestamp_ms,
+            title: s.title.clone(),
+            kind: Self::conversation_kind(&s.kind),
+            updated_at_ms: s.last_timestamp_ms.max(s.sort_timestamp_ms),
             unread_count: s.unread_cnt,
-            muted: s.is_muted,
-            pinned: s.is_pinned,
-            last_message_preview: s.last_msg_preview.clone(),
+            muted: false,
+            pinned: false,
+            last_message_preview: Some(s.summary.clone()),
             capabilities: ConversationCapabilities {
                 can_read: true,
                 // WeChat is a read-only source: the GUI write driver is reserved.
@@ -663,36 +1045,34 @@ impl WeChatDriver {
         let mut ns = JsonObject::new();
         ns.insert("local_type".into(), json!(row.local_type));
         ns.insert("local_id".into(), json!(row.local_id));
+        ns.insert("sort_seq".into(), json!(row.sort_seq));
         if let Some(server_id) = &row.server_id {
             ns.insert("server_id".into(), json!(server_id));
-        }
-        if let Some(voice_ms) = row.voice_ms {
-            ns.insert("voice_ms".into(), json!(voice_ms));
-        }
-        if let Some(refer) = &row.refer_msg_id {
-            ns.insert("refer_msg".into(), json!(refer));
-        }
-        if let Some(ext_json) = &row.ext_json {
-            if let Ok(v) = serde_json::from_str::<Value>(ext_json) {
-                ns.insert("ext".into(), v);
-            }
         }
         ext.insert(SOURCE_ID.to_string(), ns);
 
         let contact = contacts.get(&row.sender_id);
-        let sender_name = row
-            .sender_name
-            .clone()
-            .or_else(|| {
-                contact.and_then(|c| c.remark.clone().or_else(|| c.nick_name.clone()))
+        let sender_name = contact
+            .and_then(|c| {
+                c.remark
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| c.nick_name.clone().filter(|s| !s.is_empty()))
+                    .or_else(|| c.alias.clone().filter(|s| !s.is_empty()))
             })
-            .unwrap_or_else(|| row.sender_id.clone());
+            .unwrap_or_else(|| {
+                if row.sender_id.is_empty() {
+                    row.talker_id.clone()
+                } else {
+                    row.sender_id.clone()
+                }
+            });
         let sender = ActorRef {
             id: row.sender_id.clone(),
             name: sender_name,
             alias: contact.and_then(|c| c.alias.clone()),
             avatar_ref: None,
-            is_bot: contact.map(|c| c.is_bot),
+            is_bot: None,
             ext: None,
         };
         let is_mine = self
@@ -701,12 +1081,6 @@ impl WeChatDriver {
             .as_deref()
             .map(|me| me == row.sender_id)
             .unwrap_or(false);
-        let reply_to_urn = row
-            .refer_msg_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|id| Urn::new(&format!("op://{SOURCE_ID}/message/{id}")).ok())
-            .into();
         Message {
             urn: Self::message_urn(&row.native_id),
             conversation_urn: Self::conversation_urn(&row.talker_id),
@@ -717,20 +1091,12 @@ impl WeChatDriver {
             timestamp_ms: row.create_time_ms,
             content_type: content_type_for_local_type(row.local_type),
             text: row.content.clone(),
-            reply_to_urn,
+            reply_to_urn: None.into(),
             thread_urn: None.into(),
             attachments: None,
-            status: Self::status(&row.status),
+            status: MessageStatus::Normal,
             ext: Some(ext),
         }
-    }
-
-    fn contact_map(&self) -> HashMap<String, ContactRow> {
-        self.contacts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.username.clone(), c))
-            .collect()
     }
 
     // -- RPC handlers ------------------------------------------------------
@@ -744,26 +1110,20 @@ impl WeChatDriver {
             .unwrap_or(50)
             .clamp(1, 500) as usize;
         let cursor = params.get("cursor").and_then(|v| v.as_str());
-        let contacts = self.contact_map();
         let mut sessions = self.sessions()?;
         if let Some(q) = &query {
             sessions.retain(|s| {
-                let title = s
-                    .remark
-                    .as_deref()
-                    .or(s.nick_name.as_deref())
-                    .unwrap_or(&s.username)
-                    .to_lowercase();
-                title.contains(q) || s.username.to_lowercase().contains(q)
+                s.title.to_lowercase().contains(q)
+                    || s.username.to_lowercase().contains(q)
+                    || s.summary.to_lowercase().contains(q)
             });
         }
         if let Some(k) = kind {
-            sessions.retain(|s| s.session_type == k);
+            sessions.retain(|s| s.kind == k);
         }
         sessions.sort_by(|a, b| {
-            b.is_pinned
-                .cmp(&a.is_pinned)
-                .then(b.last_timestamp_ms.cmp(&a.last_timestamp_ms))
+            b.sort_timestamp_ms
+                .cmp(&a.sort_timestamp_ms)
                 .then(a.username.cmp(&b.username))
         });
         let start = match cursor {
@@ -777,7 +1137,7 @@ impl WeChatDriver {
         let end = (start + limit).min(sessions.len());
         let page: Vec<Conversation> = sessions[start..end]
             .iter()
-            .map(|s| self.to_conversation_with_contacts(s, &contacts))
+            .map(|s| self.to_conversation(s))
             .collect();
         let has_more = end < sessions.len();
         let next_cursor = if has_more {
@@ -786,14 +1146,6 @@ impl WeChatDriver {
             None
         };
         Ok(json!({ "items": page, "next_cursor": next_cursor, "has_more": has_more }))
-    }
-
-    fn to_conversation_with_contacts(
-        &self,
-        s: &SessionRow,
-        _contacts: &HashMap<String, ContactRow>,
-    ) -> Conversation {
-        self.to_conversation(s)
     }
 
     pub fn list_messages(&self, params: &Value) -> Result<Value, DriverError> {
@@ -810,45 +1162,15 @@ impl WeChatDriver {
             .clamp(1, 500) as usize;
         let before = params.get("before_cursor").and_then(|v| v.as_str());
         let after = params.get("after_cursor").and_then(|v| v.as_str());
+        if before.is_some() && after.is_some() {
+            return Err(DriverError::InvalidParams(
+                "read.messages.list: before_cursor and after_cursor are mutually exclusive".into(),
+            ));
+        }
         let contacts = self.contact_map();
-        let rows = self.query_messages(Some(&conversation_id))?;
-        let mut filtered: Vec<WeChatMessageRow> = rows;
-        if let Some(after_id) = after {
-            let pos = filtered.iter().position(|m| m.native_id == after_id);
-            filtered = match pos {
-                Some(i) => filtered[i + 1..].to_vec(),
-                None => filtered,
-            };
-        }
-        if let Some(before_id) = before {
-            let pos = filtered.iter().position(|m| m.native_id == before_id);
-            filtered = match pos {
-                Some(i) => filtered[..i].to_vec(),
-                None => filtered,
-            };
-            let end = filtered.len();
-            let start = end.saturating_sub(limit);
-            let page: Vec<Message> = filtered[start..end]
-                .iter()
-                .rev()
-                .map(|m| self.to_message(m, &contacts))
-                .collect();
-            let has_more = start > 0;
-            let next_cursor = if has_more {
-                page.last().map(|m| m.native_id.clone())
-            } else {
-                None
-            };
-            return Ok(json!({ "items": page, "next_cursor": next_cursor, "has_more": has_more }));
-        }
-        let end = limit.min(filtered.len());
-        let page: Vec<Message> = filtered[..end]
-            .iter()
-            .rev()
-            .map(|m| self.to_message(m, &contacts))
-            .collect();
-        let has_more = end < filtered.len();
-        let next_cursor = if has_more {
+        let (rows, has_more) = self.query_message_page(&conversation_id, limit, before, after)?;
+        let page: Vec<Message> = rows.iter().map(|m| self.to_message(m, &contacts)).collect();
+        let next_cursor = if has_more || (after.is_some() && !page.is_empty()) {
             page.last().map(|m| m.native_id.clone())
         } else {
             None
@@ -868,13 +1190,57 @@ impl WeChatDriver {
             .and_then(|v| v.as_str())
             .map(|s| extract_native(s, "message/"))
             .ok_or_else(|| DriverError::InvalidParams("message_id is required".into()))?;
+        let table = msg_table_for(&conversation_id);
         let contacts = self.contact_map();
-        let rows = self.query_messages(Some(&conversation_id))?;
-        let row = rows
-            .iter()
-            .find(|m| m.native_id == message_id)
-            .ok_or_else(|| DriverError::NotFound(format!("message {message_id} not found")))?;
-        Ok(json!({ "message": self.to_message(row, &contacts) }))
+        for shard in &self.shard_names {
+            if self.mirror(shard).is_none() {
+                continue;
+            }
+            let row = self.with_conn(shard, |conn| {
+                let tables = msg_tables(conn)?;
+                if !tables.iter().any(|t| t == &table) {
+                    return Ok(None);
+                }
+                let has_name2id = table_exists(conn, "Name2Id")?;
+                let sender_expr = if has_name2id { "COALESCE(n.user_name, '')" } else { "''" };
+                let join = if has_name2id {
+                    "LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
+                            COALESCE(m.create_time, 0), m.message_content, {sender_expr}
+                     FROM {table} m {join}
+                     WHERE CAST(m.server_id AS TEXT) = ?1 OR (?1 LIKE '%:' || CAST(m.local_id AS TEXT))
+                     LIMIT 1"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query([message_id.clone()])?;
+                let Some(r) = rows.next()? else { return Ok(None) };
+                let local_id: i64 = r.get(0)?;
+                let server_id: Option<String> = r.get(1)?;
+                let native_id = match &server_id {
+                    Some(sid) if !sid.is_empty() => sid.clone(),
+                    _ => format!("{conversation_id}:{local_id}"),
+                };
+                Ok(Some(WeChatMessageRow {
+                    native_id,
+                    local_id,
+                    server_id: server_id.filter(|s| !s.is_empty()),
+                    talker_id: conversation_id.clone(),
+                    sender_id: r.get(6)?,
+                    create_time_ms: normalize_ts_ms(r.get::<_, i64>(4)?),
+                    local_type: r.get(2)?,
+                    sort_seq: r.get(3)?,
+                    content: content_string(&r.get::<_, SqlValue>(5)?),
+                }))
+            })?;
+            if let Some(row) = row {
+                return Ok(json!({ "message": self.to_message(&row, &contacts) }));
+            }
+        }
+        Err(DriverError::NotFound(format!("message {message_id} not found")))
     }
 
     pub fn search_actors(&self, params: &Value) -> Result<Value, DriverError> {
@@ -907,6 +1273,7 @@ impl WeChatDriver {
                     .clone()
                     .filter(|x| !x.is_empty())
                     .or_else(|| c.nick_name.clone().filter(|x| !x.is_empty()))
+                    .or_else(|| c.alias.clone().filter(|x| !x.is_empty()))
                     .unwrap_or_else(|| c.username.clone());
                 let mut ext = ExtBag::new();
                 let mut ns = JsonObject::new();
@@ -914,13 +1281,16 @@ impl WeChatDriver {
                 if let Some(nick) = &c.nick_name {
                     ns.insert("nick_name".into(), json!(nick));
                 }
+                if let Some(remark) = &c.remark {
+                    ns.insert("remark".into(), json!(remark));
+                }
                 ext.insert(SOURCE_ID.to_string(), ns);
                 ActorRef {
                     id: c.username.clone(),
                     name,
                     alias: c.alias.clone(),
                     avatar_ref: None,
-                    is_bot: Some(c.is_bot),
+                    is_bot: None,
                     ext: Some(ext),
                 }
             })
@@ -931,36 +1301,167 @@ impl WeChatDriver {
 
     // -- polling / events --------------------------------------------------
 
+    /// Poll newly committed messages using the per-shard high-water mark
+    /// `(max_sort_seq, max_local_id)`: only rows strictly past the watermark
+    /// are read from SQL (`sort_seq > ? OR (sort_seq = ? AND local_id > ?)`).
     pub fn poll_new_messages(&mut self) -> Result<Vec<ContextEvent>, DriverError> {
         if !self.refresh_all()? {
             return Ok(Vec::new());
         }
         let contacts = self.contact_map();
-        let rows = self.query_messages(None)?;
         let mut events = Vec::new();
-        for row in &rows {
-            if self.seen_messages.contains(&row.native_id) {
-                continue;
+        let shard_names = self.shard_names.clone();
+        for shard in shard_names {
+            let wm_before = self.watermarks.get(&shard).copied().unwrap_or_default();
+            let rows: Vec<(String, WeChatMessageRow)> = self.with_conn(&shard, |conn| {
+                let tables = msg_tables(conn)?;
+                let mut out = Vec::new();
+                for table in tables {
+                    let has_name2id = table_exists(conn, "Name2Id")?;
+                    let sender_expr = if has_name2id {
+                        "COALESCE(n.user_name, '')"
+                    } else {
+                        "''"
+                    };
+                    let join = if has_name2id {
+                        "LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id"
+                    } else {
+                        ""
+                    };
+                    // Watermark is per shard; query rows past it. When the
+                    // table has no rows at baseline yet, use the shard-level
+                    // watermark (0/0) so the first commit is picked up.
+                    let (sort_seq, local_id) = if wm_before.has_rows {
+                        (wm_before.max_sort_seq, wm_before.max_local_id)
+                    } else {
+                        (0, 0)
+                    };
+                    let sql = format!(
+                        "SELECT m.local_id, m.server_id, m.local_type, COALESCE(m.sort_seq, 0),
+                                COALESCE(m.create_time, 0), m.message_content, {sender_expr}
+                         FROM {table} m {join}
+                         WHERE m.sort_seq > ?1 OR (m.sort_seq = ?1 AND m.local_id > ?2)
+                         ORDER BY m.sort_seq ASC, m.local_id ASC LIMIT 500"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mapped = stmt
+                        .query_map(rusqlite::params![sort_seq, local_id], |r| {
+                            let local_id: i64 = r.get(0)?;
+                            let server_id: Option<String> = r.get(1)?;
+                            let native_id = match &server_id {
+                                Some(sid) if !sid.is_empty() => sid.clone(),
+                                _ => format!("{table}:{local_id}"),
+                            };
+                            Ok((
+                                table.clone(),
+                                WeChatMessageRow {
+                                    native_id,
+                                    local_id,
+                                    server_id: server_id.filter(|s| !s.is_empty()),
+                                    talker_id: table.clone(),
+                                    sender_id: r.get(6)?,
+                                    create_time_ms: normalize_ts_ms(r.get::<_, i64>(4)?),
+                                    local_type: r.get(2)?,
+                                    sort_seq: r.get(3)?,
+                                    content: content_string(&r.get::<_, SqlValue>(5)?),
+                                },
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.extend(mapped);
+                }
+                Ok(out)
+            })?;
+            let mut wm = wm_before;
+            for (_table, row) in &rows {
+                // Resolve the real talker (username) from the table name via
+                // the session list when possible; the Msg table only names
+                // itself. We look it up lazily below.
+                if !wm.has_rows
+                    || row.sort_seq > wm.max_sort_seq
+                    || (row.sort_seq == wm.max_sort_seq && row.local_id > wm.max_local_id)
+                {
+                    wm.max_sort_seq = wm.max_sort_seq.max(row.sort_seq);
+                    wm.max_local_id = wm.max_local_id.max(row.local_id);
+                    wm.has_rows = true;
+                }
             }
-            let message = self.to_message(row, &contacts);
-            let payload = match serde_json::to_value(&message) {
-                Ok(Value::Object(obj)) => obj,
-                _ => continue,
-            };
-            let event = ContextEvent {
-                seq: 0,
-                event_id: format!("{SOURCE_ID}:message.created:{}", row.native_id),
-                source_id: SOURCE_ID.to_string(),
-                driver_id: DRIVER_ID.to_string(),
-                event_type: ContextEventType::MessageCreated,
-                timestamp_ms: row.create_time_ms,
-                payload,
-            };
-            events.push(event);
-            self.seen_messages.insert(row.native_id.clone());
+            if !rows.is_empty() {
+                // Map md5 table name → username from the session table so the
+                // emitted message has a proper conversation_urn.
+                let table_to_username = self.table_to_username();
+                for (table, row) in &rows {
+                    let mut row = row.clone();
+                    if let Some(username) = table_to_username.get(table) {
+                        row.talker_id = username.clone();
+                        if row.native_id.starts_with(&format!("{table}:")) {
+                            row.native_id = format!("{username}:{}", row.local_id);
+                        }
+                    }
+                    if self.seen_messages.contains(&row.native_id) {
+                        continue;
+                    }
+                    let message = self.to_message(&row, &contacts);
+                    let payload = match serde_json::to_value(&message) {
+                        Ok(Value::Object(obj)) => obj,
+                        _ => continue,
+                    };
+                    events.push(ContextEvent {
+                        seq: 0,
+                        event_id: format!("{SOURCE_ID}:message.created:{}", row.native_id),
+                        source_id: SOURCE_ID.to_string(),
+                        driver_id: DRIVER_ID.to_string(),
+                        event_type: ContextEventType::MessageCreated,
+                        timestamp_ms: row.create_time_ms,
+                        payload,
+                    });
+                    self.seen_messages.insert(row.native_id.clone());
+                }
+            }
+            self.watermarks.insert(shard, wm);
         }
         Ok(events)
     }
+
+    fn table_to_username(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if let Ok(sessions) = self.sessions() {
+            for s in sessions {
+                map.insert(msg_table_for(&s.username), s.username);
+            }
+        }
+        map
+    }
+}
+
+/// `Msg_%` table names in a shard db.
+fn msg_tables(conn: &Connection) -> Result<Vec<String>, DriverError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, DriverError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Parse a `native_id` cursor into `(local_id, server_id)`:
+/// `{username}:{local_id}` or a plain server id.
+fn parse_cursor(cursor: &str, username: &str) -> (Option<i64>, Option<String>) {
+    if let Some(local) = cursor.strip_prefix(&format!("{username}:")) {
+        if let Ok(id) = local.parse::<i64>() {
+            return (Some(id), None);
+        }
+    }
+    (None, Some(cursor.to_string()))
 }
 
 fn extract_native(raw: &str, marker: &str) -> String {
@@ -1013,71 +1514,179 @@ mod tests {
     }
 
     #[test]
+    fn kind_and_timestamp_normalization() {
+        assert_eq!(session_kind("123@chatroom", 0), "group");
+        assert_eq!(session_kind("wxid_bob", 2), "group");
+        assert_eq!(session_kind("gh_abc", 0), "channel");
+        assert_eq!(session_kind("wxid_bob", 0), "dm");
+        assert_eq!(normalize_ts_ms(1_735_000_005), 1_735_000_005_000);
+        assert_eq!(normalize_ts_ms(1_735_000_005_000), 1_735_000_005_000);
+        assert_eq!(normalize_ts_ms(0), 0);
+    }
+
+    #[test]
     fn queries_emit_canonical_wechat_conversations_and_messages() {
         let fx = fixture_account("queries");
-        let cfg = DriverConfig {
-            source_dir: Some(fx.account_dir.display().to_string()),
-            keys_path: Some(fx.keys_path.display().to_string()),
-            poll_interval_ms: Some(50),
-            my_user_id: Some("wxid_me".into()),
-        };
-        let driver = WeChatDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let driver = WeChatDriver::open(fx.config(), fx.workspace.clone()).unwrap();
         let convs = driver.list_conversations(&json!({})).unwrap();
         let items = convs["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2, "two sessions: {items:?}");
-        let pinned = &items[0];
-        assert_eq!(pinned["native_id"], "wxid_grp");
-        assert_eq!(pinned["source_id"], "wechat");
-        assert_eq!(pinned["urn"], "op://wechat/conversation/wxid_grp");
-        assert_eq!(pinned["kind"], "group");
-        assert_eq!(pinned["capabilities"]["can_read"], true);
-        assert_eq!(pinned["capabilities"]["can_write"], false);
-        assert_eq!(pinned["capabilities"]["write_mode"], "none");
-        assert_eq!(pinned["ext"]["wechat"]["session_type"], "group");
+        assert_eq!(items.len(), 3, "three sessions: {items:?}");
+        // sort_timestamp DESC: wxid_grp (1735000005), 123@chatroom (..02), wxid_bob (..01).
+        let first = &items[0];
+        assert_eq!(first["native_id"], "wxid_grp");
+        assert_eq!(first["source_id"], "wechat");
+        assert_eq!(first["urn"], "op://wechat/conversation/wxid_grp");
+        assert_eq!(first["kind"], "group");
+        assert_eq!(first["capabilities"]["can_read"], true);
+        assert_eq!(first["capabilities"]["can_write"], false);
+        assert_eq!(first["capabilities"]["write_mode"], "none");
+        // Title enriched from contact chain: group has no contact → username.
+        assert_eq!(first["title"], "wxid_grp");
+        assert_eq!(first["ext"]["wechat"]["session_type"], "group");
+        let room = &items[1];
+        assert_eq!(room["native_id"], "123@chatroom");
+        assert_eq!(room["kind"], "group", "@chatroom username is a group");
+        assert_eq!(room["title"], "Room Remark", "remark wins over nick_name");
+        let bob = &items[2];
+        assert_eq!(bob["native_id"], "wxid_bob");
+        assert_eq!(bob["title"], "Bobby", "remark wins over nick_name");
+        assert_eq!(bob["kind"], "dm");
+        assert_eq!(bob["ext"]["wechat"]["session_type"], "dm");
 
         let msgs = driver
             .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 10}))
             .unwrap();
         let m = msgs["items"].as_array().unwrap();
-        assert_eq!(m.len(), 3);
+        assert_eq!(m.len(), 5, "five messages: {msgs}");
+        // Newest first: srv-1005.
         let newest = &m[0];
+        assert_eq!(newest["native_id"], "srv-1005");
         assert_eq!(newest["source_id"], "wechat");
+        assert!(newest["urn"].as_str().unwrap().starts_with("op://wechat/message/"));
         assert_eq!(newest["conversation_urn"], "op://wechat/conversation/wxid_grp");
         assert_eq!(newest["content_type"], "text");
-        assert_eq!(newest["text"], "hello group");
-        assert_eq!(newest["is_mine"], true, "sender wxid_me == my_user_id");
+        assert_eq!(newest["text"], "fifth newest");
         assert_eq!(newest["ext"]["wechat"]["local_type"], 1);
-        let voice = m.iter().find(|x| x["content_type"] == "audio").unwrap();
-        assert_eq!(voice["ext"]["wechat"]["voice_ms"], 3200);
-        // sender_name is NULL in the row -> contact remark "Bobby" is used.
+        assert_eq!(newest["ext"]["wechat"]["local_id"], 5);
+        assert_eq!(newest["ext"]["wechat"]["sort_seq"], 500);
+        // srv-1001 is the oldest → last.
+        let oldest = &m[4];
+        assert_eq!(oldest["native_id"], "srv-1001");
+        assert_eq!(oldest["text"], "hello");
+        assert_eq!(oldest["sender"]["id"], "wxid_alice");
+        // srv-1003 is mine (Name2Id 3 = wxid_me == my_user_id).
+        let mine = m.iter().find(|x| x["native_id"] == "srv-1003").unwrap();
+        assert_eq!(mine["is_mine"], true);
+        assert_eq!(mine["sender"]["id"], "wxid_me");
+        // srv-1002: sender resolved via Name2Id to wxid_bob.
+        let voice = m.iter().find(|x| x["native_id"] == "srv-1002").unwrap();
+        assert_eq!(voice["sender"]["id"], "wxid_bob");
         assert_eq!(voice["sender"]["name"], "Bobby");
-        assert_eq!(voice["reply_to_urn"], "op://wechat/message/srv-1001");
-        let oldest = m.iter().find(|x| x["native_id"] == "srv-1001").unwrap();
-        assert_eq!(oldest["sender"]["name"], "Alice");
+        assert_eq!(voice["content_type"], "audio");
+        assert_eq!(voice["ext"]["wechat"]["local_type"], 34);
 
+        // get_message by server id.
         let one = driver
             .get_message(&json!({"conversation_id": "wxid_grp", "message_id": "srv-1002"}))
             .unwrap();
         assert_eq!(one["message"]["native_id"], "srv-1002");
 
+        // Actors search: remark/nick matches.
         let actors = driver.search_actors(&json!({"query": "alice"})).unwrap();
         let a = actors["items"].as_array().unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0]["id"], "wxid_alice");
+        assert_eq!(a[0]["name"], "Alice");
     }
 
     #[test]
-    fn multi_account_resolution_falls_back_with_hint_when_newest_lacks_keys() {
-        // Build two account dirs under a shared root: an older one with keys,
-        // and a newer one without. resolve_account must pick the older one and
-        // surface a hint.
-        let root = std::env::temp_dir().join(format!("wxsfx-multi-{}", std::process::id()));
+    fn list_messages_newest_first_before_and_after_cursors_and_mutual_exclusion() {
+        let fx = fixture_account("paging");
+        let driver = WeChatDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        // wxid_grp has 5 messages (srv-1001..srv-1005, ascending sort_seq).
+        let first = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 2}))
+            .unwrap();
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "limit=2: {first}");
+        assert_eq!(items[0]["native_id"], "srv-1005", "newest first");
+        assert_eq!(items[1]["native_id"], "srv-1004");
+        assert_eq!(first["has_more"], true);
+        let cursor = first["next_cursor"].as_str().unwrap().to_string();
+        assert_eq!(cursor, "srv-1004");
+
+        // before_cursor -> next 2 older (srv-1003, srv-1002), newest-first.
+        let second = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 2, "before_cursor": cursor}))
+            .unwrap();
+        let items = second["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "before_cursor: {second}");
+        assert_eq!(items[0]["native_id"], "srv-1003");
+        assert_eq!(items[1]["native_id"], "srv-1002");
+        assert_eq!(second["has_more"], true);
+        let cursor2 = second["next_cursor"].as_str().unwrap().to_string();
+
+        // Third page: 1 message, no more.
+        let third = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 2, "before_cursor": cursor2}))
+            .unwrap();
+        let items = third["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["native_id"], "srv-1001");
+        assert_eq!(third["has_more"], false);
+
+        // after_cursor from srv-1002 returns the 2 newer (srv-1005, srv-1004).
+        let after = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 2, "after_cursor": "srv-1002"}))
+            .unwrap();
+        let items = after["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["native_id"], "srv-1005");
+        assert_eq!(items[1]["native_id"], "srv-1004");
+        // Unknown after cursor -> empty (never the entire chat).
+        let unknown = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 2, "after_cursor": "nope"}))
+            .unwrap();
+        assert_eq!(unknown["items"].as_array().unwrap().len(), 0);
+        assert_eq!(unknown["has_more"], false);
+
+        // Both cursors -> -32602 invalid params.
+        let err = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "before_cursor": "srv-1003", "after_cursor": "srv-1002"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::InvalidParams(_)));
+        assert_eq!(err.rpc_code(), -32602);
+    }
+
+    #[test]
+    fn name2id_sender_resolution_and_fallback() {
+        let fx = fixture_account("name2id");
+        let driver = WeChatDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        // message_0.db has Name2Id: 1 -> wxid_alice, 2 -> wxid_bob, 3 -> wxid_me.
+        let msgs = driver
+            .list_messages(&json!({"conversation_id": "wxid_grp", "limit": 10}))
+            .unwrap();
+        let items = msgs["items"].as_array().unwrap();
+        let by_id = |id: &str| items.iter().find(|m| m["native_id"] == id).unwrap();
+        assert_eq!(by_id("srv-1001")["sender"]["id"], "wxid_alice");
+        assert_eq!(by_id("srv-1001")["sender"]["name"], "Alice");
+        assert_eq!(by_id("srv-1002")["sender"]["id"], "wxid_bob");
+        assert_eq!(by_id("srv-1002")["sender"]["name"], "Bobby");
+        assert_eq!(by_id("srv-1003")["sender"]["id"], "wxid_me");
+        assert_eq!(by_id("srv-1003")["is_mine"], true);
+    }
+
+    #[test]
+    fn multi_account_resolution_skips_newer_account_with_wrong_key() {
+        // Two encrypted account dirs under a shared root, encrypted under
+        // DIFFERENT keys. The newer account's key is unknown; keys.json only
+        // has the older account's key. resolve_account must page-1 verify and
+        // pick the older account with a hint.
+        let root = std::env::temp_dir().join(format!("wxsfx-multi-{}-{}", std::process::id(), now_ms()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let fx_old = crate::test_support::fixture_account("multi-old");
-        let fx_new = crate::test_support::fixture_account("multi-new");
-        // Copy the account dirs under `root`: "older" keeps keys; "newer"
-        // gets a rewritten keys.json lacking the session.db key.
+        let fx_new = crate::test_support::fixture_account_with_key("multi-new", crate::test_support::test_key(99));
         let copy_dir = |src: &Path, dst: &Path| {
             std::fs::create_dir_all(dst).unwrap();
             for sub in ["db_storage/session", "db_storage/contact", "db_storage/message"] {
@@ -1092,14 +1701,7 @@ mod tests {
         let new_dir = root.join("account-new");
         copy_dir(&fx_old.account_dir, &old_dir);
         copy_dir(&fx_new.account_dir, &new_dir);
-        // Keys at root/keys.json only cover `contact.db`/`message_0.db` but NOT session.db?
-        // Actually keys_match_account returns true if session.db key exists or any shard key
-        // exists; make the keys cover the old account only by making the new one hold a
-        // different shard? Simpler: point root keys at the old fixture's keys (which
-        // include session.db) -> both dirs would match by name. Instead simulate the
-        // "newer lacks keys" by checking the hint path directly: remove keys for the new
-        // dir by making root/keys.json empty of matching names is not possible since names
-        // coincide. So we assert the fallback ordering and hint=None when keys match.
+        // keys.json only covers the OLD account's key.
         std::fs::write(root.join("keys.json"), std::fs::read(&fx_old.keys_path).unwrap()).unwrap();
         // Make the "new" dir newer than the "old" dir.
         let newer = SystemTime::now() + std::time::Duration::from_secs(5);
@@ -1108,14 +1710,19 @@ mod tests {
             .open(new_dir.join("db_storage/session/session.db"))
             .map(|f| f.set_modified(newer));
         std::env::set_var("IM_SHADOW_WECHAT_ROOT", &root);
-        let cfg = DriverConfig::default();
+        // The default keys lookup is ~/.im-shadow/wechat/keys.json (which may
+        // exist on a dev machine); point explicitly at the fixture root keys.
+        let cfg = DriverConfig {
+            keys_path: Some(root.join("keys.json").display().to_string()),
+            ..Default::default()
+        };
         let res = resolve_account(&cfg);
         std::env::remove_var("IM_SHADOW_WECHAT_ROOT");
-        let res = res.expect("resolve_account should succeed with keys present");
-        // Newest account wins when keys match.
-        assert_eq!(res.account_dir, new_dir);
-        assert!(res.hint.is_none());
-        // Hint path: keys file missing entirely -> AuthRequired with actionable message.
+        let res = res.expect("resolve_account should fall back to the old account");
+        assert_eq!(res.account_dir, old_dir, "newer account's key is unknown -> skip it");
+        assert!(res.hint.is_some(), "hint must explain the fallback");
+        assert!(res.hint.as_deref().unwrap().contains("no matching key"));
+        // Missing keys -> AuthRequired with actionable message.
         let missing_keys = DriverConfig {
             source_dir: Some(fx_old.account_dir.display().to_string()),
             keys_path: Some(root.join("does-not-exist.json").display().to_string()),
@@ -1124,29 +1731,23 @@ mod tests {
         let err = resolve_account(&missing_keys).unwrap_err();
         assert!(matches!(err, DriverError::AuthRequired(_)));
         let _ = std::fs::remove_dir_all(&root);
-        let _ = fx_old;
-        let _ = fx_new;
     }
 
     #[test]
     fn poller_emits_message_created_after_baseline() {
         let fx = fixture_account("poll");
-        let cfg = DriverConfig {
-            source_dir: Some(fx.account_dir.display().to_string()),
-            keys_path: Some(fx.keys_path.display().to_string()),
-            poll_interval_ms: Some(50),
-            my_user_id: Some("wxid_me".into()),
-        };
-        let mut driver = WeChatDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let mut driver = WeChatDriver::open(fx.config(), fx.workspace.clone()).unwrap();
         assert!(driver.poll_new_messages().unwrap().is_empty());
         fx.append_message(&driver, "srv-new", "wxid_grp", "wxid_bob", 1735000900000, 1, "hello wechat poll");
         let events = driver.poll_new_messages().unwrap();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 1, "one new message event: {:?}", events.iter().map(|e| &e.event_id).collect::<Vec<_>>());
         let e = &events[0];
         assert_eq!(e.event_type, ContextEventType::MessageCreated);
         assert_eq!(e.source_id, "wechat");
         assert_eq!(e.driver_id, "im-shadow-wechat-read");
         assert_eq!(e.payload.get("native_id").and_then(|v| v.as_str()), Some("srv-new"));
+        assert_eq!(e.payload.get("conversation_urn").and_then(|v| v.as_str()), Some("op://wechat/conversation/wxid_grp"));
+        // Second poll: no duplicate.
         assert!(driver.poll_new_messages().unwrap().is_empty());
     }
 }

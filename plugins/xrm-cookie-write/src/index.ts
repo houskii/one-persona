@@ -28,7 +28,7 @@ export function createCookieWriteHandlers(options: CookieWriteOptions = {}): Std
     listActions: () => runtime.listActions(),
     previewAction: (name, args) => runtime.previewAction(name, args),
     executeAction: (params) => runtime.executeAction(params),
-    health: () => runtime.health() as never,
+    health: () => runtime.health(),
   };
 }
 

@@ -123,28 +123,38 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
     let keys_path = root.join("keys.json");
     let hex_key = hex::encode(key);
 
-    // im.db: chats
+    // im.db: real `chats` schema (id, type_, name, last_message_id,
+    // last_message_position, update_time, chatter_id, description, owner_id,
+    // chatter_count, user_count, is_archived, is_deleted, is_shortcut,
+    // create_time, tenant_id).
     let im_plain = plain_dir.join("im.db");
-    let im_bytes = build_plain_db(
+    build_plain_db(
         &im_plain,
         16,
         "CREATE TABLE chats (
-            chat_id TEXT PRIMARY KEY,
-            chat_name TEXT,
-            chat_type TEXT,
-            last_msg_time_ms INTEGER,
-            unread_count INTEGER,
-            muted INTEGER,
-            pinned INTEGER,
-            last_msg_preview TEXT,
-            avatar_key TEXT,
-            is_external INTEGER,
-            thread_mode TEXT
+            id TEXT PRIMARY KEY,
+            type_ INTEGER,
+            name TEXT,
+            last_message_id TEXT,
+            last_message_position INTEGER,
+            update_time INTEGER,
+            chatter_id TEXT,
+            description TEXT,
+            owner_id TEXT,
+            chatter_count INTEGER,
+            user_count INTEGER,
+            is_archived INTEGER DEFAULT 0,
+            is_deleted INTEGER DEFAULT 0,
+            is_shortcut INTEGER DEFAULT 0,
+            create_time INTEGER,
+            tenant_id TEXT
         );",
-        "INSERT INTO chats VALUES
-            ('c-pin', 'Pinned Group', 'group', 1735000005000, 2, 0, 1, 'latest preview', 'av-key', 1, 'threaded');
-         INSERT INTO chats VALUES
-            ('c-dm', 'Bob', 'dm', 1735000001000, 0, 1, 0, 'hi bob', 'av-bob', 0, NULL);",
+        "INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
+            VALUES ('c-pin', 2, 'Pinned Group', 1735000005, 'u-bob', 'latest preview', 1, 0, 1734000000);
+         INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
+            VALUES ('c-dm', 1, '', 1735000001, 'u-bob', 'hi bob', 0, 0, 1734000000);
+         INSERT INTO chats (id, type_, name, update_time, chatter_id, is_deleted)
+            VALUES ('c-deleted', 1, 'Deleted Chat', 1735000009, 'u-bob', 1);",
     );
     write_encrypted(
         CipherProfile::Xrm,
@@ -154,36 +164,44 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
         &account_dir.join("im.db"),
         &account_dir.join("im.db-wal"),
     );
-    let _ = im_bytes;
 
-    // messages.db: messages
+    // messages.db: real `messages` schema (id, chat_id, from_id, type_,
+    // content, create_time, update_time, is_edited, is_deleted, parent_id,
+    // root_id, thread_id). `type_`: 4 text, 14 rich_text, 5 image, 16 system.
+    // c-pin gets 5 messages (m-1..m-5, ascending create_time) for pagination
+    // tests; c-dm one.
     let msg_plain = plain_dir.join("messages.db");
     build_plain_db(
         &msg_plain,
         16,
         "CREATE TABLE messages (
-            msg_id TEXT PRIMARY KEY,
+            id TEXT PRIMARY KEY,
             chat_id TEXT NOT NULL,
-            sender_id TEXT,
-            sender_name TEXT,
-            is_mine INTEGER,
-            ts_ms INTEGER,
-            msg_type TEXT,
-            text TEXT,
-            reply_to_msg_id TEXT,
-            thread_id TEXT,
-            status TEXT,
-            reactions_json TEXT,
-            rich_blocks_json TEXT,
-            card_json TEXT,
-            raw_json TEXT
+            from_id TEXT,
+            type_ INTEGER,
+            content BLOB,
+            create_time INTEGER,
+            update_time INTEGER,
+            is_edited INTEGER DEFAULT 0,
+            is_deleted INTEGER DEFAULT 0,
+            parent_id TEXT,
+            root_id TEXT,
+            thread_id TEXT
         );",
-        "INSERT INTO messages VALUES
-            ('m-1', 'c-pin', 'u-alice', 'Alice', 0, 1735000001000, 'text', 'first message', NULL, NULL, 'normal', NULL, NULL, NULL, NULL);
-         INSERT INTO messages VALUES
-            ('m-2', 'c-pin', 'u-bob', 'Bob', 0, 1735000002000, 'rich_text', 'rich reply', 'm-1', 't-1', 'normal', '[{\"emoji\":\"like\",\"count\":2}]', '[{\"type\":\"text\",\"text\":\"rich reply\"}]', NULL, NULL);
-         INSERT INTO messages VALUES
-            ('m-3', 'c-dm', 'u-bob', 'Bob', 0, 1735000003000, 'text', 'hi bob', NULL, NULL, 'normal', NULL, NULL, NULL, NULL);",
+        "INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-1', 'c-pin', 'u-alice', 4, 'first message', 1735000001, 1735000001, 0, 0, NULL, NULL, NULL);
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-2', 'c-pin', 'u-bob', 14, 'rich reply', 1735000002, 1735000002, 0, 0, 'm-1', 'm-1', 't-1');
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-3', 'c-pin', 'u-alice', 4, 'third message', 1735000003, 1735000003, 1, 0, NULL, NULL, NULL);
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-4', 'c-pin', 'u-bob', 4, 'fourth message', 1735000004, 1735000004, 0, 0, NULL, NULL, NULL);
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-5', 'c-pin', 'u-bob', 4, 'fifth newest', 1735000005, 1735000005, 0, 0, NULL, NULL, NULL);
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-6', 'c-dm', 'u-bob', 4, 'hi bob', 1735000006, 1735000006, 0, 0, NULL, NULL, NULL);
+         INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
+            VALUES ('m-deleted', 'c-pin', 'u-bob', 4, 'deleted message', 1735000009, 1735000009, 0, 1, NULL, NULL, NULL);",
     );
     write_encrypted(
         CipherProfile::Xrm,
@@ -194,24 +212,29 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
         &account_dir.join("messages.db-wal"),
     );
 
-    // contact.db: chatters
+    // contact.db: real `chatters` schema (id, name, en_us_name, alias, email,
+    // type_, tenant_id, avatar_key, update_time); type_ == 2 means bot.
     let contact_plain = plain_dir.join("contact.db");
     build_plain_db(
         &contact_plain,
         16,
         "CREATE TABLE chatters (
-            user_id TEXT PRIMARY KEY,
+            id TEXT PRIMARY KEY,
             name TEXT,
+            en_us_name TEXT,
             alias TEXT,
+            email TEXT,
+            type_ INTEGER DEFAULT 1,
+            tenant_id TEXT,
             avatar_key TEXT,
-            is_bot INTEGER
+            update_time INTEGER
         );",
-        "INSERT INTO chatters VALUES
-            ('u-alice', 'Alice', 'ali', 'av-alice', 0);
-         INSERT INTO chatters VALUES
-            ('u-bob', 'Bob', NULL, 'av-bob', 0);
-         INSERT INTO chatters VALUES
-            ('u-bot', 'Helper Bot', NULL, NULL, 1);",
+        "INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
+            VALUES ('u-alice', 'Alice', 'Alice EN', 'ali', 1, 'av-alice', 1735000000);
+         INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
+            VALUES ('u-bob', 'Bob', NULL, NULL, 1, 'av-bob', 1735000000);
+         INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
+            VALUES ('u-bot', 'Helper Bot', NULL, NULL, 2, NULL, 1735000000);",
     );
     write_encrypted(
         CipherProfile::Xrm,
@@ -266,16 +289,50 @@ impl FixtureAccount {
         text: &str,
         status: &str,
     ) {
+        let type_code: i64 = match msg_type {
+            "text" => 4,
+            "image" => 5,
+            "audio" => 6,
+            "file" => 7,
+            "rich_text" => 14,
+            "system" => 16,
+            "card" => 20,
+            _ => 99,
+        };
+        let is_edited = if status == "edited" { 1 } else { 0 };
         let plain = self.plain_dir.join("messages.db");
         let conn = Connection::open(&plain).unwrap();
         conn.execute(
-            "INSERT INTO messages (msg_id, chat_id, sender_id, sender_name, is_mine, ts_ms, msg_type, text, status)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8)",
-            rusqlite::params![msg_id, chat_id, sender_id, sender_name, ts_ms as i64, msg_type, text, status],
+            "INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, 0)",
+            rusqlite::params![msg_id, chat_id, sender_id, type_code, text, ts_ms as i64, is_edited],
+        )
+        .unwrap();
+        let _ = sender_name;
+        drop(conn);
+        // Re-encrypt plain db + WAL into the account dir.
+        write_encrypted(
+            CipherProfile::Xrm,
+            &self.key,
+            &plain,
+            &self.plain_dir.join("messages.db-wal"),
+            &self.account_dir.join("messages.db"),
+            &self.account_dir.join("messages.db-wal"),
+        );
+    }
+
+    /// Append a message whose `content` is a protobuf wire BLOB and re-encrypt.
+    #[allow(dead_code)]
+    pub fn append_blob_message(&self, msg_id: &str, chat_id: &str, from_id: &str, type_: i64, blob: &[u8], create_time_ms: u64) {
+        let plain = self.plain_dir.join("messages.db");
+        let conn = Connection::open(&plain).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, 0)",
+            rusqlite::params![msg_id, chat_id, from_id, type_, blob, create_time_ms as i64],
         )
         .unwrap();
         drop(conn);
-        // Re-encrypt plain db + WAL into the account dir.
         write_encrypted(
             CipherProfile::Xrm,
             &self.key,

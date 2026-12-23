@@ -129,6 +129,14 @@ function handle(method, params) {
         recordExec({ name: params && params.name, key: params && params.idempotency_key, count: execCount() + 1, mode: "exit" });
         process.exit(0);
       }
+      if (execMode === "ambiguous_32007") {
+        // Simulate a driver that cannot tell whether the write landed: it
+        // reports JSON-RPC -32007 ambiguous_write explicitly.
+        recordExec({ name: params && params.name, key: params && params.idempotency_key, count: execCount() + 1, mode: "ambiguous_32007" });
+        const err = new Error("upstream timeout: write outcome unknown");
+        err.code = -32007;
+        throw err;
+      }
       if (process.env.MOCK_EXEC_FAIL === "1") {
         const err = new Error("mock driver refused");
         err.code = -32005;

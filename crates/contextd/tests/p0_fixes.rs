@@ -542,6 +542,57 @@ async fn p0_3_closed_execute_is_ambiguous_write_awaiting_receipt() {
 }
 
 #[tokio::test]
+async fn p0_5_driver_ambiguous_write_32007_transitions_to_awaiting_receipt() {
+    // P0-5: a write driver returning JSON-RPC `-32007 ambiguous_write` must
+    // NOT transition to terminal `failed`; the approval moves to
+    // `awaiting_receipt` (idempotency key stays locked) so receipt
+    // verification can resolve it.
+    let (state, dir) = state("p0-5-ambiguous32007").await;
+    let exec_log = dir.join("exec.ndjson");
+    let w = write_manifest(
+        "mock-write",
+        &[
+            ("MOCK_EXEC_LOG", &exec_log.to_string_lossy()),
+            ("MOCK_EXEC_MODE", "ambiguous_32007"),
+        ],
+    );
+    state.start_plugin_manifest(w, json!({})).await.unwrap();
+    state
+        .register_source(
+            binding(
+                "demo-im",
+                Some("mock-write"),
+                true,
+                policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+            ),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+    let req = state
+        .request_action(action_request("demo-im", "ambig-32007-key"))
+        .await
+        .unwrap();
+    let id = req.approval_id.unwrap();
+    let res = state.approve_action(&id, "user").await.unwrap();
+    assert_eq!(res.state, Some(ApprovalState::AwaitingReceipt), "-32007 must not be terminal failed");
+    assert_eq!(res.error.as_ref().unwrap().code, "ambiguous_write");
+    assert_eq!(res.error.as_ref().unwrap().message, "upstream timeout: write outcome unknown");
+    // The approval record itself is awaiting_receipt, NOT failed.
+    let rec = state.get_approval(&id).unwrap().unwrap();
+    assert_eq!(rec.state, ApprovalState::AwaitingReceipt);
+    // Idempotency key stays locked (no automatic retry).
+    assert!(state.store.ledger_has_key("ambig-32007-key").unwrap());
+    // The driver executed exactly once.
+    let lines = std::fs::read_to_string(&exec_log).unwrap_or_default().lines().count();
+    assert_eq!(lines, 1, "driver executed exactly once");
+    // Receipt verification can still resolve the approval.
+    let verified = state.verify_receipt(&id, true, "tester").await.unwrap();
+    assert_eq!(verified.state, Some(ApprovalState::Verified));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn p0_3_explicit_driver_error_is_failed() {
     let (state, dir) = state("p0-3-rpc-fail").await;
     let w = write_manifest("mock-write", &[("MOCK_EXEC_FAIL", "1")]);

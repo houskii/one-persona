@@ -81,6 +81,41 @@ function harness(manifest: PluginManifest, handlers: Parameters<typeof createStd
   return { server, send, frames, waitFor };
 }
 
+describe("P0-5 async plugin.health handlers are awaited", () => {
+  it("awaits an async health() and reports auth_required", async () => {
+    const h = harness(readManifest, {
+      listConversations: () => ({ items: [], next_cursor: null, has_more: false }),
+      health: async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        return {
+          status: "auth_required",
+          message: "cookie missing",
+          details: { cookie_path: "/nonexistent" },
+          checked_at_ms: Date.now(),
+        };
+      },
+    });
+    h.send({ jsonrpc: "2.0", id: 11, method: "plugin.health", params: {} });
+    const resp = await h.waitFor((f) => f.id === 11);
+    const result = resp.result as Record<string, unknown>;
+    expect(result.status).toBe("auth_required");
+    expect(result.message).toBe("cookie missing");
+    expect((result.details as Record<string, unknown>).cookie_path).toBe("/nonexistent");
+    h.server.shutdown();
+  });
+
+  it("still supports a sync health() handler (backwards compatible)", async () => {
+    const h = harness(readManifest, {
+      listConversations: () => ({ items: [], next_cursor: null, has_more: false }),
+      health: () => ({ status: "ok", checked_at_ms: Date.now() }),
+    });
+    h.send({ jsonrpc: "2.0", id: 12, method: "plugin.health", params: {} });
+    const resp = await h.waitFor((f) => f.id === 12);
+    expect((resp.result as Record<string, unknown>).status).toBe("ok");
+    h.server.shutdown();
+  });
+});
+
 describe("P0-1 read-role plugin refuses actions.* even with handlers", () => {
   it("rejects actions.execute with -32002 permission_denied", async () => {
     let executed = false;
