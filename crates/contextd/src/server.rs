@@ -715,6 +715,11 @@ async fn actions_list(
         }
         let (_, write_driver) = state.plugin_manifests_for_source(&binding.source_id).await;
         let Some(driver) = write_driver else { continue };
+        // P0-1: check the driver's CURRENT registered manifest role; a read-role
+        // plugin can never expose actions.* (skip it).
+        if state.current_plugin_role(&driver).await == Some(protocol_wire::DriverRole::Read) {
+            continue;
+        }
         let Some(instance) = host.get(&driver) else { continue };
         if let Ok(result) = instance.call("actions.list", json!({})).await {
             items.push(json!({ "source_id": binding.source_id, "actions": result }));

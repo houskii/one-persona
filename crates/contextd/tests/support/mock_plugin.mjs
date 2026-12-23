@@ -100,8 +100,18 @@ function handle(method, params) {
       return { items: [], next_cursor: null, has_more: false };
     case "read.media.fetch":
       return { mime_type: "image/png", data_base64: "AAAA" };
-    case "actions.list":
+    case "actions.list": {
+      const mode = process.env.MOCK_ACTIONS_LIST_MODE || "";
+      if (mode === "error") {
+        const err = new Error("actions.list unavailable");
+        err.code = -32603;
+        throw err;
+      }
+      if (mode === "malformed") return "not-an-array";
+      if (mode === "omit_action") return [];
+      if (mode === "malformed_spec") return [{ name: "send_message", transport: "bogus", risk_level: "low" }];
       return actions;
+    }
     case "actions.preview":
       return {
         action: params && params.name ? params.name : "send_message",

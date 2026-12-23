@@ -4,8 +4,10 @@
 //! Key guarantees:
 //! - `events.seq` is strictly monotonic, `event_id` is unique (idempotent append).
 //! - `memories` is mirrored into the FTS5 virtual table `memories_fts`.
-//! - `claim_idempotency_key` runs inside `BEGIN IMMEDIATE` so N concurrent
-//!   callers with the same key produce exactly one winner.
+//! - `claim_idempotency_key` / `claim_and_start_approval` /
+//!   `claim_and_create_executing_approval` run inside `BEGIN IMMEDIATE` so N
+//!   concurrent callers with the same key produce exactly one winner, and the
+//!   ledger claim + approval state change commit or roll back together.
 //! - `transition_approval` enforces `protocol_wire::write_permission::can_transition`
 //!   and appends immutable history; terminal states have no outgoing edges.
 //! - State directory is `0700`, SQLite files are `0600`.
@@ -22,6 +24,28 @@ use protocol_wire::{
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use thiserror::Error;
+
+/// Result of [`Store::claim_and_start_approval`] (single transaction).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaimStartOutcome {
+    /// Ledger key claimed AND the approval transitioned `pending_approval -> executing`.
+    Started(ApprovalRecord),
+    /// The idempotency key is already claimed; approval state was NOT mutated.
+    DuplicateKey,
+    /// The approval is not in `pending_approval` (illegal transition); ledger
+    /// was NOT claimed and state was NOT mutated.
+    NotPending(ApprovalState),
+}
+
+/// Result of [`Store::claim_and_create_executing_approval`] (single transaction).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaimCreateOutcome {
+    /// Ledger key claimed AND the approval record was created `proposed` then
+    /// transitioned to `executing`.
+    Created(ApprovalRecord),
+    /// The idempotency key was already claimed; nothing was created.
+    DuplicateKey,
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -648,34 +672,35 @@ impl Store {
         Ok(out)
     }
 
-    /// Strictly apply `can_transition(current, next)`; reject illegal edges and
-    /// any transition out of a terminal state. Persists the new state, the
-    /// history entry and an optional `driver_ref`.
-    pub fn transition_approval(
-        &self,
+    /// Load one approval row inside an existing transaction.
+    fn load_approval_in_tx(
+        tx: &rusqlite::Transaction<'_>,
         id: &str,
+    ) -> Result<Option<ApprovalRecord>, StorageError> {
+        let mut stmt = tx.prepare(
+            "SELECT id, source_id, action, args_json, risk_level, transport, state,
+                    idempotency_key, preview_json, requested_by, created_at_ms,
+                    updated_at_ms, expires_at_ms, driver_ref, history_json, ext_json
+             FROM approvals WHERE id = ?1",
+        )?;
+        let row = stmt.query_row(params![id], map_approval_row).optional()?;
+        match row {
+            Some(row) => Ok(Some(row.map_err(StorageError::Invalid)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Apply a state transition to a loaded record and persist it inside `tx`.
+    /// Enforces `can_transition`; caller must have checked the edge already or
+    /// accept `IllegalTransition` propagation.
+    fn apply_transition_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        mut record: ApprovalRecord,
         next_state: ApprovalState,
         actor: &str,
         reason: Option<&str>,
         driver_ref: Option<&str>,
     ) -> Result<ApprovalRecord, StorageError> {
-        let mut guard = self.lock()?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut record = {
-            let mut stmt = tx.prepare(
-                "SELECT id, source_id, action, args_json, risk_level, transport, state,
-                        idempotency_key, preview_json, requested_by, created_at_ms,
-                        updated_at_ms, expires_at_ms, driver_ref, history_json, ext_json
-                 FROM approvals WHERE id = ?1",
-            )?;
-            let row = stmt
-                .query_row(params![id], map_approval_row)
-                .optional()?;
-            match row {
-                Some(row) => row.map_err(StorageError::Invalid)?,
-                None => return Err(StorageError::NotFound(id.to_string())),
-            }
-        };
         let current = record.state;
         if !can_transition(current, next_state) {
             return Err(StorageError::IllegalTransition(format!(
@@ -708,11 +733,169 @@ impl Store {
                 now as i64,
                 history_json,
                 record.driver_ref,
-                id,
+                record.id,
             ],
         )?;
-        tx.commit()?;
         Ok(record)
+    }
+
+    /// Strictly apply `can_transition(current, next)`; reject illegal edges and
+    /// any transition out of a terminal state. Persists the new state, the
+    /// history entry and an optional `driver_ref`.
+    pub fn transition_approval(
+        &self,
+        id: &str,
+        next_state: ApprovalState,
+        actor: &str,
+        reason: Option<&str>,
+        driver_ref: Option<&str>,
+    ) -> Result<ApprovalRecord, StorageError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = Self::load_approval_in_tx(&tx, id)?
+            .ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        let updated = Self::apply_transition_in_tx(&tx, record, next_state, actor, reason, driver_ref)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// P0-2: atomically claim the approval's idempotency key AND transition
+    /// `pending_approval -> executing` in ONE `BEGIN IMMEDIATE` transaction.
+    ///
+    /// - Key already claimed -> `DuplicateKey`, approval state untouched.
+    /// - Approval not in `pending_approval` -> `NotPending(current)`, ledger
+    ///   untouched (the transaction is rolled back).
+    /// - Otherwise -> `Started(record)` with both effects committed together.
+    pub fn claim_and_start_approval(
+        &self,
+        approval_id: &str,
+        actor: &str,
+    ) -> Result<ClaimStartOutcome, StorageError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = Self::load_approval_in_tx(&tx, approval_id)?
+            .ok_or_else(|| StorageError::NotFound(approval_id.to_string()))?;
+        if record.state != ApprovalState::PendingApproval
+            || !can_transition(record.state, ApprovalState::Executing)
+        {
+            // Rollback: dropping `tx` reverts any changes (none yet).
+            return Ok(ClaimStartOutcome::NotPending(record.state));
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO send_ledger
+                (idempotency_key, approval_id, source_id, action, claimed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                record.idempotency_key,
+                record.id,
+                record.source_id,
+                record.action,
+                now_ms() as i64,
+            ],
+        )?;
+        if inserted != 1 {
+            // Duplicate key: do not mutate approval state; tx drops -> rollback.
+            return Ok(ClaimStartOutcome::DuplicateKey);
+        }
+        let started = Self::apply_transition_in_tx(
+            &tx,
+            record,
+            ApprovalState::Executing,
+            actor,
+            Some("approved"),
+            None,
+        )?;
+        tx.commit()?;
+        Ok(ClaimStartOutcome::Started(started))
+    }
+
+    /// P0-2: for the `allow_whitelist` auto-exec path — atomically claim the
+    /// idempotency key AND create the approval record then transition it
+    /// `proposed -> executing` in ONE `BEGIN IMMEDIATE` transaction. Any
+    /// failure rolls back everything (no orphaned ledger key or approval).
+    pub fn claim_and_create_executing_approval(
+        &self,
+        record: &ApprovalRecord,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<ClaimCreateOutcome, StorageError> {
+        record.validate().map_err(StorageError::Invalid)?;
+        if record.idempotency_key.is_empty() {
+            return Err(StorageError::Invalid(
+                "idempotency_key must be non-empty".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO send_ledger
+                (idempotency_key, approval_id, source_id, action, claimed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                record.idempotency_key,
+                record.id,
+                record.source_id,
+                record.action,
+                now_ms() as i64,
+            ],
+        )?;
+        if inserted != 1 {
+            return Ok(ClaimCreateOutcome::DuplicateKey);
+        }
+        // Insert the approval record itself inside the same transaction.
+        tx.execute(
+            "INSERT INTO approvals
+                (id, source_id, action, args_json, risk_level, transport, state, idempotency_key,
+                 preview_json, requested_by, created_at_ms, updated_at_ms, expires_at_ms,
+                 driver_ref, history_json, ext_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                record.id,
+                record.source_id,
+                record.action,
+                serde_json::to_string(&record.args)
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?,
+                serde_json::to_string(&record.risk_level)
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?
+                    .trim_matches('"'),
+                serde_json::to_string(&record.transport)
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?
+                    .trim_matches('"'),
+                serde_json::to_string(&record.state)
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?
+                    .trim_matches('"'),
+                record.idempotency_key,
+                record
+                    .preview
+                    .as_ref()
+                    .map(|p| serde_json::to_string(p))
+                    .transpose()
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?,
+                record.requested_by,
+                record.created_at_ms as i64,
+                record.updated_at_ms as i64,
+                record.expires_at_ms.map(|v| v as i64),
+                record.driver_ref,
+                serde_json::to_string(&record.history)
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?,
+                record
+                    .ext
+                    .as_ref()
+                    .map(|e| serde_json::to_string(e))
+                    .transpose()
+                    .map_err(|e| StorageError::Invalid(e.to_string()))?,
+            ],
+        )?;
+        let executing = Self::apply_transition_in_tx(
+            &tx,
+            record.clone(),
+            ApprovalState::Executing,
+            actor,
+            reason,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(ClaimCreateOutcome::Created(executing))
     }
 }
 

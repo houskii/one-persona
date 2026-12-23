@@ -859,3 +859,394 @@ rl.on("line", (line) => {
     let _ = instance.shutdown(std::time::Duration::from_millis(200)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ===========================================================================
+// Codex re-audit P0s on 954ab72: fail-closed actions.list, atomic
+// claim+transition, cross-restart approval ids.
+// ===========================================================================
+
+fn approval_record(id: &str, key: &str, source: &str) -> protocol_wire::ApprovalRecord {
+    protocol_wire::ApprovalRecord {
+        id: id.into(),
+        source_id: source.into(),
+        action: "send_message".into(),
+        args: JsonObject::new(),
+        risk_level: RiskLevel::Low,
+        transport: WriteTransport::Http,
+        state: ApprovalState::Proposed,
+        idempotency_key: key.into(),
+        preview: None,
+        requested_by: "tester".into(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        expires_at_ms: None,
+        driver_ref: None,
+        history: vec![protocol_wire::ApprovalEvent {
+            at_ms: 1,
+            from: None,
+            to: ApprovalState::Proposed,
+            actor: None,
+            reason: None,
+        }],
+        ext: None,
+    }
+}
+
+#[tokio::test]
+async fn ra_fail_closed_when_actions_list_fails() {
+    let (state, dir) = state("ra-list-fail").await;
+    let w = write_manifest("mock-write", &[("MOCK_ACTIONS_LIST_MODE", "error")]);
+    state.start_plugin_manifest(w, json!({})).await.unwrap();
+    state
+        .register_source(
+            binding(
+                "demo-im",
+                Some("mock-write"),
+                true,
+                policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+            ),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+    let err = state
+        .request_action(action_request("demo-im", "fail-closed-1"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.code == json_rpc_error_codes::INVALID_PARAMS
+            || err.code == json_rpc_error_codes::PERMISSION_DENIED,
+        "fail-closed error code, got {}: {}",
+        err.code,
+        err.message
+    );
+    assert!(err.message.contains("actions.list"), "message: {}", err.message);
+    // No approval was created for the rejected request.
+    assert!(state.list_approvals(None).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ra_fail_closed_when_actions_list_is_malformed() {
+    let (state, dir) = state("ra-list-bad").await;
+    for mode in ["malformed", "malformed_spec"] {
+        let id = format!("mock-write-{mode}");
+        let w = write_manifest(&id, &[("MOCK_ACTIONS_LIST_MODE", mode)]);
+        state.start_plugin_manifest(w, json!({})).await.unwrap();
+        let src = format!("demo-{mode}");
+        state
+            .register_source(
+                binding(
+                    &src,
+                    Some(&id),
+                    true,
+                    policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+                ),
+                Some(WriteTransport::Http),
+            )
+            .await
+            .unwrap();
+        let err = state
+            .request_action(action_request(&src, &format!("key-{mode}")))
+            .await
+            .unwrap_err();
+        assert!(
+            err.code == json_rpc_error_codes::INVALID_PARAMS
+                || err.code == json_rpc_error_codes::PERMISSION_DENIED,
+            "mode {mode}: got {}: {}",
+            err.code,
+            err.message
+        );
+    }
+    assert!(state.list_approvals(None).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ra_fail_closed_when_action_is_not_listed() {
+    let (state, dir) = state("ra-list-omit").await;
+    let w = write_manifest("mock-write", &[("MOCK_ACTIONS_LIST_MODE", "omit_action")]);
+    state.start_plugin_manifest(w, json!({})).await.unwrap();
+    state
+        .register_source(
+            binding(
+                "demo-im",
+                Some("mock-write"),
+                true,
+                policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+            ),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+    let err = state
+        .request_action(action_request("demo-im", "omit-key"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, json_rpc_error_codes::PERMISSION_DENIED);
+    assert!(err.message.contains("does not list action"), "message: {}", err.message);
+    assert!(state.list_approvals(None).unwrap().is_empty());
+    // approve_action also fails closed when the action is no longer listed:
+    // create a pending approval first via a working driver, then swap driver?
+    // Covered by approve_action path using the same require_action_spec.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ra_approve_action_fails_closed_when_action_omitted() {
+    // Build a pending approval with a normal driver, then replace the driver
+    // with one that omits the action; approve_action must fail closed.
+    let (state, dir) = state("ra-approve-fc").await;
+    let ok = write_manifest("mock-write-ok", &[]);
+    state.start_plugin_manifest(ok, json!({})).await.unwrap();
+    state
+        .register_source(
+            binding(
+                "demo-im",
+                Some("mock-write-ok"),
+                true,
+                policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+            ),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+    let req = state
+        .request_action(action_request("demo-im", "approve-fc"))
+        .await
+        .unwrap();
+    let id = req.approval_id.unwrap();
+
+    // Rebind the source to an omitting driver.
+    let omit = write_manifest("mock-write-omit", &[("MOCK_ACTIONS_LIST_MODE", "omit_action")]);
+    state.start_plugin_manifest(omit, json!({})).await.unwrap();
+    state
+        .register_source(
+            binding(
+                "demo-im",
+                Some("mock-write-omit"),
+                true,
+                policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+            ),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+
+    let err = state.approve_action(&id, "user").await.unwrap_err();
+    assert_eq!(err.code, json_rpc_error_codes::PERMISSION_DENIED);
+    // The approval stayed pending and the ledger key was NOT claimed.
+    let rec = state.get_approval(&id).unwrap().unwrap();
+    assert_eq!(rec.state, ApprovalState::PendingApproval);
+    assert!(!state.store.ledger_has_key("approve-fc").unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ra_claim_and_start_approval_rolls_back_on_non_pending_state() {
+    let dir = temp_dir("ra-claim");
+    let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+    // Create a pending approval record, then reject it (terminal state).
+    let mut record = approval_record("a1", "key-1", "demo-im");
+    record.state = ApprovalState::Proposed;
+    store.create_approval(&record).unwrap();
+    store
+        .transition_approval("a1", ApprovalState::PendingApproval, "policy", None, None)
+        .unwrap();
+    store
+        .transition_approval("a1", ApprovalState::Rejected, "user", None, None)
+        .unwrap();
+
+    // claim_and_start on a non-pending approval -> NotPending, ledger untouched.
+    match store.claim_and_start_approval("a1", "user").unwrap() {
+        contextd::storage::ClaimStartOutcome::NotPending(state) => {
+            assert_eq!(state, ApprovalState::Rejected)
+        }
+        other => panic!("expected NotPending, got {other:?}"),
+    }
+    assert!(!store.ledger_has_key("key-1").unwrap(), "ledger must remain unclaimed");
+    let rec = store.get_approval("a1").unwrap().unwrap();
+    assert_eq!(rec.state, ApprovalState::Rejected);
+    assert_eq!(rec.history.len(), 3, "no extra transition recorded");
+
+    // Now a fresh pending approval: first claim succeeds, second is DuplicateKey
+    // and leaves the approval in executing (state not mutated further).
+    let record2 = approval_record("a2", "key-2", "demo-im");
+    let mut r2 = record2;
+    r2.state = ApprovalState::Proposed;
+    store.create_approval(&r2).unwrap();
+    store
+        .transition_approval("a2", ApprovalState::PendingApproval, "policy", None, None)
+        .unwrap();
+    match store.claim_and_start_approval("a2", "user").unwrap() {
+        contextd::storage::ClaimStartOutcome::Started(rec) => {
+            assert_eq!(rec.state, ApprovalState::Executing);
+            let last = rec.history.last().unwrap();
+            assert_eq!(last.to, ApprovalState::Executing);
+            assert_eq!(last.reason.as_deref(), Some("approved"));
+        }
+        other => panic!("expected Started, got {other:?}"),
+    }
+    assert!(store.ledger_has_key("key-2").unwrap());
+    match store.claim_and_start_approval("a2", "user").unwrap() {
+        contextd::storage::ClaimStartOutcome::NotPending(state) => {
+            // state is Executing now: not pending -> never mutates
+            assert_eq!(state, ApprovalState::Executing);
+        }
+        other => panic!("expected NotPending(Executing), got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ra_claim_and_start_duplicate_key_does_not_mutate_pending_approval() {
+    let dir = temp_dir("ra-dup");
+    let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+    let mut record = approval_record("a1", "shared-key", "demo-im");
+    record.state = ApprovalState::Proposed;
+    store.create_approval(&record).unwrap();
+    store
+        .transition_approval("a1", ApprovalState::PendingApproval, "policy", None, None)
+        .unwrap();
+    // Someone else already claimed the key.
+    assert!(store
+        .claim_idempotency_key("shared-key", "other", "demo-im", "send_message")
+        .unwrap());
+    match store.claim_and_start_approval("a1", "user").unwrap() {
+        contextd::storage::ClaimStartOutcome::DuplicateKey => {}
+        other => panic!("expected DuplicateKey, got {other:?}"),
+    }
+    // Approval state must remain pending_approval (not mutated by the failed claim).
+    let rec = store.get_approval("a1").unwrap().unwrap();
+    assert_eq!(rec.state, ApprovalState::PendingApproval);
+    assert_eq!(rec.history.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ra_claim_and_create_executing_is_atomic() {
+    let dir = temp_dir("ra-create");
+    let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+    let mut record = approval_record("w1", "wl-key", "demo-im");
+    record.state = ApprovalState::Proposed;
+    match store
+        .claim_and_create_executing_approval(&record, "policy", Some("allow_whitelist"))
+        .unwrap()
+    {
+        contextd::storage::ClaimCreateOutcome::Created(rec) => {
+            assert_eq!(rec.state, ApprovalState::Executing);
+            let states: Vec<_> = rec.history.iter().map(|h| h.to).collect();
+            assert_eq!(
+                states,
+                vec![ApprovalState::Proposed, ApprovalState::Executing],
+                "proposed -> executing directly"
+            );
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+    assert!(store.ledger_has_key("wl-key").unwrap());
+    // Duplicate: nothing created, no new approval row.
+    let mut dup = approval_record("w2", "wl-key", "demo-im");
+    dup.state = ApprovalState::Proposed;
+    match store
+        .claim_and_create_executing_approval(&dup, "policy", Some("allow_whitelist"))
+        .unwrap()
+    {
+        contextd::storage::ClaimCreateOutcome::DuplicateKey => {}
+        other => panic!("expected DuplicateKey, got {other:?}"),
+    }
+    assert!(store.get_approval("w2").unwrap().is_none(), "no orphan approval created");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ra_approval_ids_have_random_hex_format_and_are_unique() {
+    let a = contextd::policy::new_approval_id();
+    let b = contextd::policy::new_approval_id();
+    assert_ne!(a, b, "ids must not collide within the same millisecond");
+    assert!(a.starts_with("apr_"), "id: {a}");
+    let hex = a.strip_prefix("apr_").unwrap();
+    assert_eq!(hex.len(), 16, "id: {a}");
+    assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "id must be hex: {a}");
+    let mut set = std::collections::HashSet::new();
+    for _ in 0..1000 {
+        let id = contextd::policy::new_approval_id();
+        assert!(set.insert(id.clone()), "duplicate id generated: {id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ra_read_role_manifest_replacement_blocked_in_actions_list() {
+    let dir = temp_dir("ra-read-repl");
+    let socket_path = dir.join("cd.sock");
+    let state_dir = dir.join("state");
+    let store = open_state_dir(&state_dir).unwrap();
+    let state = ContextdState::new(Arc::new(store), state_dir, PluginHost::new());
+    // Start a real write-role plugin bound to "demo-im".
+    let w = write_manifest("mock-write", &[]);
+    state.start_plugin_manifest(w, json!({})).await.unwrap();
+    state
+        .register_source(
+            binding(
+                "demo-im",
+                Some("mock-write"),
+                true,
+                policy(WritePolicyMode::Confirm, Some(WriteTransport::Http)),
+            ),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let state_for_server = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = run_server(socket_path.clone(), state_for_server, rx).await;
+    });
+    let sock = dir.join("cd.sock");
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if StdUnixStream::connect(&sock).is_ok() {
+            break;
+        }
+    }
+    async fn send_recv(sock: &std::path::Path, request: serde_json::Value) -> String {
+        let (reader_half, mut writer_half) =
+            tokio::net::UnixStream::connect(sock).await.unwrap().into_split();
+        let line = format!("{request}\n");
+        writer_half.write_all(line.as_bytes()).await.unwrap();
+        writer_half.flush().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(reader_half);
+        let mut out = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut out).await.unwrap();
+        out
+    }
+
+    // Before: actions.list returns the write driver's actions.
+    let ok = send_recv(
+        &sock,
+        json!({"jsonrpc":"2.0","id":1,"method":"actions.list","params":{}}),
+    )
+    .await;
+    assert!(ok.contains("send_message"), "expected actions before replacement: {ok}");
+
+    // Replace the registered manifest for "mock-write" with a READ-role
+    // manifest (no actions.* capabilities so register_plugin accepts it).
+    let read_manifest = manifest_with_env("mock-write", DriverRole::Read, vec![], &[]);
+    state.register_plugin(read_manifest).await.unwrap();
+
+    // After: actions_list must skip the read-role driver.
+    let after = send_recv(
+        &sock,
+        json!({"jsonrpc":"2.0","id":2,"method":"actions.list","params":{}}),
+    )
+    .await;
+    assert!(
+        after.contains("\"items\":[]") || after.contains("\"items\": []"),
+        "read-role manifest must be blocked in actions_list: {after}"
+    );
+    assert!(!after.contains("send_message"), "actions leaked: {after}");
+
+    let _ = tx.send(true);
+    let _ = server.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
