@@ -350,109 +350,120 @@ impl SqlCipherMirror {
         Ok(RefreshOutcome::Applied { frames: applied })
     }
 
-    /// Full rebuild: decrypt the whole source db (+ committed WAL frames) into a
-    /// temp file and atomically rename it over the mirror.
+    /// Full rebuild: stream-decrypt the whole source db page-by-page (+ committed
+    /// WAL frames) into a private temp file and atomically rename it over the
+    /// mirror. Uses O(1) memory (~128 KiB) regardless of source database size.
     fn rebuild_locked(&self, state: &mut MirrorState) -> Result<(), MirrorError> {
         let db_fp = stat_optional(&self.source_db)?.ok_or_else(|| {
             MirrorError::SourceNotFound(self.source_db.display().to_string())
         })?;
-        let db_bytes = self.read_source_consistent(&self.source_db, db_fp)?;
-        if db_bytes.len() < PAGE_SIZE || db_bytes.len() % PAGE_SIZE != 0 {
-            return Err(MirrorError::Crypto(CipherError::InvalidPage(
-                db_bytes.len(),
-            )));
+        let db_len = db_fp.len as usize;
+        if db_len < PAGE_SIZE || db_len % PAGE_SIZE != 0 {
+            return Err(MirrorError::Crypto(CipherError::InvalidPage(db_len)));
         }
-        if !verify_page1(self.profile, &self.key, &db_bytes[..PAGE_SIZE]) {
-            return Err(MirrorError::VerifyFailed);
-        }
-        let page_count = db_bytes.len() / PAGE_SIZE;
-        let mut plain_db = Vec::with_capacity(db_bytes.len());
-        for page_no in 1..=page_count {
-            let raw = &db_bytes[(page_no - 1) * PAGE_SIZE..page_no * PAGE_SIZE];
-            let plain = decrypt_page(self.profile, &self.key, page_no as u32, raw)?;
-            plain_db.extend_from_slice(&normalize_mirror_page1(
-                self.profile,
-                page_no as u32,
-                plain,
-            ));
-        }
+        let page_count = db_len / PAGE_SIZE;
 
-        // Apply any committed WAL frames before writing the mirror.
-        let wal_fp = stat_optional(&self.source_wal)?;
-        let mut last_wal_offset = WAL_HEADER_SIZE as u64;
-        let mut last_salts = None;
-        let mut last_wal_magic = 0u32;
-        let mut last_wal_checksum = (0u32, 0u32);
-        let mut db_size_pages = page_count as u32;
-        if let Some(wal_fp) = wal_fp {
-            let bytes = self.read_source_consistent(&self.source_wal, wal_fp)?;
-            if bytes.len() >= WAL_HEADER_SIZE {
-                let header = WalHeader::parse(&bytes[..WAL_HEADER_SIZE])?;
-                let (frames, committed_end, wal_db_size, next_checksum, salt_mismatch, scanned) =
-                    parse_frames_from(
-                        &bytes,
-                        &header,
-                        WAL_HEADER_SIZE,
-                        (header.checksum1, header.checksum2),
-                    )?;
-                // A salt mismatch (truncated/reset WAL) just means the committed
-                // prefix parsed from the header generation is the valid part.
-                let _ = salt_mismatch;
-                for frame in &frames {
-                    let plain =
-                        decrypt_page(self.profile, &self.key, frame.header.page_no, &frame.page)?;
-                    let plain = normalize_mirror_page1(self.profile, frame.header.page_no, plain);
-                    let offset = (frame.header.page_no as u64 - 1) * PAGE_SIZE as u64;
-                    if offset + PAGE_SIZE as u64 <= plain_db.len() as u64 {
-                        plain_db[offset as usize..offset as usize + PAGE_SIZE]
-                            .copy_from_slice(&plain);
-                    } else {
-                        // Grow the mirror if the WAL references pages past the
-                        // current db image.
-                        plain_db.resize(offset as usize + PAGE_SIZE, 0);
-                        plain_db[offset as usize..offset as usize + PAGE_SIZE]
-                            .copy_from_slice(&plain);
-                    }
-                }
-                if wal_db_size > 0 {
-                    let target = wal_db_size as usize * PAGE_SIZE;
-                    if target <= plain_db.len() {
-                        plain_db.truncate(target);
-                    } else {
-                        plain_db.resize(target, 0);
-                    }
-                    db_size_pages = wal_db_size;
-                } else {
-                    db_size_pages = (plain_db.len() / PAGE_SIZE) as u32;
-                }
-                last_wal_offset = committed_end;
-                last_salts = Some((header.salt1, header.salt2));
-                last_wal_magic = header.magic;
-                last_wal_checksum = next_checksum;
-                let _ = scanned;
-            }
-        }
-
-        // Atomic write: temp file in the same dir, then rename.
         let tmp_path = self.mirror_path.with_extension("mirror.db.tmp");
-        {
-            let mut tmp = create_private_file(&tmp_path)?;
-            tmp.write_all(&plain_db)?;
+        let rebuild_result: Result<(Option<FileFingerprint>, u64, Option<(u32, u32)>, u32, (u32, u32), u32), MirrorError> = (|| {
+            let src_file = File::open(&self.source_db)?;
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, src_file);
+            let tmp_file = create_private_file(&tmp_path)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
+            let mut raw = [0u8; PAGE_SIZE];
+            for page_no in 1..=page_count {
+                reader.read_exact(&mut raw)?;
+                if page_no == 1 && !verify_page1(self.profile, &self.key, &raw) {
+                    return Err(MirrorError::VerifyFailed);
+                }
+                let plain = decrypt_page(self.profile, &self.key, page_no as u32, &raw)?;
+                let plain = normalize_mirror_page1(self.profile, page_no as u32, plain);
+                writer.write_all(&plain)?;
+            }
+            writer.flush()?;
+            let mut tmp = writer.into_inner().map_err(|e| e.into_error())?;
+
+            // Verify source_db did not change while streaming it.
+            let after_db_stream = stat_optional(&self.source_db)?;
+            if after_db_stream != Some(db_fp) {
+                return Err(MirrorError::Transient(TransientMirrorError(
+                    "source db changed while streaming full rebuild".into(),
+                )));
+            }
+
+            // Apply any committed WAL frames before atomically publishing the mirror.
+            let wal_fp = stat_optional(&self.source_wal)?;
+            let mut last_wal_offset = WAL_HEADER_SIZE as u64;
+            let mut last_salts = None;
+            let mut last_wal_magic = 0u32;
+            let mut last_wal_checksum = (0u32, 0u32);
+            let mut db_size_pages = page_count as u32;
+            let mut current_len = db_len as u64;
+            if let Some(wal_fp) = wal_fp {
+                let bytes = self.read_source_consistent(&self.source_wal, wal_fp)?;
+                if bytes.len() >= WAL_HEADER_SIZE {
+                    let header = WalHeader::parse(&bytes[..WAL_HEADER_SIZE])?;
+                    let (frames, committed_end, wal_db_size, next_checksum, salt_mismatch, scanned) =
+                        parse_frames_from(
+                            &bytes,
+                            &header,
+                            WAL_HEADER_SIZE,
+                            (header.checksum1, header.checksum2),
+                        )?;
+                    let _ = salt_mismatch;
+                    for frame in &frames {
+                        let plain =
+                            decrypt_page(self.profile, &self.key, frame.header.page_no, &frame.page)?;
+                        let plain = normalize_mirror_page1(self.profile, frame.header.page_no, plain);
+                        let offset = (frame.header.page_no as u64 - 1) * PAGE_SIZE as u64;
+                        tmp.seek(SeekFrom::Start(offset))?;
+                        tmp.write_all(&plain)?;
+                        if offset + PAGE_SIZE as u64 > current_len {
+                            current_len = offset + PAGE_SIZE as u64;
+                        }
+                    }
+                    if wal_db_size > 0 {
+                        let target = wal_db_size as u64 * PAGE_SIZE as u64;
+                        tmp.set_len(target)?;
+                        db_size_pages = wal_db_size;
+                    } else {
+                        db_size_pages = (current_len / PAGE_SIZE as u64) as u32;
+                    }
+                    last_wal_offset = committed_end;
+                    last_salts = Some((header.salt1, header.salt2));
+                    last_wal_magic = header.magic;
+                    last_wal_checksum = next_checksum;
+                    let _ = scanned;
+                }
+            }
+
+            // Re-verify source_db is still unchanged before atomic publish.
+            // (If only source_wal grew after read_source_consistent, our mirror
+            // is still a consistent point-in-time snapshot at (db_fp, wal_fp)
+            // and the next incremental refresh() will apply the new WAL frames.)
+            let after_db = stat_optional(&self.source_db)?;
+            if after_db != Some(db_fp) {
+                return Err(MirrorError::Transient(TransientMirrorError(
+                    "source db changed during full rebuild".into(),
+                )));
+            }
             tmp.flush()?;
             tmp.sync_all().ok();
-        }
+            drop(tmp);
+            Ok((wal_fp, last_wal_offset, last_salts, last_wal_magic, last_wal_checksum, db_size_pages))
+        })();
+
+        let (wal_fp, last_wal_offset, last_salts, last_wal_magic, last_wal_checksum, db_size_pages) =
+            match rebuild_result {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
+
         std::fs::rename(&tmp_path, &self.mirror_path)?;
         set_private_file(&self.mirror_path)?;
         remove_mirror_sidecars(&self.mirror_path);
-
-        // Verify the source didn't change during the rebuild.
-        let after_db = stat_optional(&self.source_db)?;
-        let after_wal = stat_optional(&self.source_wal)?;
-        if after_db != Some(db_fp) || after_wal != wal_fp {
-            return Err(MirrorError::Transient(TransientMirrorError(
-                "source changed during full rebuild".into(),
-            )));
-        }
 
         *state = MirrorState {
             initialized: true,

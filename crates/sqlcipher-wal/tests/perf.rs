@@ -73,7 +73,7 @@ fn incremental_refresh_p99_under_50ms() {
     // Encrypt the db + plaintext WAL.
     let mut enc_db = Vec::with_capacity(db1.len());
     for (i, page) in db1.chunks(PAGE_SIZE).enumerate() {
-        enc_db.extend_from_slice(&encrypt_page(CipherProfile::Xrm, &key, (i + 1) as u32, page).unwrap());
+        enc_db.extend_from_slice(&encrypt_page(CipherProfile::Lark, &key, (i + 1) as u32, page).unwrap());
     }
     let header = WalHeader::parse(&wal1[..WAL_HEADER_SIZE]).unwrap();
     let parsed = parse_wal(&wal1).unwrap().unwrap();
@@ -81,7 +81,7 @@ fn incremental_refresh_p99_under_50ms() {
     let mut ck = (header.checksum1, header.checksum2);
     for frame in &parsed.committed {
         let (fb, next) = build_frame(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &key,
             header.magic,
             frame.header.page_no,
@@ -100,7 +100,7 @@ fn incremental_refresh_p99_under_50ms() {
     fs::write(&src_db, &enc_db).unwrap();
     fs::write(&src_wal, &enc_wal).unwrap();
 
-    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Lark, key).unwrap();
     mirror.refresh().unwrap();
 
     // Prebuild 30 one-frame commits so each measured refresh applies one frame.
@@ -114,7 +114,7 @@ fn incremental_refresh_p99_under_50ms() {
     let mut frames = Vec::new();
     for _ in 0..30 {
         let (fb, next) = build_frame(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &key,
             header.magic,
             page_no,

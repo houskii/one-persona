@@ -455,15 +455,15 @@ mod tests {
         let mut ck = (header.checksum1, header.checksum2);
         // Two committed frames (commit at frame 2) + an uncommitted frame.
         let p1 = make_page1(4);
-        let (f1, c1) = build_frame(CipherProfile::Xrm, &key, magic, 1, 0, 7, 9, &p1, ck).unwrap();
+        let (f1, c1) = build_frame(CipherProfile::Lark, &key, magic, 1, 0, 7, 9, &p1, ck).unwrap();
         wal.extend_from_slice(&f1);
         ck = c1;
         let p2 = vec![2u8; PAGE_SIZE];
-        let (f2, c2) = build_frame(CipherProfile::Xrm, &key, magic, 2, 4, 7, 9, &p2, ck).unwrap();
+        let (f2, c2) = build_frame(CipherProfile::Lark, &key, magic, 2, 4, 7, 9, &p2, ck).unwrap();
         wal.extend_from_slice(&f2);
         ck = c2;
         let p3 = vec![3u8; PAGE_SIZE];
-        let (f3, _) = build_frame(CipherProfile::Xrm, &key, magic, 3, 0, 7, 9, &p3, ck).unwrap();
+        let (f3, _) = build_frame(CipherProfile::Lark, &key, magic, 3, 0, 7, 9, &p3, ck).unwrap();
         wal.extend_from_slice(&f3);
 
         let parsed = parse_wal(&wal).unwrap().unwrap();
@@ -482,7 +482,7 @@ mod tests {
         let mut wal = header.to_bytes().to_vec();
         let p1 = make_page1(2);
         let (f1, _) = build_frame(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &key,
             magic,
             1,
@@ -497,7 +497,7 @@ mod tests {
         // Append a frame with a different salt generation.
         let header2 = WalHeader::build(magic, PAGE_SIZE as u32, 10, 11, 0);
         let (f2, _) = build_frame(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &key,
             magic,
             1,

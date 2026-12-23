@@ -165,6 +165,26 @@ fn content_string(raw: &SqlValue) -> String {
     }
 }
 
+/// Decode a `server_id` column that may be INTEGER (real WeChat 4) or TEXT.
+fn server_id_string(raw: &SqlValue) -> Option<String> {
+    match raw {
+        SqlValue::Null => None,
+        SqlValue::Integer(0) => None,
+        SqlValue::Integer(i) => Some(i.to_string()),
+        SqlValue::Real(f) if *f == 0.0 => None,
+        SqlValue::Real(f) => Some(format!("{f}")),
+        SqlValue::Text(t) => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        SqlValue::Blob(_) => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Account resolution
 // ---------------------------------------------------------------------------
@@ -557,19 +577,25 @@ impl WeChatDriver {
             mirror.refresh()?;
             self.mirrors.insert(logical.to_string(), Arc::new(mirror));
         }
-        // message_*.db shards
+        // message_<digits>.db shards (ignore message_fts.db / message_resource.db)
         let msg_dir = self.db_storage().join("message");
-        let mut shards: Vec<String> = Vec::new();
+        let mut shards: Vec<(u64, String)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&msg_dir) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("message_") && name.ends_with(".db") && !name.ends_with("-wal") {
-                    shards.push(name);
+                if let Some(stem) = name
+                    .strip_prefix("message_")
+                    .and_then(|s| s.strip_suffix(".db"))
+                {
+                    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+                        let idx = stem.parse::<u64>().unwrap_or(u64::MAX);
+                        shards.push((idx, name));
+                    }
                 }
             }
         }
-        shards.sort();
-        for name in &shards {
+        shards.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, name) in &shards {
             let path = msg_dir.join(name);
             let rel = format!("db_storage/message/{name}");
             let Some(key) = self.keys.get(&rel).or_else(|| self.keys.get(name)).copied() else {
@@ -843,7 +869,7 @@ impl WeChatDriver {
                 };
                 let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<WeChatMessageRow> {
                     let local_id: i64 = r.get(0)?;
-                    let server_id: Option<String> = r.get(1)?;
+                    let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
                     let local_type: i64 = r.get(2)?;
                     let sort_seq: i64 = r.get(3)?;
                     let create_time: i64 = r.get(4)?;
@@ -959,7 +985,7 @@ impl WeChatDriver {
                             let mapped = stmt
                                 .query_map([], |r| {
                                     let local_id: i64 = r.get(0)?;
-                                    let server_id: Option<String> = r.get(1)?;
+                                    let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
                                     let native_id = match &server_id {
                                         Some(sid) if !sid.is_empty() => sid.clone(),
                                         _ => format!("{table}:{local_id}"),
@@ -1219,7 +1245,7 @@ impl WeChatDriver {
                 let mut rows = stmt.query([message_id.clone()])?;
                 let Some(r) = rows.next()? else { return Ok(None) };
                 let local_id: i64 = r.get(0)?;
-                let server_id: Option<String> = r.get(1)?;
+                let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
                 let native_id = match &server_id {
                     Some(sid) if !sid.is_empty() => sid.clone(),
                     _ => format!("{conversation_id}:{local_id}"),
@@ -1347,7 +1373,7 @@ impl WeChatDriver {
                     let mapped = stmt
                         .query_map(rusqlite::params![sort_seq, local_id], |r| {
                             let local_id: i64 = r.get(0)?;
-                            let server_id: Option<String> = r.get(1)?;
+                            let server_id = server_id_string(&r.get::<_, SqlValue>(1)?);
                             let native_id = match &server_id {
                                 Some(sid) if !sid.is_empty() => sid.clone(),
                                 _ => format!("{table}:{local_id}"),

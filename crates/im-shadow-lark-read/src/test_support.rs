@@ -1,4 +1,4 @@
-//! Test-only helpers: build hermetic encrypted xrm account fixtures using the
+//! Test-only helpers: build hermetic encrypted lark account fixtures using the
 //! `sqlcipher-wal` page cipher so driver tests never need real user databases.
 
 use std::fs;
@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use sqlcipher_wal::{build_frame, encrypt_page, parse_wal, CipherProfile, WalHeader, PAGE_SIZE, WAL_HEADER_SIZE};
 
-use crate::driver::{DriverConfig, XrmDriver};
+use crate::driver::{DriverConfig, LarkDriver};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -25,7 +25,7 @@ pub struct FixtureAccount {
 fn temp_root(tag: &str) -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("xrmfx-{tag}-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("larkfx-{tag}-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let _ = nanos;
@@ -157,7 +157,7 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
             VALUES ('c-deleted', 1, 'Deleted Chat', 1735000009, 'u-bob', 1);",
     );
     write_encrypted(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         &im_plain,
         &plain_dir.join("im.db-wal"),
@@ -204,7 +204,7 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
             VALUES ('m-deleted', 'c-pin', 'u-bob', 4, 'deleted message', 1735000009, 1735000009, 0, 1, NULL, NULL, NULL);",
     );
     write_encrypted(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         &msg_plain,
         &plain_dir.join("messages.db-wal"),
@@ -237,7 +237,7 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
             VALUES ('u-bot', 'Helper Bot', NULL, NULL, 2, NULL, 1735000000);",
     );
     write_encrypted(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         &contact_plain,
         &plain_dir.join("contact.db-wal"),
@@ -279,7 +279,7 @@ impl FixtureAccount {
     #[allow(clippy::too_many_arguments)]
     pub fn append_message(
         &self,
-        _driver: &XrmDriver,
+        _driver: &LarkDriver,
         msg_id: &str,
         chat_id: &str,
         sender_id: &str,
@@ -312,7 +312,7 @@ impl FixtureAccount {
         drop(conn);
         // Re-encrypt plain db + WAL into the account dir.
         write_encrypted(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &self.key,
             &plain,
             &self.plain_dir.join("messages.db-wal"),
@@ -334,7 +334,7 @@ impl FixtureAccount {
         .unwrap();
         drop(conn);
         write_encrypted(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &self.key,
             &plain,
             &self.plain_dir.join("messages.db-wal"),

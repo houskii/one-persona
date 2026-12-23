@@ -35,7 +35,7 @@ fn key_for(seed: u8) -> [u8; 32] {
 fn encrypt_db(plain: &[u8], key: &[u8; 32]) -> Vec<u8> {
     let mut enc = Vec::with_capacity(plain.len());
     for (i, page) in plain.chunks(PAGE_SIZE).enumerate() {
-        enc.extend_from_slice(&encrypt_page(CipherProfile::Xrm, key, (i + 1) as u32, page).unwrap());
+        enc.extend_from_slice(&encrypt_page(CipherProfile::Lark, key, (i + 1) as u32, page).unwrap());
     }
     enc
 }
@@ -102,7 +102,7 @@ fn encrypt_plain_wal_frames(
     let mut ck = prev_ck;
     for frame in &parsed.committed {
         let (fb, next) = build_frame(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             key,
             header.magic,
             frame.header.page_no,
@@ -176,7 +176,7 @@ fn committed_plus_trailing_uncommitted_then_new_commit_incremental_refresh_succe
     //  - the trailing uncommitted frame carries a unique page content
     let uncommitted_page = vec![0xABu8; PAGE_SIZE];
     let (fb_uncommitted, ck_after_uncommitted) = build_frame(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         header.magic,
         2,
@@ -194,7 +194,7 @@ fn committed_plus_trailing_uncommitted_then_new_commit_incremental_refresh_succe
     //    (the uncommitted one, as a real writer would)
     let f2 = &plain_frames_2[0];
     let (fb2, _) = build_frame(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         header.magic,
         f2.header.page_no,
@@ -214,7 +214,7 @@ fn committed_plus_trailing_uncommitted_then_new_commit_incremental_refresh_succe
     // First refresh sees: batch1 committed + uncommitted tail (no commit 2).
     fs::write(&src_wal, &enc_wal).unwrap();
 
-    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Lark, key).unwrap();
     assert_eq!(mirror.refresh().unwrap(), RefreshOutcome::Rebuilt);
     assert_eq!(count_rows(&mirror), 5, "3 baseline + 2 committed; uncommitted frame ignored");
 
@@ -262,7 +262,7 @@ fn trailing_corrupt_frame_after_committed_prefix_is_ignored() {
     // A full-size trailing frame whose bytes are garbage: the page data no
     // longer matches the checksum recorded in the frame header.
     let mut corrupt = build_frame(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         header.magic,
         2,
@@ -297,7 +297,7 @@ fn trailing_corrupt_frame_after_committed_prefix_is_ignored() {
     let src_wal = src_dir.join("messages.db-wal");
     fs::write(&src_db, &enc_db).unwrap();
     fs::write(&src_wal, &wal_corrupt).unwrap();
-    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Lark, key).unwrap();
     assert_eq!(mirror.refresh().unwrap(), RefreshOutcome::Rebuilt);
     assert_eq!(count_rows(&mirror), 3, "2 baseline + 1 committed before the corrupt tail");
 
@@ -325,7 +325,7 @@ fn trailing_corrupt_frame_after_committed_prefix_is_ignored() {
     // chain from.
     let corrupt_header = sqlcipher_wal::WalFrameHeader::parse(&corrupt[..24]).unwrap();
     let (fb2, _) = build_frame(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         header.magic,
         f2.header.page_no,
@@ -379,14 +379,14 @@ fn incremental_refresh_with_corrupt_trailing_frame_recovers_committed_prefix() {
     fs::write(&src_db, &enc_db).unwrap();
     fs::write(&src_wal, &enc_wal).unwrap();
 
-    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&dir.join("work"), &src_db, CipherProfile::Lark, key).unwrap();
     assert_eq!(mirror.refresh().unwrap(), RefreshOutcome::Rebuilt);
     assert_eq!(count_rows(&mirror), 3);
     assert_eq!(mirror.refresh().unwrap(), RefreshOutcome::Unchanged);
 
     // Append a corrupt uncommitted frame (no commit after it).
     let mut corrupt = build_frame(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         header.magic,
         2,

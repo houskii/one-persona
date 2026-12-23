@@ -1,13 +1,13 @@
 {
   "protocol_version": "1.0",
-  "id": "im-shadow-xrm-read",
-  "name": "im-shadow xrm read driver",
+  "id": "im-shadow-lark-read",
+  "name": "im-shadow lark read driver",
   "version": "0.1.0",
-  "description": "Read-only SQLCipher/WAL mirror driver for the xrm source (cannot write).",
+  "description": "Read-only SQLCipher/WAL mirror driver for the lark source (cannot write).",
   "role": "read",
   "runtime": {
     "kind": "stdio",
-    "command": ["im-shadow-xrm-read"]
+    "command": ["im-shadow-lark-read"]
   },
   "capabilities": [
     "read.conversations.list",

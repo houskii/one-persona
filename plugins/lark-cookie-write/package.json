@@ -1,8 +1,8 @@
 {
-  "name": "@one-persona/xrm-cookie-write",
+  "name": "@one-persona/lark-cookie-write",
   "version": "0.1.0",
   "private": true,
-  "description": "xrm cookie-authenticated HTTP write driver plugin for One Persona v2 (stdio plugin).",
+  "description": "lark cookie-authenticated HTTP write driver plugin for One Persona v2 (stdio plugin).",
   "type": "module",
   "sideEffects": false,
   "exports": {

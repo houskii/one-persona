@@ -1,6 +1,6 @@
 /**
- * Cross-process E2E: the real TS `xrm-cookie-write` plugin (via the stdio
- * plugin SDK) mounted on `op-contextd` as the write driver for source `xrm`,
+ * Cross-process E2E: the real TS `lark-cookie-write` plugin (via the stdio
+ * plugin SDK) mounted on `op-contextd` as the write driver for source `lark`,
  * talking to a local mock HTTP endpoint with cookie auth.
  *
  * Covers:
@@ -22,12 +22,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ContextdClient } from "@one-persona/plugin-sdk";
 
 const here = dirname(fileURLToPath(import.meta.url));
-/** plugins/xrm-cookie-write/test -> repo root */
+/** plugins/lark-cookie-write/test -> repo root */
 const REPO_ROOT = resolve(here, "..", "..", "..");
 const BIN = resolve(REPO_ROOT, "target", "debug", "op-contextd");
 const SDK_DIST = resolve(REPO_ROOT, "packages", "plugin-sdk", "dist", "index.js");
-const PLUGIN_DIST = resolve(REPO_ROOT, "plugins", "xrm-cookie-write", "dist", "cli.js");
-const SHIPPED_MANIFEST = resolve(REPO_ROOT, "plugins", "xrm-cookie-write", "one-persona-plugin.json");
+const PLUGIN_DIST = resolve(REPO_ROOT, "plugins", "lark-cookie-write", "dist", "cli.js");
+const SHIPPED_MANIFEST = resolve(REPO_ROOT, "plugins", "lark-cookie-write", "one-persona-plugin.json");
 
 function ensureBinaries(): void {
   const cargoHome = resolve(REPO_ROOT, ".cargo-home");
@@ -39,7 +39,7 @@ function ensureBinaries(): void {
     execFileSync("pnpm", ["--filter", "@one-persona/plugin-sdk", "build"], { cwd: REPO_ROOT, stdio: "pipe" });
   }
   if (!existsSync(PLUGIN_DIST)) {
-    execFileSync("pnpm", ["--filter", "@one-persona/xrm-cookie-write", "build"], { cwd: REPO_ROOT, stdio: "pipe" });
+    execFileSync("pnpm", ["--filter", "@one-persona/lark-cookie-write", "build"], { cwd: REPO_ROOT, stdio: "pipe" });
   }
   if (!existsSync(BIN)) {
     execFileSync("cargo", ["build", "-p", "contextd"], { cwd: REPO_ROOT, stdio: "pipe", env });
@@ -53,26 +53,26 @@ import { runStdioPlugin } from ${JSON.stringify(distImport)};
 const manifest = ${manifestJson};
 const observedFile = ${JSON.stringify(observedFile)};
 const conversation = {
-  urn: "op://xrm/conversation/ch-1",
-  source_id: "xrm",
+  urn: "op://lark/conversation/ch-1",
+  source_id: "lark",
   native_id: "ch-1",
-  title: "xrm mock chat",
+  title: "lark mock chat",
   kind: "dm",
   updated_at_ms: 1735000000000,
   unread_count: 0,
   muted: false,
   pinned: false,
   capabilities: { can_read: true, can_write: true, write_mode: "confirm" },
-  ext: { xrm: { chat_type: "dm" } },
+  ext: { lark: { chat_type: "dm" } },
 };
 const readObserved = () => {
   if (!existsSync(observedFile)) return [];
   return readFileSync(observedFile, "utf8").split("\\n").filter(Boolean).map((line, i) => {
     const rec = JSON.parse(line);
     return {
-      urn: "op://xrm/message/" + rec.message_id,
+      urn: "op://lark/message/" + rec.message_id,
       conversation_urn: conversation.urn,
-      source_id: "xrm",
+      source_id: "lark",
       native_id: rec.message_id,
       sender: { id: "me", name: "Me" },
       is_mine: true,
@@ -80,7 +80,7 @@ const readObserved = () => {
       content_type: "text",
       text: rec.text,
       status: "normal",
-      ext: { xrm: { idempotency_key: rec.idempotency_key } },
+      ext: { lark: { idempotency_key: rec.idempotency_key } },
     };
   });
 };
@@ -176,7 +176,7 @@ async function waitForExit(child: ChildProcess, timeoutMs = 10_000): Promise<voi
   });
 }
 
-describe("xrm-cookie-write plugin + op-contextd E2E", () => {
+describe("lark-cookie-write plugin + op-contextd E2E", () => {
   let root: string;
   let socketPath: string;
   let stateDir: string;
@@ -188,7 +188,7 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
 
   beforeAll(async () => {
     ensureBinaries();
-    root = mkdtempSync(join(tmpdir(), "xrm-cookie-e2e-"));
+    root = mkdtempSync(join(tmpdir(), "lark-cookie-e2e-"));
     socketPath = join(root, "contextd.sock");
     stateDir = join(root, "state");
     cookiePath = join(root, "web-cookies.json");
@@ -203,8 +203,8 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
     mkdirSync(dirname(readManifestPath), { recursive: true });
     const readManifest = {
       protocol_version: "1.0",
-      id: "xrm-mock-read",
-      name: "xrm mock read driver (observes the write)",
+      id: "lark-mock-read",
+      name: "lark mock read driver (observes the write)",
       version: "0.1.0",
       role: "read",
       runtime: { kind: "stdio", command: ["node", readScript] },
@@ -232,9 +232,9 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
       JSON.stringify(
         {
           sources: {
-            xrm: {
-              read_driver: "xrm-mock-read",
-              write_driver: "xrm-cookie-write",
+            lark: {
+              read_driver: "lark-mock-read",
+              write_driver: "lark-cookie-write",
               write_enabled: true,
               write_policy: { default: "confirm", whitelist_targets: [], rate_limit_per_hour: 100 },
               write_transport: "http",
@@ -293,7 +293,7 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
     }
   }, 60_000);
 
-  it("actions.list exposes xrm-cookie-write actions", async () => {
+  it("actions.list exposes lark-cookie-write actions", async () => {
     const actions = await client.listActions();
     const names = actions.items.flatMap((i) => i.actions.map((a) => a.name)).sort();
     expect(names).toEqual(["react", "reply_message", "send_message"]);
@@ -301,10 +301,10 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
 
   it("request -> approve -> cookie plugin POSTs to mock endpoint -> awaiting_receipt -> read observes -> verified", async () => {
     const requested = await client.requestAction({
-      source_id: "xrm",
+      source_id: "lark",
       action: "send_message",
-      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hello from xrm cookie write" },
-      idempotency_key: "xrm-e2e-idem-1",
+      args: { conversation_urn: "op://lark/conversation/ch-1", text: "hello from lark cookie write" },
+      idempotency_key: "lark-e2e-idem-1",
       requested_by: "e2e-user",
     });
     expect(requested.outcome).toBe("approval_required");
@@ -324,18 +324,18 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
     const req = mock.requests[0]!;
     expect(req.url).toBe("/api/messages");
     expect(req.cookie).toBe("sid=e2e-cookie; csrf=e2e-csrf");
-    expect(req.idempotencyKey).toBe("xrm-e2e-idem-1");
+    expect(req.idempotencyKey).toBe("lark-e2e-idem-1");
     expect(req.body).toMatchObject({
       conversation_id: "ch-1",
-      text: "hello from xrm cookie write",
-      idempotency_key: "xrm-e2e-idem-1",
+      text: "hello from lark cookie write",
+      idempotency_key: "lark-e2e-idem-1",
     });
 
     // The read driver observes the message on the read channel.
     const observed = await client.listMessages({ conversation_id: "ch-1" });
     expect(observed.items.length).toBe(1);
-    expect(observed.items[0]!.text).toBe("hello from xrm cookie write");
-    expect(observed.items[0]!.source_id).toBe("xrm");
+    expect(observed.items[0]!.text).toBe("hello from lark cookie write");
+    expect(observed.items[0]!.source_id).toBe("lark");
 
     const verified = await client.verifyReceipt({ approval_id: approvalId, verified: true, actor: "e2e-read" });
     expect(verified.state).toBe("verified");
@@ -345,10 +345,10 @@ describe("xrm-cookie-write plugin + op-contextd E2E", () => {
 
   it("timeout path: execute call times out -> awaiting_receipt -> verifyReceipt(false) -> unconfirmed", async () => {
     const requested = await client.requestAction({
-      source_id: "xrm",
+      source_id: "lark",
       action: "send_message",
-      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "slow-timeout" },
-      idempotency_key: "xrm-e2e-idem-timeout",
+      args: { conversation_urn: "op://lark/conversation/ch-1", text: "slow-timeout" },
+      idempotency_key: "lark-e2e-idem-timeout",
       requested_by: "e2e-user",
     });
     expect(requested.outcome).toBe("approval_required");

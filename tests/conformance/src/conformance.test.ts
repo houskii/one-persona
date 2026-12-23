@@ -98,7 +98,7 @@ describe("protocol invariants beyond fixtures", () => {
 
     const nonGui = {
       default: "allow_whitelist",
-      whitelist_targets: ["op://xrm/conversation/123"],
+      whitelist_targets: ["op://lark/conversation/123"],
       transport: "http",
     };
     expect(getValidator("WritePolicy")(nonGui).ok).toBe(true);

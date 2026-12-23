@@ -1,4 +1,4 @@
-//! xrm read-only driver core: mirrors `messages.db`, `im.db` and `contact.db`
+//! lark read-only driver core: mirrors `messages.db`, `im.db` and `contact.db`
 //! through [`sqlcipher_wal`] and serves the canonical `read.*` RPCs plus
 //! `message.created` events.
 //!
@@ -6,7 +6,7 @@
 //! access happens in the mirror engine, and SQLite is only ever pointed at
 //! the private decrypted mirror under a workspace directory.
 //!
-//! The table layouts match the real `xrm` / Demo-IM SQLite schema:
+//! The table layouts match the real `lark` / Demo-IM SQLite schema:
 //! - `im.db` `chats (id, type_, name, last_message_id, last_message_position,
 //!   update_time, chatter_id, description, owner_id, chatter_count,
 //!   user_count, is_archived, is_deleted, is_shortcut, create_time, tenant_id)`
@@ -29,8 +29,8 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use sqlcipher_wal::{verify_page1, CipherProfile, KeyStore, MirrorError, SqlCipherMirror, TransientMirrorError};
 
-pub const SOURCE_ID: &str = "xrm";
-pub const DRIVER_ID: &str = "im-shadow-xrm-read";
+pub const SOURCE_ID: &str = "lark";
+pub const DRIVER_ID: &str = "im-shadow-lark-read";
 
 /// Driver config (from `plugin.initialize` params.config).
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -56,7 +56,7 @@ pub struct AccountResolution {
     pub hint: Option<String>,
 }
 
-/// A loaded snapshot of the xrm database (tables in the private mirrors).
+/// A loaded snapshot of the lark database (tables in the private mirrors).
 #[derive(Debug, Clone)]
 pub struct ChatRow {
     pub chat_id: String,
@@ -89,7 +89,7 @@ pub struct MessageRow {
     pub rich_blocks_json: Option<String>,
     pub card_json: Option<String>,
     pub raw_json: Option<String>,
-    /// `ext.xrm` extras (msg_type, root_id, segments …).
+    /// `ext.lark` extras (msg_type, root_id, segments …).
     pub ext: JsonObject,
 }
 
@@ -384,9 +384,9 @@ fn leaf_text(payload: &[u8]) -> Option<String> {
     if trimmed.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return None;
     }
-    // A single character is too small to be a message leaf (typically a
-    // marker/punctuation byte in the wire format).
-    if trimmed.chars().count() <= 1 {
+    // A single ASCII character is too small to be a message leaf (typically a
+    // marker/punctuation byte in the wire format); preserve single CJK chars.
+    if trimmed.chars().count() == 1 && trimmed.is_ascii() {
         return None;
     }
     // Pure numeric ID.
@@ -451,15 +451,34 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Default root that contains per-account subdirectories for xrm.
+/// Default root that contains per-account subdirectories for lark.
+///
+/// Honors `IM_SHADOW_LARK_ROOT` first; otherwise checks the real macOS desktop
+/// client directory `~/Library/Application Support/LarkShell/sdk_storage` and
+/// falls back to `~/.im-shadow/lark`.
 fn default_accounts_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("IM_SHADOW_XRM_ROOT") {
+    if let Some(root) = std::env::var_os("IM_SHADOW_LARK_ROOT") {
         return PathBuf::from(root);
     }
+    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mac_root = home
+        .join("Library")
+        .join("Application Support")
+        .join("LarkShell")
+        .join("sdk_storage");
+    if mac_root.is_dir() {
+        return mac_root;
+    }
+    home.join(".im-shadow").join("lark")
+}
+
+/// Default `keys.json` location for lark (`~/.im-shadow/lark/keys.json`).
+fn default_keys_path() -> PathBuf {
     home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".im-shadow")
-        .join("xrm")
+        .join("lark")
+        .join("keys.json")
 }
 
 fn newest_mtime(paths: &[&Path]) -> Option<SystemTime> {
@@ -469,23 +488,23 @@ fn newest_mtime(paths: &[&Path]) -> Option<SystemTime> {
         .max()
 }
 
-/// Does `dir` look like an account dir with xrm databases?
+/// Does `dir` look like an account dir with lark databases?
 fn dir_has_databases(dir: &Path) -> bool {
     dir.join("messages.db").is_file() || dir.join("im.db").is_file()
 }
 
 /// Verify that `db_path` is encrypted with a key from `keys`: read exactly
 /// page 1 (4096 bytes, read-only `File::open`) and run
-/// `verify_page1(CipherProfile::Xrm, key, &page1)`. When the key store records
+/// `verify_page1(CipherProfile::Lark, key, &page1)`. When the key store records
 /// a `salt_hex` for the db, it must match `page1[0..16]`.
-fn page1_matches_xrm(db_path: &Path, keys: &KeyStore, db_name: &str) -> bool {
+fn page1_matches_lark(db_path: &Path, keys: &KeyStore, db_name: &str) -> bool {
     let Some(key) = keys.get(db_name) else { return false };
     let Ok(mut file) = std::fs::File::open(db_path) else { return false };
     let mut page1 = vec![0u8; sqlcipher_wal::PAGE_SIZE];
     if std::io::Read::read_exact(&mut file, &mut page1).is_err() {
         return false;
     }
-    if !verify_page1(CipherProfile::Xrm, key, &page1) {
+    if !verify_page1(CipherProfile::Lark, key, &page1) {
         return false;
     }
     if let Some(salt) = keys.get_salt(db_name) {
@@ -507,7 +526,7 @@ fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
         }
         // Try the basename key and, when the account dir lives inside a
         // `db_storage`-style layout, the relative path key too.
-        if keys.get(name).is_some() && page1_matches_xrm(&path, keys, name) {
+        if keys.get(name).is_some() && page1_matches_lark(&path, keys, name) {
             return true;
         }
     }
@@ -520,23 +539,30 @@ fn keys_match_account(keys: &KeyStore, account_dir: &Path) -> bool {
 ///   `keys_path` → `<source_dir>/keys.json` → `<source_dir>/../keys.json` →
 ///   default root `keys.json`).
 /// - Otherwise scan the default accounts root for subdirectories containing
-///   xrm databases and pick the newest one whose page 1 verifies against a
+///   lark databases and pick the newest one whose page 1 verifies against a
 ///   key in `keys.json`. A newer account dir that does not verify yields a
 ///   hint.
 pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, DriverError> {
     let root = default_accounts_root();
-    let default_keys = root.join("keys.json");
+    let default_keys = {
+        let in_root = root.join("keys.json");
+        if in_root.is_file() {
+            in_root
+        } else {
+            default_keys_path()
+        }
+    };
     let explicit_keys = config
         .keys_path
         .as_ref()
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("IM_SHADOW_XRM_KEYS").map(PathBuf::from));
+        .or_else(|| std::env::var_os("IM_SHADOW_LARK_KEYS").map(PathBuf::from));
 
     if let Some(source_dir) = &config.source_dir {
         let dir = PathBuf::from(source_dir);
         if !dir.is_dir() {
             return Err(DriverError::AuthRequired(format!(
-                "xrm source_dir does not exist: {}",
+                "lark source_dir does not exist: {}",
                 dir.display()
             )));
         }
@@ -564,7 +590,7 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
         Ok(e) => e,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(DriverError::AuthRequired(format!(
-                "xrm account root not found: {} (set config.source_dir or config.keys_path)",
+                "lark account root not found: {} (set config.source_dir or config.keys_path)",
                 root.display()
             )));
         }
@@ -582,7 +608,7 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     if candidates.is_empty() {
         return Err(DriverError::AuthRequired(format!(
-            "no xrm account directory with messages.db/im.db found under {}",
+            "no lark account directory with messages.db/im.db found under {}",
             root.display()
         )));
     }
@@ -592,7 +618,7 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
         Ok(k) => k,
         Err(_) => {
             return Err(DriverError::AuthRequired(format!(
-                "xrm keys.json not found or invalid at {}; provide the SQLCipher keys file (config.keys_path) to read the encrypted databases",
+                "lark keys.json not found or invalid at {}; provide the SQLCipher keys file (config.keys_path) to read the encrypted databases",
                 key_path.display()
             )));
         }
@@ -610,14 +636,14 @@ pub fn resolve_account(config: &DriverConfig) -> Result<AccountResolution, Drive
         }
         if hint.is_none() {
             hint = Some(format!(
-                "newest xrm account {} has no matching key in {}; falling back to an older account",
+                "newest lark account {} has no matching key in {}; falling back to an older account",
                 dir.display(),
                 key_path.display()
             ));
         }
     }
     Err(DriverError::AuthRequired(format!(
-        "no xrm account under {} matches keys in {}; update keys.json for the newest account",
+        "no lark account under {} matches keys in {}; update keys.json for the newest account",
         root.display(),
         key_path.display()
     )))
@@ -636,7 +662,7 @@ fn load_keys(path: &Path) -> Result<KeyStore, DriverError> {
 fn load_keys_or_auth(path: &Path) -> Result<KeyStore, DriverError> {
     load_keys(path).map_err(|_| {
         DriverError::AuthRequired(format!(
-            "xrm keys.json not found or invalid at {}; provide the SQLCipher keys file (config.keys_path) to read the encrypted databases",
+            "lark keys.json not found or invalid at {}; provide the SQLCipher keys file (config.keys_path) to read the encrypted databases",
             path.display()
         ))
     })
@@ -656,8 +682,8 @@ struct Watermark {
     ids_at_watermark: HashSet<String>,
 }
 
-/// The live xrm driver: mirrors the 3 databases and serves queries.
-pub struct XrmDriver {
+/// The live lark driver: mirrors the 3 databases and serves queries.
+pub struct LarkDriver {
     pub config: DriverConfig,
     pub workspace: PathBuf,
     pub account_dir: PathBuf,
@@ -673,7 +699,7 @@ pub struct XrmDriver {
     pub last_error: Option<String>,
 }
 
-impl XrmDriver {
+impl LarkDriver {
     pub fn open(config: DriverConfig, workspace: PathBuf) -> Result<Self, DriverError> {
         let resolution = resolve_account(&config)?;
         let mut driver = Self {
@@ -707,14 +733,14 @@ impl XrmDriver {
                 // one that must have a key (checked by resolve_account).
                 if name == "messages.db" {
                     return Err(DriverError::AuthRequired(format!(
-                        "xrm keys.json has no key for {name} ({})",
+                        "lark keys.json has no key for {name} ({})",
                         path.display()
                     )));
                 }
                 continue;
             };
             let per_db_ws = self.workspace.join(name);
-            let mirror = SqlCipherMirror::new(&per_db_ws, &path, CipherProfile::Xrm, key)?;
+            let mirror = SqlCipherMirror::new(&per_db_ws, &path, CipherProfile::Lark, key)?;
             mirror.refresh()?;
             self.mirrors.insert(name.to_string(), Arc::new(mirror));
         }
@@ -788,7 +814,7 @@ impl XrmDriver {
         f: impl FnOnce(&Connection) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         let mirror = self.mirror(name).ok_or_else(|| {
-            DriverError::AuthRequired(format!("xrm database {name} is not available"))
+            DriverError::AuthRequired(format!("lark database {name} is not available"))
         })?;
         mirror
             .with_read_conn(|conn| {
@@ -1158,7 +1184,7 @@ impl XrmDriver {
             last_message_preview: chat.last_msg_preview.clone(),
             capabilities: ConversationCapabilities {
                 can_read: true,
-                // The xrm source has a write path via the cookie-write driver.
+                // The lark source has a write path via the cookie-write driver.
                 can_write: true,
                 write_mode: WriteMode::Confirm,
             },
@@ -1610,7 +1636,7 @@ fn map_message_row_inner(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> 
     })
 }
 
-/// Extract the last path segment after `marker` (e.g. `op://xrm/conversation/42`
+/// Extract the last path segment after `marker` (e.g. `op://lark/conversation/42`
 /// → `42`).
 fn extract_native(raw: &str, marker: &str) -> String {
     match raw.split_once(marker) {
@@ -1658,7 +1684,7 @@ mod tests {
 
     #[test]
     fn extract_native_handles_urn_and_plain() {
-        assert_eq!(extract_native("op://xrm/conversation/c1", "conversation/"), "c1");
+        assert_eq!(extract_native("op://lark/conversation/c1", "conversation/"), "c1");
         assert_eq!(extract_native("c1", "conversation/"), "c1");
     }
 
@@ -1761,14 +1787,14 @@ mod tests {
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
         };
-        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
         let msg = driver
             .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-blob"}))
             .unwrap();
         assert_eq!(msg["message"]["content_type"], "text");
         assert_eq!(msg["message"]["text"], "meet at 3pm room 4");
-        assert_eq!(msg["message"]["ext"]["xrm"]["msg_type"], "text");
-        assert_eq!(msg["message"]["ext"]["xrm"]["segments"], json!(["meet", "at", "3pm", "room", "4"]));
+        assert_eq!(msg["message"]["ext"]["lark"]["msg_type"], "text");
+        assert_eq!(msg["message"]["ext"]["lark"]["segments"], json!(["meet", "at", "3pm", "room", "4"]));
     }
 
     #[test]
@@ -1780,7 +1806,7 @@ mod tests {
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
         };
-        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
         // limit=2 -> newest 2 of the 5 messages (m-5, m-4), NOT the oldest.
         let page = driver
             .list_messages(&json!({"conversation_id": "c-pin", "limit": 2}))
@@ -1813,7 +1839,7 @@ mod tests {
 
     #[test]
     fn auto_discovers_newest_matching_account_dir_when_source_dir_omitted() {
-        let root = std::env::temp_dir().join(format!("xrmfx-root-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("larkfx-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let fx_old = fixture_account("disc-old");
@@ -1835,9 +1861,9 @@ mod tests {
             .write(true)
             .open(new_dir.join("messages.db"))
             .map(|f| f.set_modified(newer));
-        std::env::set_var("IM_SHADOW_XRM_ROOT", &root);
+        std::env::set_var("IM_SHADOW_LARK_ROOT", &root);
         let res = resolve_account(&DriverConfig::default());
-        std::env::remove_var("IM_SHADOW_XRM_ROOT");
+        std::env::remove_var("IM_SHADOW_LARK_ROOT");
         let res = res.expect("auto-discovery should resolve the newest account");
         assert_eq!(res.account_dir, new_dir);
         // With no keys at all, auth_required with guidance.
@@ -1863,7 +1889,7 @@ mod tests {
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
         };
-        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
 
         let list = driver.list_conversations(&json!({})).unwrap();
         let items = list["items"].as_array().unwrap();
@@ -1871,8 +1897,8 @@ mod tests {
         // Pinned first.
         let first = &items[0];
         assert_eq!(first["native_id"], "c-pin");
-        assert_eq!(first["source_id"], "xrm");
-        assert_eq!(first["urn"], "op://xrm/conversation/c-pin");
+        assert_eq!(first["source_id"], "lark");
+        assert_eq!(first["urn"], "op://lark/conversation/c-pin");
         assert_eq!(first["kind"], "group");
         assert_eq!(first["pinned"], true);
         assert_eq!(first["capabilities"]["can_read"], true);
@@ -1889,17 +1915,17 @@ mod tests {
         assert_eq!(newest["text"], "fifth newest");
         // m-2 (Bob, rich_text) carries the reply reference and thread.
         let rich = m.iter().find(|x| x["native_id"] == "m-2").unwrap();
-        assert_eq!(rich["source_id"], "xrm");
-        assert!(rich["urn"].as_str().unwrap().starts_with("op://xrm/message/"));
-        assert_eq!(rich["conversation_urn"], "op://xrm/conversation/c-pin");
+        assert_eq!(rich["source_id"], "lark");
+        assert!(rich["urn"].as_str().unwrap().starts_with("op://lark/message/"));
+        assert_eq!(rich["conversation_urn"], "op://lark/conversation/c-pin");
         assert_eq!(rich["content_type"], "rich_text");
         assert_eq!(rich["sender"]["name"], "Bob");
         assert_eq!(rich["is_mine"], false);
         assert_eq!(rich["text"], "rich reply");
-        assert_eq!(rich["reply_to_urn"], "op://xrm/message/m-1");
-        assert_eq!(rich["thread_urn"], "op://xrm/thread/t-1");
-        assert_eq!(rich["ext"]["xrm"]["msg_type"], "rich_text");
-        assert_eq!(rich["ext"]["xrm"]["root_id"], "m-1");
+        assert_eq!(rich["reply_to_urn"], "op://lark/message/m-1");
+        assert_eq!(rich["thread_urn"], "op://lark/thread/t-1");
+        assert_eq!(rich["ext"]["lark"]["msg_type"], "rich_text");
+        assert_eq!(rich["ext"]["lark"]["root_id"], "m-1");
         // m-3 is edited -> status edited.
         let edited = m.iter().find(|x| x["native_id"] == "m-3").unwrap();
         assert_eq!(edited["status"], "edited");
@@ -1934,7 +1960,7 @@ mod tests {
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
         };
-        let driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
 
         // c-pin has 5 messages (m-1..m-5 with ascending timestamps).
         let first = driver
@@ -2000,7 +2026,7 @@ mod tests {
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
         };
-        let mut driver = XrmDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let mut driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
         assert!(driver.poll_new_messages().unwrap().is_empty());
 
         // Commit a new message to the source via the fixture's reopen helper.
@@ -2009,8 +2035,8 @@ mod tests {
         assert_eq!(events.len(), 1, "exactly one new message event: {:?}", events.iter().map(|e| &e.event_id).collect::<Vec<_>>());
         let e = &events[0];
         assert_eq!(e.event_type, ContextEventType::MessageCreated);
-        assert_eq!(e.source_id, "xrm");
-        assert_eq!(e.driver_id, "im-shadow-xrm-read");
+        assert_eq!(e.source_id, "lark");
+        assert_eq!(e.driver_id, "im-shadow-lark-read");
         assert_eq!(e.payload.get("native_id").and_then(|v| v.as_str()), Some("m-new"));
         // Second poll: no duplicate.
         assert!(driver.poll_new_messages().unwrap().is_empty());

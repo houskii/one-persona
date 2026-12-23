@@ -4,7 +4,7 @@ members = [
     "crates/protocol-wire",
     "crates/contextd",
     "crates/sqlcipher-wal",
-    "crates/im-shadow-xrm-read",
+    "crates/im-shadow-lark-read",
     "crates/im-shadow-wechat-read",
     "crates/wechat-gui-write",
 ]

@@ -1,6 +1,6 @@
 //! Phase 2 heterogeneous E2E:
 //!
-//! - source `xrm`: Rust `im-shadow-xrm-read` (read) + TS `xrm-cookie-write`
+//! - source `lark`: Rust `im-shadow-lark-read` (read) + TS `lark-cookie-write`
 //!   (write over a local mock HTTP server with cookie auth)
 //! - source `wechat`: Rust `im-shadow-wechat-read` (read) + Rust
 //!   `wechat-gui-write` (reserved GUI write skeleton)
@@ -12,8 +12,8 @@
 //!    `Message` + `ext.wechat` + `event.emit`), `wechat-gui-write` reports
 //!    `health.status == "unimplemented"`, and `actions.execute` returns
 //!    `-32006 unimplemented`.
-//! 3. `xrm` reads from synthetic encrypted xrm databases, writes via
-//!    `xrm-cookie-write` to the local mock HTTP server, and verifies the
+//! 3. `lark` reads from synthetic encrypted lark databases, writes via
+//!    `lark-cookie-write` to the local mock HTTP server, and verifies the
 //!    receipt (`awaiting_receipt -> verified`).
 
 use std::fs;
@@ -128,16 +128,16 @@ fn write_encrypted(profile: CipherProfile, key: &[u8; 32], plain_db: &Path, out_
     fs::write(&out_wal, &enc_wal).unwrap();
 }
 
-struct XrmFixture {
+struct LarkFixture {
     account_dir: PathBuf,
     keys_path: PathBuf,
     key: [u8; 32],
     plain_dir: PathBuf,
 }
 
-fn build_xrm_fixture(root: &Path) -> XrmFixture {
-    let account_dir = root.join("xrm-account");
-    let plain_dir = root.join("xrm-plain");
+fn build_lark_fixture(root: &Path) -> LarkFixture {
+    let account_dir = root.join("lark-account");
+    let plain_dir = root.join("lark-plain");
     fs::create_dir_all(&account_dir).unwrap();
     fs::create_dir_all(&plain_dir).unwrap();
     let key = key_for(3);
@@ -159,7 +159,7 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
          INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
             VALUES ('ch-dm', 1, '', 1735000001, 'u-bob', 'hi bob', 0, 0, 1734000000);",
     );
-    write_encrypted(CipherProfile::Xrm, &key, &im_plain, &account_dir.join("im.db"));
+    write_encrypted(CipherProfile::Lark, &key, &im_plain, &account_dir.join("im.db"));
 
     let msg_plain = plain_dir.join("messages.db");
     build_plain_db(
@@ -178,7 +178,7 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
          INSERT INTO messages (id, chat_id, from_id, type_, content, create_time, update_time, is_edited, is_deleted, parent_id, root_id, thread_id)
             VALUES ('m-3', 'ch-dm', 'u-bob', 4, 'hi bob', 1735000003, 1735000003, 0, 0, NULL, NULL, NULL);",
     );
-    write_encrypted(CipherProfile::Xrm, &key, &msg_plain, &account_dir.join("messages.db"));
+    write_encrypted(CipherProfile::Lark, &key, &msg_plain, &account_dir.join("messages.db"));
 
     let contact_plain = plain_dir.join("contact.db");
     build_plain_db(
@@ -195,9 +195,9 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
          INSERT INTO chatters (id, name, en_us_name, alias, type_, avatar_key, update_time)
             VALUES ('u-bot', 'Helper Bot', NULL, NULL, 2, NULL, 1735000000);",
     );
-    write_encrypted(CipherProfile::Xrm, &key, &contact_plain, &account_dir.join("contact.db"));
+    write_encrypted(CipherProfile::Lark, &key, &contact_plain, &account_dir.join("contact.db"));
 
-    let keys_path = root.join("xrm-keys.json");
+    let keys_path = root.join("lark-keys.json");
     fs::write(
         &keys_path,
         format!(
@@ -205,10 +205,10 @@ fn build_xrm_fixture(root: &Path) -> XrmFixture {
         ),
     )
     .unwrap();
-    XrmFixture { account_dir, keys_path, key, plain_dir }
+    LarkFixture { account_dir, keys_path, key, plain_dir }
 }
 
-impl XrmFixture {
+impl LarkFixture {
     /// Simulate the read channel observing a newly sent message: append it to
     /// the plaintext messages db and re-encrypt the source files.
     fn append_observed_message(&self, msg_id: &str, chat_id: &str, sender_id: &str, text: &str) {
@@ -222,7 +222,7 @@ impl XrmFixture {
         .unwrap();
         drop(conn);
         write_encrypted(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &self.key,
             &plain,
             &self.account_dir.join("messages.db"),
@@ -361,17 +361,17 @@ fn ensure_bin(package: &str, name: &str) -> PathBuf {
 
 fn ensure_ts_plugin_built() -> (PathBuf, PathBuf) {
     let root = workspace_root();
-    let cli = root.join("plugins").join("xrm-cookie-write").join("dist").join("cli.js");
+    let cli = root.join("plugins").join("lark-cookie-write").join("dist").join("cli.js");
     if !cli.is_file() {
         let status = std::process::Command::new("pnpm")
-            .args(["--filter", "@one-persona/xrm-cookie-write", "build"])
+            .args(["--filter", "@one-persona/lark-cookie-write", "build"])
             .current_dir(&root)
             .status()
-            .expect("pnpm build xrm-cookie-write");
-        assert!(status.success(), "pnpm build xrm-cookie-write failed");
+            .expect("pnpm build lark-cookie-write");
+        assert!(status.success(), "pnpm build lark-cookie-write failed");
     }
-    assert!(cli.is_file(), "xrm-cookie-write dist/cli.js missing: {}", cli.display());
-    let manifest = root.join("plugins").join("xrm-cookie-write").join("one-persona-plugin.json");
+    assert!(cli.is_file(), "lark-cookie-write dist/cli.js missing: {}", cli.display());
+    let manifest = root.join("plugins").join("lark-cookie-write").join("one-persona-plugin.json");
     (cli, manifest)
 }
 
@@ -394,7 +394,7 @@ fn shipped_manifest(rel: &str) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal local mock HTTP server for xrm-cookie-write
+// Minimal local mock HTTP server for lark-cookie-write
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -558,23 +558,23 @@ async fn wait_plugins_running(sock: &Path, expected: &[&str]) -> Value {
 // ---------------------------------------------------------------------------
 
 struct ManifestPaths {
-    xrm_read: PathBuf,
+    lark_read: PathBuf,
     wechat_read: PathBuf,
     wechat_gui_write: PathBuf,
-    xrm_cookie_write: PathBuf,
-    xrm_cookie_cli: PathBuf,
+    lark_cookie_write: PathBuf,
+    lark_cookie_cli: PathBuf,
 }
 
 fn make_manifests(root: &Path) -> ManifestPaths {
-    let xrm_bin = ensure_bin("im-shadow-xrm-read", "im-shadow-xrm-read");
+    let lark_bin = ensure_bin("im-shadow-lark-read", "im-shadow-lark-read");
     let wechat_bin = ensure_bin("im-shadow-wechat-read", "im-shadow-wechat-read");
     let gui_bin = ensure_bin("wechat-gui-write", "wechat-gui-write");
     let (cookie_cli, cookie_manifest_src) = ensure_ts_plugin_built();
     let base = root.join("manifests");
-    let xrm_read = manifest_with_command(
-        &shipped_manifest("crates/im-shadow-xrm-read/one-persona-plugin.json"),
-        &base.join("xrm-read"),
-        vec![xrm_bin.display().to_string()],
+    let lark_read = manifest_with_command(
+        &shipped_manifest("crates/im-shadow-lark-read/one-persona-plugin.json"),
+        &base.join("lark-read"),
+        vec![lark_bin.display().to_string()],
     );
     let wechat_read = manifest_with_command(
         &shipped_manifest("crates/im-shadow-wechat-read/one-persona-plugin.json"),
@@ -586,18 +586,18 @@ fn make_manifests(root: &Path) -> ManifestPaths {
         &base.join("wechat-gui-write"),
         vec![gui_bin.display().to_string()],
     );
-    let xrm_cookie_write = manifest_with_command(
+    let lark_cookie_write = manifest_with_command(
         &cookie_manifest_src,
-        &base.join("xrm-cookie-write"),
+        &base.join("lark-cookie-write"),
         vec!["node".into(), cookie_cli.display().to_string()],
     );
-    ManifestPaths { xrm_read, wechat_read, wechat_gui_write, xrm_cookie_write, xrm_cookie_cli: cookie_cli }
+    ManifestPaths { lark_read, wechat_read, wechat_gui_write, lark_cookie_write, lark_cookie_cli: cookie_cli }
 }
 
 fn build_config(
     root: &Path,
     mp: &ManifestPaths,
-    xrm: &XrmFixture,
+    lark: &LarkFixture,
     wechat: &WeChatFixture,
     wechat_policy: &str,
     cookie_path: &Path,
@@ -605,23 +605,23 @@ fn build_config(
 ) -> GatewayConfig {
     let cfg_value = json!({
         "sources": {
-            "xrm": {
-                "read_driver": "im-shadow-xrm-read",
-                "write_driver": "xrm-cookie-write",
+            "lark": {
+                "read_driver": "im-shadow-lark-read",
+                "write_driver": "lark-cookie-write",
                 "write_enabled": true,
                 "write_policy": { "default": "confirm", "whitelist_targets": [], "rate_limit_per_hour": 100 },
                 "write_transport": "http",
                 "read_plugin": {
-                    "manifest": mp.xrm_read.display().to_string(),
+                    "manifest": mp.lark_read.display().to_string(),
                     "config": {
-                        "source_dir": xrm.account_dir.display().to_string(),
-                        "keys_path": xrm.keys_path.display().to_string(),
+                        "source_dir": lark.account_dir.display().to_string(),
+                        "keys_path": lark.keys_path.display().to_string(),
                         "poll_interval_ms": 100,
                         "my_user_id": "u-me"
                     }
                 },
                 "write_plugin": {
-                    "manifest": mp.xrm_cookie_write.display().to_string(),
+                    "manifest": mp.lark_cookie_write.display().to_string(),
                     "config": {
                         "cookie_path": cookie_path.display().to_string(),
                         "gateway_base_url": gateway_base_url
@@ -655,12 +655,12 @@ fn build_config(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
+async fn heterogeneous_wechat_allow_whitelist_rejected_and_lark_e2e() {
     let root = temp_dir("het");
-    let xrm = build_xrm_fixture(&root);
+    let lark = build_lark_fixture(&root);
     let wechat = build_wechat_fixture(&root);
     let mp = make_manifests(&root);
-    let _ = &mp.xrm_cookie_cli;
+    let _ = &mp.lark_cookie_cli;
     let cookie_path = root.join("web-cookies.json");
     fs::write(&cookie_path, r#"{"cookie":"sid=het-cookie; csrf=het-csrf"}"#).unwrap();
     let mock = start_mock_http().await;
@@ -676,7 +676,7 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
         let cfg = build_config(
             &root,
             &mp,
-            &xrm,
+            &lark,
             &wechat,
             "allow_whitelist",
             &cookie_path,
@@ -698,13 +698,13 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     }
 
     // ---------------------------------------------------------------------
-    // 2. Start the gateway with confirm for wechat and confirm for xrm.
+    // 2. Start the gateway with confirm for wechat and confirm for lark.
     // ---------------------------------------------------------------------
     let state_dir = root.join("state");
     let socket_path = root.join("cd.sock");
     let store = open_state_dir(&state_dir).unwrap();
     let state = ContextdState::new(Arc::new(store), state_dir.clone(), PluginHost::new());
-    let cfg = build_config(&root, &mp, &xrm, &wechat, "confirm", &cookie_path, &gateway_base_url);
+    let cfg = build_config(&root, &mp, &lark, &wechat, "confirm", &cookie_path, &gateway_base_url);
     apply_config(&state, &cfg).await.expect("apply_config");
     let (tx, rx) = tokio::sync::watch::channel(false);
     let server_state = state.clone();
@@ -715,8 +715,8 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     wait_for_socket(&socket_path).await;
 
     let expected_plugins = [
-        "im-shadow-xrm-read",
-        "xrm-cookie-write",
+        "im-shadow-lark-read",
+        "lark-cookie-write",
         "im-shadow-wechat-read",
         "wechat-gui-write",
     ];
@@ -888,19 +888,19 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
         .contains("not yet implemented"));
 
     // ---------------------------------------------------------------------
-    // 3. xrm: read from synthetic encrypted DBs, write via xrm-cookie-write
+    // 3. lark: read from synthetic encrypted DBs, write via lark-cookie-write
     //    to the local mock HTTP server, verify receipt.
     // ---------------------------------------------------------------------
     let resp = rpc(
         &socket_path,
-        json!({"jsonrpc":"2.0","id":20,"method":"read.conversations.list","params":{"source_id":"xrm"}}),
+        json!({"jsonrpc":"2.0","id":20,"method":"read.conversations.list","params":{"source_id":"lark"}}),
     )
     .await;
     let convs = resp["result"]["items"].as_array().cloned().unwrap_or_default();
-    assert_eq!(convs.len(), 2, "xrm conversations: {resp}");
+    assert_eq!(convs.len(), 2, "lark conversations: {resp}");
     let pinned = convs.iter().find(|c| c["native_id"] == "ch-pin").unwrap();
-    assert_eq!(pinned["source_id"], "xrm");
-    assert_eq!(pinned["urn"], "op://xrm/conversation/ch-pin");
+    assert_eq!(pinned["source_id"], "lark");
+    assert_eq!(pinned["urn"], "op://lark/conversation/ch-pin");
     assert_eq!(pinned["kind"], "group");
     assert_eq!(pinned["pinned"], true, "is_shortcut maps to pinned");
     assert_eq!(pinned["title"], "Pinned Group");
@@ -912,34 +912,34 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
 
     let resp = rpc(
         &socket_path,
-        json!({"jsonrpc":"2.0","id":21,"method":"read.messages.list","params":{"source_id":"xrm","conversation_id":"ch-pin","limit":10}}),
+        json!({"jsonrpc":"2.0","id":21,"method":"read.messages.list","params":{"source_id":"lark","conversation_id":"ch-pin","limit":10}}),
     )
     .await;
     let msgs = resp["result"]["items"].as_array().cloned().unwrap_or_default();
-    assert_eq!(msgs.len(), 2, "xrm messages: {resp}");
+    assert_eq!(msgs.len(), 2, "lark messages: {resp}");
     // Newest first: m-2 then m-1.
     let newest = &msgs[0];
     assert_eq!(newest["native_id"], "m-2");
-    assert_eq!(newest["source_id"], "xrm");
+    assert_eq!(newest["source_id"], "lark");
     assert_eq!(newest["content_type"], "rich_text");
     assert_eq!(newest["text"], "rich reply");
-    assert_eq!(newest["ext"]["xrm"]["msg_type"], "rich_text");
-    assert_eq!(newest["ext"]["xrm"]["root_id"], "m-1");
-    assert_eq!(newest["reply_to_urn"], "op://xrm/message/m-1");
-    assert_eq!(newest["thread_urn"], "op://xrm/thread/t-1");
+    assert_eq!(newest["ext"]["lark"]["msg_type"], "rich_text");
+    assert_eq!(newest["ext"]["lark"]["root_id"], "m-1");
+    assert_eq!(newest["reply_to_urn"], "op://lark/message/m-1");
+    assert_eq!(newest["thread_urn"], "op://lark/thread/t-1");
     assert_eq!(msgs[1]["native_id"], "m-1");
 
-    // xrm write: request -> approval_required -> approve -> awaiting_receipt
+    // lark write: request -> approval_required -> approve -> awaiting_receipt
     let resp = rpc(
         &socket_path,
         json!({"jsonrpc":"2.0","id":22,"method":"actions.request","params":{
-            "source_id":"xrm","action":"send_message",
-            "args":{"conversation_urn":"op://xrm/conversation/ch-pin","text":"hello from heterogeneous xrm test"},
-            "idempotency_key":"xrm-het-idem-1","requested_by":"tester"
+            "source_id":"lark","action":"send_message",
+            "args":{"conversation_urn":"op://lark/conversation/ch-pin","text":"hello from heterogeneous lark test"},
+            "idempotency_key":"lark-het-idem-1","requested_by":"tester"
         }}),
     )
     .await;
-    assert_eq!(resp["result"]["outcome"], "approval_required", "xrm request: {resp}");
+    assert_eq!(resp["result"]["outcome"], "approval_required", "lark request: {resp}");
     assert_eq!(resp["result"]["state"], "pending_approval");
     let approval_id = resp["result"]["approval_id"].as_str().unwrap().to_string();
     assert!(approval_id.starts_with("apr_"));
@@ -952,10 +952,10 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
         json!({"jsonrpc":"2.0","id":23,"method":"actions.approve","params":{"approval_id":approval_id,"actor":"tester"}}),
     )
     .await;
-    assert_eq!(resp["result"]["outcome"], "accepted", "xrm approve: {resp}");
+    assert_eq!(resp["result"]["outcome"], "accepted", "lark approve: {resp}");
     assert_eq!(resp["result"]["state"], "awaiting_receipt");
 
-    // The TS xrm-cookie-write plugin POSTed to the local mock HTTP server
+    // The TS lark-cookie-write plugin POSTed to the local mock HTTP server
     // with the cookie + idempotency key.
     let reqs = mock.take_requests();
     assert_eq!(reqs.len(), 1, "mock HTTP requests: {reqs:?}");
@@ -963,29 +963,29 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_xrm_e2e() {
     assert_eq!(req.method, "POST");
     assert_eq!(req.path, "/api/messages");
     assert_eq!(req.cookie.as_deref(), Some("sid=het-cookie; csrf=het-csrf"));
-    assert_eq!(req.idempotency_key.as_deref(), Some("xrm-het-idem-1"));
+    assert_eq!(req.idempotency_key.as_deref(), Some("lark-het-idem-1"));
     assert_eq!(req.body["conversation_id"], "ch-pin");
-    assert_eq!(req.body["text"], "hello from heterogeneous xrm test");
-    assert_eq!(req.body["idempotency_key"], "xrm-het-idem-1");
+    assert_eq!(req.body["text"], "hello from heterogeneous lark test");
+    assert_eq!(req.body["idempotency_key"], "lark-het-idem-1");
 
     // The read channel observes the new message: append it to the encrypted
-    // xrm messages.db and wait until the driver serves it.
-    xrm.append_observed_message("m-observed-1", "ch-pin", "u-me", "hello from heterogeneous xrm test");
+    // lark messages.db and wait until the driver serves it.
+    lark.append_observed_message("m-observed-1", "ch-pin", "u-me", "hello from heterogeneous lark test");
     let mut observed = false;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         let resp = rpc(
             &socket_path,
-            json!({"jsonrpc":"2.0","id":24,"method":"read.messages.get","params":{"source_id":"xrm","conversation_id":"ch-pin","message_id":"m-observed-1"}}),
+            json!({"jsonrpc":"2.0","id":24,"method":"read.messages.get","params":{"source_id":"lark","conversation_id":"ch-pin","message_id":"m-observed-1"}}),
         )
         .await;
-        if resp["result"]["message"]["text"] == "hello from heterogeneous xrm test" {
+        if resp["result"]["message"]["text"] == "hello from heterogeneous lark test" {
             observed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(observed, "xrm read driver did not observe the sent message");
+    assert!(observed, "lark read driver did not observe the sent message");
 
     // verifyReceipt(true) -> verified.
     let resp = rpc(

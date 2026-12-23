@@ -1,13 +1,13 @@
 [package]
-name = "im-shadow-xrm-read"
+name = "im-shadow-lark-read"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "xrm read-only SQLCipher WAL mirror read driver (stdio plugin)."
+description = "lark read-only SQLCipher WAL mirror read driver (stdio plugin)."
 
 [[bin]]
-name = "im-shadow-xrm-read"
+name = "im-shadow-lark-read"
 path = "src/main.rs"
 
 [dependencies]

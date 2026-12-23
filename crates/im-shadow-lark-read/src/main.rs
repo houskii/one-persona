@@ -1,4 +1,4 @@
-//! `im-shadow-xrm-read` — stdio read driver for the xrm source.
+//! `im-shadow-lark-read` — stdio read driver for the lark source.
 //!
 //! Speaks the One Persona Plugin Wire Protocol v1 NDJSON JSON-RPC 2.0 subset on
 //! stdin/stdout: `plugin.initialize`, `plugin.health`, `plugin.shutdown`,
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use driver::{health_json, DriverConfig, DriverError, XrmDriver};
+use driver::{health_json, DriverConfig, DriverError, LarkDriver};
 
 /// Max accepted NDJSON frame size (bytes, excluding newline).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -42,7 +42,7 @@ impl OutputWriter {
 
 /// Shared state between the RPC loop and the background poller.
 pub struct SharedState {
-    pub driver: Mutex<Option<Arc<Mutex<XrmDriver>>>>,
+    pub driver: Mutex<Option<Arc<Mutex<LarkDriver>>>>,
     pub poll_interval_ms: AtomicU64,
     pub last_init_error: Mutex<Option<String>>,
     pub workspace: Mutex<Option<PathBuf>>,
@@ -53,7 +53,7 @@ impl SharedState {
         Arc::new(Self {
             driver: Mutex::new(None),
             poll_interval_ms: AtomicU64::new(1000),
-            last_init_error: Mutex::new(Some("xrm read driver not initialized".into())),
+            last_init_error: Mutex::new(Some("lark read driver not initialized".into())),
             workspace: Mutex::new(None),
         })
     }
@@ -109,16 +109,16 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
             };
             let data_dir = params.get("data_dir").and_then(|v| v.as_str()).map(PathBuf::from);
             let workspace = data_dir
-                .map(|d| d.join("xrm-read-mirror"))
+                .map(|d| d.join("lark-read-mirror"))
                 .unwrap_or_else(|| {
                     std::env::temp_dir()
-                        .join(format!("im-shadow-xrm-read-{}", std::process::id()))
+                        .join(format!("im-shadow-lark-read-{}", std::process::id()))
                 });
             shared
                 .poll_interval_ms
                 .store(config.poll_interval().as_millis().max(50) as u64, Ordering::SeqCst);
             *shared.workspace.lock().await = Some(workspace.clone());
-            match XrmDriver::open(config, workspace) {
+            match LarkDriver::open(config, workspace) {
                 Ok(driver) => {
                     *shared.driver.lock().await = Some(Arc::new(Mutex::new(driver)));
                     *shared.last_init_error.lock().await = None;
@@ -155,7 +155,7 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
                 });
                 let mut h = health_json(
                     "ok",
-                    Some("xrm read driver mirror is ready".into()),
+                    Some("lark read driver mirror is ready".into()),
                     Some(details),
                 );
                 if let Some(hint) = &guard.hint {
@@ -168,7 +168,7 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
                     .lock()
                     .await
                     .clone()
-                    .unwrap_or_else(|| "xrm read driver is not initialized".into());
+                    .unwrap_or_else(|| "lark read driver is not initialized".into());
                 health_json(
                     "auth_required",
                     Some(msg),
@@ -209,7 +209,7 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
 
 async fn run_read<F>(shared: &Arc<SharedState>, id: Value, method: &str, f: F) -> Value
 where
-    F: FnOnce(&XrmDriver) -> Result<Value, DriverError>,
+    F: FnOnce(&LarkDriver) -> Result<Value, DriverError>,
 {
     let Some(driver) = shared.driver.lock().await.clone() else {
         let msg = shared
@@ -217,7 +217,7 @@ where
             .lock()
             .await
             .clone()
-            .unwrap_or_else(|| "xrm read driver is not ready".into());
+            .unwrap_or_else(|| "lark read driver is not ready".into());
         return rpc_error(
             id,
             json_rpc_error_codes::AUTH_REQUIRED,

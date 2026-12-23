@@ -1,5 +1,5 @@
 /**
- * CLI entry: `node dist/cli.js` runs the xrm-cookie-write stdio plugin.
+ * CLI entry: `node dist/cli.js` runs the lark-cookie-write stdio plugin.
  */
 import { runCookieWritePlugin } from "./index.js";
 

@@ -31,9 +31,9 @@ pub const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// Cipher profile of a logical source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CipherProfile {
-    /// Xrm profile (the Demo IM source, "xrm"): 16-byte reserve (IV at `page[4080..4096]`,
+    /// Lark profile (the Demo IM source, "lark"): 16-byte reserve (IV at `page[4080..4096]`,
     /// HMAC disabled).
-    Xrm,
+    Lark,
     /// WeChat 4 profile: 80-byte reserve (IV at `page[4016..4032]`,
     /// HMAC-SHA512 at `page[4032..4096]`).
     WeChat4,
@@ -43,7 +43,7 @@ impl CipherProfile {
     /// Reserved bytes at the end of every encrypted page (IV + optional HMAC).
     pub fn reserve_size(self) -> usize {
         match self {
-            CipherProfile::Xrm => 16,
+            CipherProfile::Lark => 16,
             CipherProfile::WeChat4 => 80,
         }
     }
@@ -51,7 +51,7 @@ impl CipherProfile {
     /// Offset of the 16-byte IV inside a page.
     pub fn iv_offset(self) -> usize {
         match self {
-            CipherProfile::Xrm => PAGE_SIZE - 16,
+            CipherProfile::Lark => PAGE_SIZE - 16,
             CipherProfile::WeChat4 => PAGE_SIZE - 80,
         }
     }
@@ -59,7 +59,7 @@ impl CipherProfile {
     /// Offset of the 64-byte HMAC (WeChat4 only).
     pub fn hmac_offset(self) -> Option<usize> {
         match self {
-            CipherProfile::Xrm => None,
+            CipherProfile::Lark => None,
             CipherProfile::WeChat4 => Some(PAGE_SIZE - 64),
         }
     }
@@ -140,7 +140,7 @@ fn wechat4_mac(key: &[u8; KEY_SIZE], page: &[u8], page_no: u32) -> [u8; 64] {
 
 /// Verify page 1 of a SQLCipher database (or WAL frame 1) for a profile.
 ///
-/// - Xrm: decrypt `page[16..4080]` with IV `page[4080..4096]` and verify the
+/// - Lark: decrypt `page[16..4080]` with IV `page[4080..4096]` and verify the
 ///   decrypted header bytes: `plain[0] == 0x10 && plain[1] == 0x00 &&
 ///   (1..=3).contains(&plain[2]) && (1..=3).contains(&plain[3])`.
 /// - WeChat4: verify the HMAC-SHA512 at `page[4032..4096]`.
@@ -153,7 +153,7 @@ pub fn verify_page1(profile: CipherProfile, key: &[u8], page: &[u8]) -> bool {
         Err(_) => return false,
     };
     match profile {
-        CipherProfile::Xrm => {
+        CipherProfile::Lark => {
             let iv: [u8; IV_SIZE] = page[4080..4096].try_into().unwrap();
             let plain = match decrypt_blocks(&key, &iv, &page[16..4080]) {
                 Ok(p) => p,
@@ -271,31 +271,31 @@ mod tests {
     }
 
     #[test]
-    fn xrm_roundtrip_and_verify() {
+    fn lark_roundtrip_and_verify() {
         let key = [0x11u8; KEY_SIZE];
         let plain = make_plain_page1();
-        let enc = encrypt_page(CipherProfile::Xrm, &key, 1, &plain).unwrap();
+        let enc = encrypt_page(CipherProfile::Lark, &key, 1, &plain).unwrap();
         assert_eq!(enc.len(), PAGE_SIZE);
         // Plain page-1 header bytes are copied verbatim.
         assert_eq!(&enc[0..16], SQLITE_HEADER);
-        let dec = decrypt_page(CipherProfile::Xrm, &key, 1, &enc).unwrap();
+        let dec = decrypt_page(CipherProfile::Lark, &key, 1, &enc).unwrap();
         // Page 1 keeps the SQLite header and the [16..4080] payload; the
         // trailing 16-byte reserve is zeroed in the plaintext mirror page.
         assert_eq!(&dec[0..4080], &plain[0..4080]);
         assert_eq!(&dec[4080..], &[0u8; 16][..]);
-        assert!(verify_page1(CipherProfile::Xrm, &key, &enc));
+        assert!(verify_page1(CipherProfile::Lark, &key, &enc));
         // Wrong key fails verify.
         let wrong = [0x22u8; KEY_SIZE];
-        assert!(!verify_page1(CipherProfile::Xrm, &wrong, &enc));
+        assert!(!verify_page1(CipherProfile::Lark, &wrong, &enc));
 
         // Page N roundtrip
         let mut plain_n = vec![0x55u8; PAGE_SIZE];
         plain_n[0] = 0x99;
-        let enc_n = encrypt_page(CipherProfile::Xrm, &key, 7, &plain_n).unwrap();
-        let dec_n = decrypt_page(CipherProfile::Xrm, &key, 7, &enc_n).unwrap();
+        let enc_n = encrypt_page(CipherProfile::Lark, &key, 7, &plain_n).unwrap();
+        let dec_n = decrypt_page(CipherProfile::Lark, &key, 7, &enc_n).unwrap();
         assert_eq!(dec_n[..PAGE_SIZE - 16], plain_n[..PAGE_SIZE - 16]);
         assert_eq!(&dec_n[PAGE_SIZE - 16..], &vec![0u8; 16][..]);
-        assert!(!verify_page1(CipherProfile::Xrm, &key, &enc_n));
+        assert!(!verify_page1(CipherProfile::Lark, &key, &enc_n));
     }
 
     #[test]
@@ -318,11 +318,11 @@ mod tests {
     #[test]
     fn rejects_bad_lengths() {
         assert!(matches!(
-            decrypt_page(CipherProfile::Xrm, &[0u8; 5], 1, &[0u8; PAGE_SIZE]),
+            decrypt_page(CipherProfile::Lark, &[0u8; 5], 1, &[0u8; PAGE_SIZE]),
             Err(CipherError::InvalidKey(_))
         ));
         assert!(matches!(
-            decrypt_page(CipherProfile::Xrm, &[0u8; KEY_SIZE], 1, &[0u8; 100]),
+            decrypt_page(CipherProfile::Lark, &[0u8; KEY_SIZE], 1, &[0u8; 100]),
             Err(CipherError::InvalidPage(_))
         ));
     }

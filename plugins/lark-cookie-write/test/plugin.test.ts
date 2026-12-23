@@ -1,5 +1,5 @@
 /**
- * Unit tests for the xrm-cookie-write plugin: action specs, preview summaries,
+ * Unit tests for the lark-cookie-write plugin: action specs, preview summaries,
  * cookie loading / auth_required, execute against a local mock HTTP server.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -58,7 +58,7 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
-describe("xrm-cookie-write plugin", () => {
+describe("lark-cookie-write plugin", () => {
   let root: string;
   let cookiePath: string;
   let mock: Awaited<ReturnType<typeof startMockServer>>;
@@ -66,7 +66,7 @@ describe("xrm-cookie-write plugin", () => {
   let port: number;
 
   beforeAll(async () => {
-    root = mkdtempSync(join(tmpdir(), "xrm-cookie-write-"));
+    root = mkdtempSync(join(tmpdir(), "lark-cookie-write-"));
     cookiePath = join(root, "web-cookies.json");
     writeFileSync(cookiePath, JSON.stringify({ cookie: "sid=abc123; csrf=xyz" }), "utf8");
     mock = await startMockServer((rec, res) => {
@@ -93,7 +93,7 @@ describe("xrm-cookie-write plugin", () => {
     gateway_base_url: `http://127.0.0.1:${port}`,
   });
 
-  it("advertises the three xrm write actions over http", () => {
+  it("advertises the three lark write actions over http", () => {
     const runtime = createCookieWriteRuntime({ config: config() });
     const actions = runtime.listActions();
     expect(actions.map((a) => a.name).sort()).toEqual(["react", "reply_message", "send_message"]);
@@ -107,28 +107,28 @@ describe("xrm-cookie-write plugin", () => {
   it("previewAction gives readable target/content/quote summaries", () => {
     const runtime = createCookieWriteRuntime({ config: config() });
     const send = runtime.previewAction("send_message", {
-      conversation_urn: "op://xrm/conversation/ch-1",
+      conversation_urn: "op://lark/conversation/ch-1",
       text: "hello there",
     });
-    expect(send.summary).toContain("op://xrm/conversation/ch-1");
+    expect(send.summary).toContain("op://lark/conversation/ch-1");
     expect(send.summary).toContain("hello there");
-    expect(send.target?.conversation_urn).toBe("op://xrm/conversation/ch-1");
+    expect(send.target?.conversation_urn).toBe("op://lark/conversation/ch-1");
 
     const reply = runtime.previewAction("reply_message", {
-      conversation_urn: "op://xrm/conversation/ch-1",
-      reply_to_message_urn: "op://xrm/message/m-1",
+      conversation_urn: "op://lark/conversation/ch-1",
+      reply_to_message_urn: "op://lark/message/m-1",
       text: "replying to you",
     });
-    expect(reply.summary).toContain("quoting op://xrm/message/m-1");
+    expect(reply.summary).toContain("quoting op://lark/message/m-1");
     expect(reply.summary).toContain("replying to you");
 
     const react = runtime.previewAction("react", {
-      conversation_urn: "op://xrm/conversation/ch-1",
-      message_urn: "op://xrm/message/m-1",
+      conversation_urn: "op://lark/conversation/ch-1",
+      message_urn: "op://lark/message/m-1",
       emoji: "👍",
     });
     expect(react.summary).toContain("👍");
-    expect(react.summary).toContain("op://xrm/message/m-1");
+    expect(react.summary).toContain("op://lark/message/m-1");
   });
 
   it("normalizes cookie file shapes", () => {
@@ -148,7 +148,7 @@ describe("xrm-cookie-write plugin", () => {
     await expect(
       runtime.executeAction({
         name: "send_message",
-        args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi" },
+        args: { conversation_urn: "op://lark/conversation/ch-1", text: "hi" },
         idempotency_key: "auth-missing-1",
       }),
     ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.authRequired });
@@ -159,12 +159,12 @@ describe("xrm-cookie-write plugin", () => {
     const before = mock.recorded.length;
     const result = (await runtime.executeAction({
       name: "send_message",
-      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hello from cookie-write" },
+      args: { conversation_urn: "op://lark/conversation/ch-1", text: "hello from cookie-write" },
       idempotency_key: "unit-idem-1",
       approval_id: "apr-1",
     })) as Record<string, unknown>;
     expect(result.outcome).toBe("accepted");
-    expect(result.driver_ref).toBe("xrm-cookie:srv-9001");
+    expect(result.driver_ref).toBe("lark-cookie:srv-9001");
     expect(mock.recorded.length).toBe(before + 1);
     const req = mock.recorded[mock.recorded.length - 1]!;
     expect(req.method).toBe("POST");
@@ -184,8 +184,8 @@ describe("xrm-cookie-write plugin", () => {
     await runtime.executeAction({
       name: "reply_message",
       args: {
-        conversation_urn: "op://xrm/conversation/ch-1",
-        reply_to_message_urn: "op://xrm/message/m-42",
+        conversation_urn: "op://lark/conversation/ch-1",
+        reply_to_message_urn: "op://lark/message/m-42",
         text: "quoting this",
       },
       idempotency_key: "unit-idem-reply",
@@ -196,8 +196,8 @@ describe("xrm-cookie-write plugin", () => {
     const reactResult = (await runtime.executeAction({
       name: "react",
       args: {
-        conversation_urn: "op://xrm/conversation/ch-1",
-        message_urn: "op://xrm/message/m-42",
+        conversation_urn: "op://lark/conversation/ch-1",
+        message_urn: "op://lark/message/m-42",
         emoji: "🔥",
       },
       idempotency_key: "unit-idem-react",
@@ -218,14 +218,14 @@ describe("xrm-cookie-write plugin", () => {
     await expect(
       custom.executeAction({
         name: "send_message",
-        args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi" },
+        args: { conversation_urn: "op://lark/conversation/ch-1", text: "hi" },
         idempotency_key: "unit-idem-401",
       }),
     ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.authRequired });
     // The default runtime (real fetch against the mock server) succeeds.
     const ok = (await runtime.executeAction({
       name: "send_message",
-      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi again" },
+      args: { conversation_urn: "op://lark/conversation/ch-1", text: "hi again" },
       idempotency_key: "unit-idem-ok",
     })) as Record<string, unknown>;
     expect(ok.outcome).toBe("accepted");
@@ -240,7 +240,7 @@ describe("xrm-cookie-write plugin", () => {
     expect(runtime.config.cookie_path).toBe(cookiePath);
     const res = (await runtime.executeAction({
       name: "send_message",
-      args: { conversation_urn: "op://xrm/conversation/ch-1", text: "via initialize config" },
+      args: { conversation_urn: "op://lark/conversation/ch-1", text: "via initialize config" },
       idempotency_key: "unit-idem-init",
     })) as Record<string, unknown>;
     expect(res.outcome).toBe("accepted");
@@ -302,7 +302,7 @@ describe("xrm-cookie-write plugin", () => {
     try {
       await runtime.executeAction({
         name: "send_message",
-        args: { conversation_urn: "op://xrm/conversation/ch-1", text: "hi" },
+        args: { conversation_urn: "op://lark/conversation/ch-1", text: "hi" },
         idempotency_key: "unit-idem-500",
       });
     } catch (err) {

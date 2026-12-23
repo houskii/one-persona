@@ -243,11 +243,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "im-shadow-wechat-read"
+name = "im-shadow-lark-read"
 version = "0.1.0"
 dependencies = [
  "hex",
- "md-5",
  "protocol-wire",
  "rusqlite",
  "serde",
@@ -258,10 +257,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "im-shadow-xrm-read"
+name = "im-shadow-wechat-read"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "md-5",
  "protocol-wire",
  "rusqlite",
  "serde",

@@ -1,9 +1,9 @@
 {
   "protocol_version": "1.0",
-  "id": "xrm-cookie-write",
-  "name": "xrm cookie write driver",
+  "id": "lark-cookie-write",
+  "name": "lark cookie write driver",
   "version": "0.1.0",
-  "description": "xrm write driver using the web cookie channel (HTTP API) with idempotent execute + read-back receipt support.",
+  "description": "lark write driver using the web cookie channel (HTTP API) with idempotent execute + read-back receipt support.",
   "role": "write",
   "runtime": {
     "kind": "stdio",

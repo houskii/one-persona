@@ -93,7 +93,7 @@ fn make_plain_reserve(dir: &Path, reserve: u8, baseline_rows: u32, extra_rows: u
 }
 
 fn make_plain_with_wal(dir: &Path, baseline_rows: u32, extra_rows: u32) -> (Vec<u8>, Vec<u8>) {
-    // Default: Xrm reserve (16 bytes).
+    // Default: Lark reserve (16 bytes).
     make_plain_reserve(dir, 16, baseline_rows, extra_rows)
 }
 
@@ -158,13 +158,13 @@ fn engine_roundtrip_incremental_polling_and_reset() {
     let key = key_for(1);
 
     let (db1, wal1) = make_plain_with_wal(&dir, 5, 3);
-    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Xrm, &key, &db1, &wal1);
+    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Lark, &key, &db1, &wal1);
     let src_db = src_dir.join("messages.db");
     let src_wal = src_dir.join("messages.db-wal");
     fs::write(&src_db, &enc_db).unwrap();
     fs::write(&src_wal, &enc_wal).unwrap();
 
-    let mirror = SqlCipherMirror::new(&work, &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&work, &src_db, CipherProfile::Lark, key).unwrap();
     let outcome = mirror.refresh().unwrap();
     assert_eq!(outcome, RefreshOutcome::Rebuilt);
     // 5 baseline + 3 via WAL.
@@ -188,7 +188,7 @@ fn engine_roundtrip_incremental_polling_and_reset() {
     let parsed_plain = parse_wal(&wal1).unwrap().unwrap();
     let last_plain = parsed_plain.committed.last().unwrap();
     let (fb, next) = build_frame(
-        CipherProfile::Xrm,
+        CipherProfile::Lark,
         &key,
         header1.magic,
         last_plain.header.page_no,
@@ -215,7 +215,7 @@ fn engine_roundtrip_incremental_polling_and_reset() {
     // full rebuild.
     let (db3, wal3) = make_plain_with_wal(&dir, 4, 1);
     // Make DB image correspond to db3 (fewer rows) with new WAL.
-    let (enc_db3, enc_wal3) = encrypt_source(CipherProfile::Xrm, &key, &db3, &wal3);
+    let (enc_db3, enc_wal3) = encrypt_source(CipherProfile::Lark, &key, &db3, &wal3);
     fs::write(&src_db, &enc_db3).unwrap();
     fs::write(&src_wal, &enc_wal3).unwrap();
     let outcome = mirror.refresh().unwrap();
@@ -249,14 +249,14 @@ fn engine_hundred_readers_and_active_wal_writer_have_no_database_errors() {
     fs::create_dir_all(&src_dir).unwrap();
     let key = key_for(3);
     let (db1, wal1) = make_plain_with_wal(&dir, 30, 5);
-    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Xrm, &key, &db1, &wal1);
+    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Lark, &key, &db1, &wal1);
     let src_db = src_dir.join("messages.db");
     let src_wal = src_dir.join("messages.db-wal");
     fs::write(&src_db, &enc_db).unwrap();
     fs::write(&src_wal, &enc_wal).unwrap();
 
     let work = dir.join("work");
-    let mirror = Arc::new(SqlCipherMirror::new(&work, &src_db, CipherProfile::Xrm, key).unwrap());
+    let mirror = Arc::new(SqlCipherMirror::new(&work, &src_db, CipherProfile::Lark, key).unwrap());
     mirror.refresh().unwrap();
 
     // Prepare additional WAL frames we can append to the active WAL while
@@ -283,7 +283,7 @@ fn engine_hundred_readers_and_active_wal_writer_have_no_database_errors() {
     for i in 0..5u32 {
         let db_size = parsed.db_size_pages;
         let (fb, next) = build_frame(
-            CipherProfile::Xrm,
+            CipherProfile::Lark,
             &key,
             header.magic,
             last_page_no,
@@ -373,7 +373,7 @@ fn engine_source_files_are_never_mutated_and_no_sidecars_created() {
     fs::create_dir_all(&src_dir).unwrap();
     let key = key_for(5);
     let (db1, wal1) = make_plain_with_wal(&dir, 6, 2);
-    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Xrm, &key, &db1, &wal1);
+    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Lark, &key, &db1, &wal1);
     let src_db = src_dir.join("messages.db");
     let src_wal = src_dir.join("messages.db-wal");
     fs::write(&src_db, &enc_db).unwrap();
@@ -389,7 +389,7 @@ fn engine_source_files_are_never_mutated_and_no_sidecars_created() {
         .collect();
 
     let work = dir.join("work");
-    let mirror = SqlCipherMirror::new(&work, &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&work, &src_db, CipherProfile::Lark, key).unwrap();
     mirror.refresh().unwrap();
     let _ = count_rows(&mirror);
     mirror.refresh().unwrap();
@@ -426,12 +426,12 @@ fn engine_mirror_permissions_are_private() {
     fs::create_dir_all(&src_dir).unwrap();
     let key = key_for(9);
     let (db1, wal1) = make_plain_with_wal(&dir, 3, 1);
-    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Xrm, &key, &db1, &wal1);
+    let (enc_db, enc_wal) = encrypt_source(CipherProfile::Lark, &key, &db1, &wal1);
     let src_db = src_dir.join("im.db");
     fs::write(&src_db, &enc_db).unwrap();
     fs::write(src_dir.join("im.db-wal"), &enc_wal).unwrap();
     let work = dir.join("work");
-    let mirror = SqlCipherMirror::new(&work, &src_db, CipherProfile::Xrm, key).unwrap();
+    let mirror = SqlCipherMirror::new(&work, &src_db, CipherProfile::Lark, key).unwrap();
     mirror.refresh().unwrap();
 
     let dir_mode = fs::metadata(&work).unwrap().permissions().mode() & 0o777;
@@ -453,10 +453,10 @@ fn engine_mirror_set_and_keys_loader() {
     let src_dir = dir.join("src");
     fs::create_dir_all(&src_dir).unwrap();
     let (db1, _) = make_plain_with_wal(&dir, 2, 0);
-    let (enc_db, _) = encrypt_source(CipherProfile::Xrm, &k1, &db1, &[]);
+    let (enc_db, _) = encrypt_source(CipherProfile::Lark, &k1, &db1, &[]);
     let db_path = src_dir.join("messages.db");
     fs::write(&db_path, &enc_db).unwrap();
-    let set = sqlcipher_wal::MirrorSet::new(&dir.join("work"), CipherProfile::Xrm, k1).unwrap();
+    let set = sqlcipher_wal::MirrorSet::new(&dir.join("work"), CipherProfile::Lark, k1).unwrap();
     let m = set.mirror_for(&db_path).unwrap();
     m.refresh().unwrap();
     assert!(set.get("messages.db").is_some());

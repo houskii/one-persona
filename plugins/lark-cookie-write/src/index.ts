@@ -1,5 +1,5 @@
 /**
- * @one-persona/xrm-cookie-write — xrm cookie write driver plugin.
+ * @one-persona/lark-cookie-write — lark cookie write driver plugin.
  */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";

@@ -1,5 +1,5 @@
 /**
- * xrm-cookie-write — write driver for the `xrm` source over the web cookie
+ * lark-cookie-write — write driver for the `lark` source over the web cookie
  * channel.
  *
  * Actions (all `transport: "http"`):
@@ -8,7 +8,7 @@
  * - `react` (risk low): add an emoji reaction to a message
  *
  * Authentication: a cookie file (`config.cookie_path` or
- * `~/.im-shadow/xrm/web-cookies.json`). Missing cookies -> `-32001
+ * `~/.im-shadow/lark/web-cookies.json`). Missing cookies -> `-32001
  * auth_required`.
  *
  * Execution POSTs to the configured `gateway_base_url` (injectable `fetch` for
@@ -26,11 +26,11 @@ import {
 } from "@one-persona/protocol";
 import { PluginRpcError, type PluginInitializeParams } from "@one-persona/plugin-sdk";
 
-export const PLUGIN_ID = "xrm-cookie-write";
+export const PLUGIN_ID = "lark-cookie-write";
 export const ACTIONS: ActionSpec[] = [
   {
     name: "send_message",
-    description: "Send a text message to an xrm conversation via the web cookie channel.",
+    description: "Send a text message to an lark conversation via the web cookie channel.",
     transport: "http",
     risk_level: "medium",
     args_schema: {
@@ -44,7 +44,7 @@ export const ACTIONS: ActionSpec[] = [
   },
   {
     name: "reply_message",
-    description: "Reply to (quote) a message in an xrm conversation via the web cookie channel.",
+    description: "Reply to (quote) a message in an lark conversation via the web cookie channel.",
     transport: "http",
     risk_level: "medium",
     args_schema: {
@@ -59,7 +59,7 @@ export const ACTIONS: ActionSpec[] = [
   },
   {
     name: "react",
-    description: "Add an emoji reaction to a message in an xrm conversation via the web cookie channel.",
+    description: "Add an emoji reaction to a message in an lark conversation via the web cookie channel.",
     transport: "http",
     risk_level: "low",
     args_schema: {
@@ -75,9 +75,9 @@ export const ACTIONS: ActionSpec[] = [
 ];
 
 export interface CookieWriteConfig {
-  /** Path to the cookie file (defaults to `~/.im-shadow/xrm/web-cookies.json`). */
+  /** Path to the cookie file (defaults to `~/.im-shadow/lark/web-cookies.json`). */
   cookie_path?: string;
-  /** Base URL of the xrm web gateway API (e.g. `http://127.0.0.1:9999`). */
+  /** Base URL of the lark web gateway API (e.g. `http://127.0.0.1:9999`). */
   gateway_base_url?: string;
   /** Optional own user id (for previews) */
   my_user_id?: string;
@@ -112,7 +112,7 @@ export interface CookieWriteRuntime {
 }
 
 export function defaultCookiePath(): string {
-  return join(homedir(), ".im-shadow", "xrm", "web-cookies.json");
+  return join(homedir(), ".im-shadow", "lark", "web-cookies.json");
 }
 
 /** Normalize a cookie file payload to a `Cookie` header value. */
@@ -261,7 +261,7 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
       if (!cookie) {
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.authRequired,
-          `xrm web cookie is missing: provide a valid cookie file at ${cookiePath} (login to the xrm web channel or export web-cookies.json)`,
+          `lark web cookie is missing: provide a valid cookie file at ${cookiePath} (login to the lark web channel or export web-cookies.json)`,
           { code: "auth_required", cookie_path: cookiePath },
         );
       }
@@ -269,7 +269,7 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
       if (!baseUrl) {
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.invalidParams,
-          "xrm-cookie-write: gateway_base_url is not configured",
+          "lark-cookie-write: gateway_base_url is not configured",
         );
       }
       const conversationUrn = args.conversation_urn ?? args.conversation_id;
@@ -332,14 +332,14 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         // The request may have reached the server: signal an ambiguous write.
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.ambiguousWrite,
-          `xrm-cookie-write: network error while ${name}: ${(err as Error).message}`,
+          `lark-cookie-write: network error while ${name}: ${(err as Error).message}`,
           { code: "ambiguous_write" },
         );
       }
       if (response.status === 401 || response.status === 403) {
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.authRequired,
-          `xrm-cookie-write: cookie rejected (HTTP ${response.status}); refresh ${cookiePath}`,
+          `lark-cookie-write: cookie rejected (HTTP ${response.status}); refresh ${cookiePath}`,
           { status: response.status },
         );
       }
@@ -348,7 +348,7 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         // (it could leak tokens/PII/HTML). Report only the status + action.
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
-          `xrm-cookie-write: ${name} failed with HTTP ${response.status}`,
+          `lark-cookie-write: ${name} failed with HTTP ${response.status}`,
           { status: response.status, action: name },
         );
       }
@@ -365,7 +365,7 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         `ref-${idempotency_key}`;
       return {
         outcome: "accepted",
-        driver_ref: `xrm-cookie:${messageId}`,
+        driver_ref: `lark-cookie:${messageId}`,
         message_id: messageId,
       };
     },
@@ -382,14 +382,14 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
       if (!cookie || !isUsableCookie(cookie)) {
         return {
           status: "auth_required" as const,
-          message: `xrm web cookie is missing or invalid at ${cookiePath}; login to the xrm web channel or export web-cookies.json`,
+          message: `lark web cookie is missing or invalid at ${cookiePath}; login to the lark web channel or export web-cookies.json`,
           details: baseDetails,
           checked_at_ms: Date.now(),
         };
       }
       return {
         status: "ok" as const,
-        message: "xrm-cookie-write ready",
+        message: "lark-cookie-write ready",
         details: baseDetails,
         checked_at_ms: Date.now(),
       };
