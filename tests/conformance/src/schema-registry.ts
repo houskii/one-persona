@@ -18,9 +18,11 @@ import {
   MessageSchema,
   PluginManifestSchema,
   validateApprovalHistory,
+  validateEventSequence,
   WritePolicySchema,
   type ApprovalRecord,
   type ApprovalState,
+  type ContextEvent,
 } from "@one-persona/protocol";
 
 export interface ValidationOutcome {
@@ -69,11 +71,34 @@ const approvalTransitionValidator: Validator = (value) => {
   return { ok: true, errors: [] };
 };
 
+/**
+ * A `read.events.pull` batch: each item must match ContextEventSchema and the
+ * `seq` values must be strictly increasing (validateEventSequence).
+ */
+const contextEventSequenceValidator: Validator = (value) => {
+  if (!Array.isArray(value)) {
+    return { ok: false, errors: ["read.events.pull response must be an array"] };
+  }
+  const events = value as ContextEvent[];
+  const problems: string[] = [];
+  events.forEach((event, index) => {
+    const one = ContextEventSchema.safeParse(event);
+    if (!one.success) {
+      problems.push(
+        `events[${index}]: ${one.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+  });
+  problems.push(...validateEventSequence(events));
+  return problems.length > 0 ? { ok: false, errors: problems } : { ok: true, errors: [] };
+};
+
 const REGISTRY: Record<string, Validator> = {
   Conversation: zodValidator(ConversationSchema),
   Message: zodValidator(MessageSchema),
   ContextItem: zodValidator(ContextItemSchema),
   ContextEvent: zodValidator(ContextEventSchema),
+  ContextEventSequence: contextEventSequenceValidator,
   PluginManifest: zodValidator(PluginManifestSchema),
   ApprovalRecord: zodValidator(ApprovalRecordSchema),
   ApprovalTransition: approvalTransitionValidator,

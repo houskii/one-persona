@@ -41,6 +41,7 @@ import {
   JsonRpcErrorResponseSchema,
   JsonRpcNotificationSchema,
   JsonRpcRequestSchema,
+  JsonRpcResponseSchema,
   JsonRpcSuccessResponseSchema,
   PluginHealthSchema,
   PluginManifestSchema,
@@ -140,6 +141,7 @@ const pluginWireSchema = z.toJSONSchema(
     JsonRpcNotification: JsonRpcNotificationSchema,
     JsonRpcSuccessResponse: JsonRpcSuccessResponseSchema,
     JsonRpcErrorResponse: JsonRpcErrorResponseSchema,
+    JsonRpcResponse: JsonRpcResponseSchema,
   }),
   { target: "draft-2020-12", unrepresentable: "any" },
 );

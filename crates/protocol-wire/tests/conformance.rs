@@ -86,6 +86,11 @@ fn validate(schema: &str, value: &Value) -> Result<(), String> {
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             doc.validate()
         }
+        "ContextEventSequence" => {
+            let events: Vec<ContextEvent> =
+                serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            validate_events_pull_response(&events)
+        }
         "PluginManifest" => {
             let doc: PluginManifest =
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
@@ -130,31 +135,20 @@ fn validate(schema: &str, value: &Value) -> Result<(), String> {
         "JsonRpcRequest" => {
             let doc: JsonRpcRequest =
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-            if doc.jsonrpc != JSONRPC_VERSION {
-                return Err("jsonrpc must be \"2.0\"".into());
-            }
-            Ok(())
+            doc.validate()
         }
         "JsonRpcResponse" => {
             let doc: JsonRpcResponse =
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             match &doc {
-                JsonRpcResponse::Success(r) if r.jsonrpc != JSONRPC_VERSION => {
-                    Err("jsonrpc must be \"2.0\"".into())
-                }
-                JsonRpcResponse::Error(r) if r.jsonrpc != JSONRPC_VERSION => {
-                    Err("jsonrpc must be \"2.0\"".into())
-                }
-                _ => Ok(()),
+                JsonRpcResponse::Success(r) => r.validate(),
+                JsonRpcResponse::Error(r) => r.validate(),
             }
         }
         "JsonRpcNotification" => {
             let doc: JsonRpcNotification =
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-            if doc.jsonrpc != JSONRPC_VERSION {
-                return Err("jsonrpc must be \"2.0\"".into());
-            }
-            Ok(())
+            doc.validate()
         }
         other => Err(format!("no Rust validator registered for schema {other:?}")),
     }
@@ -266,6 +260,41 @@ fn preserves_unknown_ext_namespace_verbatim() {
     let expected = &item["ext"]["custom_future"];
     assert_eq!(&rt["ext"]["custom_future"], expected);
     assert_eq!(expected["anything_unknown"], "must round-trip verbatim");
+}
+
+#[test]
+fn rejects_non_object_ext_namespace_like_ts() {
+    // P0-1: TS ExtBagSchema requires every namespace value to be a JSON
+    // object; Rust ExtBag must reject non-object values identically.
+    for (file, schema) in [
+        ("invalid/ext-non-object-namespace.json", "Message"),
+        ("invalid/conversation-ext-array-namespace.json", "Conversation"),
+    ] {
+        let value = read_json(file);
+        assert!(
+            validate(schema, &value).is_err(),
+            "{file} must be rejected by Rust `{schema}`"
+        );
+    }
+    // Direct serde-level assertion: a non-object namespace fails deserialize.
+    let mut message = read_json("valid/message-im-a.json");
+    message["ext"]["bad"] = Value::String("not-an-object".into());
+    let result: Result<Message, _> = serde_json::from_value(message);
+    assert!(result.is_err(), "non-object ext namespace must fail deserialization");
+
+    let mut conv = read_json("valid/conversation-im-a.json");
+    conv["ext"]["bad"] = serde_json::json!([1, 2, 3]);
+    let result: Result<Conversation, _> = serde_json::from_value(conv);
+    assert!(result.is_err(), "array ext namespace must fail deserialization");
+
+    // Control: object values (including unknown namespaces) still parse.
+    let mut ok = read_json("valid/message-im-a.json");
+    ok["ext"]["unknown_future"] = serde_json::json!({ "kept": true });
+    let doc: Message = serde_json::from_value(ok).unwrap();
+    assert_eq!(
+        doc.ext.unwrap().get("unknown_future").unwrap().get("kept"),
+        Some(&Value::Bool(true))
+    );
 }
 
 #[test]

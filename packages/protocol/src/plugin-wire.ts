@@ -7,7 +7,7 @@
  *   capability — the gateway rejects such registrations outright.
  */
 import { z } from "zod";
-import { DriverRoleSchema, RiskLevelSchema } from "./write-permission.js";
+import { DriverRoleSchema, RiskLevelSchema, WritePolicySchema } from "./write-permission.js";
 
 export const PLUGIN_MANIFEST_PROTOCOL_VERSION = "1.0" as const;
 export const PLUGIN_MANIFEST_FILENAME = "one-persona-plugin.json" as const;
@@ -97,6 +97,12 @@ export const PluginManifestSchema = z
     auth_command: z.array(z.string().min(1)).optional(),
     /** Risk classification for write drivers; ignored for read-only plugins. */
     risk_level: RiskLevelSchema.optional(),
+    /**
+     * Optional write gate policy declared by a write/hybrid plugin (same shape
+     * as a source binding's `write_policy`). The gateway's policy gate still
+     * applies; this lets a driver advertise its default/limits.
+     */
+    write_policy: WritePolicySchema.optional(),
     protocol_versions: z.array(z.string()).optional(),
     ext: z.record(z.string(), z.unknown()).optional(),
   })

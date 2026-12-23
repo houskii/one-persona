@@ -187,6 +187,29 @@ export const ContextEventSchema = z.object({
 });
 export type ContextEvent = z.infer<typeof ContextEventSchema>;
 
+/**
+ * Validate that a batch of events carries strictly increasing `seq` values
+ * (`events[i].seq > events[i - 1].seq`). Mirrors the Rust
+ * `validate_event_sequence`; the gateway calls this before persisting a
+ * pulled batch so `after_seq` replay is lossless.
+ *
+ * Returns the list of problems (empty = valid).
+ */
+export function validateEventSequence(events: readonly ContextEvent[]): string[] {
+  const problems: string[] = [];
+  for (let i = 1; i < events.length; i += 1) {
+    const previous = events[i - 1];
+    const current = events[i];
+    if (!previous || !current) continue;
+    if (current.seq <= previous.seq) {
+      problems.push(
+        `context_event seq must be strictly increasing: ${previous.seq} followed by ${current.seq}`,
+      );
+    }
+  }
+  return problems;
+}
+
 /** Opaque pagination cursor. Clients must treat it as an unreadable string. */
 export const PageCursorSchema = z.string().min(1);
 export type PageCursor = z.infer<typeof PageCursorSchema>;

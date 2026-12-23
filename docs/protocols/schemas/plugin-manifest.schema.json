@@ -143,6 +143,57 @@
         "high"
       ]
     },
+    "write_policy": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": [
+            "deny",
+            "confirm",
+            "allow_whitelist"
+          ]
+        },
+        "whitelist_targets": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+              },
+              {
+                "type": "string",
+                "const": "*"
+              }
+            ]
+          }
+        },
+        "rate_limit_per_hour": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "http",
+            "gui",
+            "api",
+            "local"
+          ]
+        },
+        "unsafe_gui_whitelist": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "default",
+        "whitelist_targets"
+      ],
+      "additionalProperties": false
+    },
     "protocol_versions": {
       "type": "array",
       "items": {

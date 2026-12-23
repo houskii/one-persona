@@ -40,6 +40,19 @@ pub struct EnvelopeError {
     pub details: Option<serde_json::Map<String, Value>>,
 }
 
+impl EnvelopeError {
+    /// TS `code: min(1)` and `message: min(1)`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.code.is_empty() {
+            return Err("envelope error.code must be non-empty".into());
+        }
+        if self.message.is_empty() {
+            return Err("envelope error.message must be non-empty".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvelopeMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,10 +62,58 @@ pub struct EnvelopeMeta {
     pub ext: Option<serde_json::Map<String, Value>>,
 }
 
+/// Literal `true` marker: `SuccessEnvelope.ok` is `z.literal(true)` in TS, so a
+/// success envelope with `"ok": false` must fail to deserialize.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OkTrue;
+
+impl Serialize for OkTrue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+}
+
+impl<'de> Deserialize<'de> for OkTrue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let flag = bool::deserialize(deserializer)?;
+        if flag {
+            Ok(OkTrue)
+        } else {
+            Err(serde::de::Error::custom(
+                "success envelope requires ok == true",
+            ))
+        }
+    }
+}
+
+/// Literal `false` marker: `ErrorEnvelope.ok` is `z.literal(false)` in TS, so an
+/// error envelope with `"ok": true` must fail to deserialize.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OkFalse;
+
+impl Serialize for OkFalse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(false)
+    }
+}
+
+impl<'de> Deserialize<'de> for OkFalse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let flag = bool::deserialize(deserializer)?;
+        if !flag {
+            Ok(OkFalse)
+        } else {
+            Err(serde::de::Error::custom(
+                "error envelope requires ok == false",
+            ))
+        }
+    }
+}
+
 /// Success envelope `{ ok: true, data, meta }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuccessEnvelope<T> {
-    pub ok: bool,
+    pub ok: OkTrue,
     pub data: T,
     pub meta: EnvelopeMeta,
 }
@@ -60,7 +121,7 @@ pub struct SuccessEnvelope<T> {
 impl<T> SuccessEnvelope<T> {
     pub fn new(data: T, meta: EnvelopeMeta) -> Self {
         Self {
-            ok: true,
+            ok: OkTrue,
             data,
             meta,
         }
@@ -70,13 +131,20 @@ impl<T> SuccessEnvelope<T> {
 /// Error envelope `{ ok: false, error }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorEnvelope {
-    pub ok: bool,
+    pub ok: OkFalse,
     pub error: EnvelopeError,
 }
 
 impl ErrorEnvelope {
     pub fn new(error: EnvelopeError) -> Self {
-        Self { ok: false, error }
+        Self {
+            ok: OkFalse,
+            error,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.error.validate()
     }
 }
 
@@ -191,6 +259,26 @@ pub struct StreamFrame {
     pub error: Option<EnvelopeError>,
 }
 
+impl StreamFrame {
+    /// TS: `frame_id: string().min(1)`, optional `error: EnvelopeErrorSchema`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.frame_id.is_empty() {
+            return Err("stream frame.frame_id must be non-empty".into());
+        }
+        if let Some(error) = &self.error {
+            error.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl<T> SuccessEnvelope<T> {
+    /// Envelope-level validation (there is no payload constraint here).
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Standard gateway error codes (envelope `error.code`).
 pub const GATEWAY_ERROR_CODES: &[&str] = &[
     "unauthorized",
@@ -201,3 +289,82 @@ pub const GATEWAY_ERROR_CODES: &[&str] = &[
     "conflict",
     "internal_error",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn success_envelope_requires_ok_true() {
+        let good = serde_json::json!({
+            "ok": true,
+            "data": {"hello": "world"},
+            "meta": {"server_ts_ms": 1}
+        });
+        let parsed: SuccessEnvelope<Value> = serde_json::from_value(good).unwrap();
+        assert!(parsed.validate().is_ok());
+
+        let bad = serde_json::json!({
+            "ok": false,
+            "data": {},
+            "meta": {"server_ts_ms": 1}
+        });
+        let parsed: Result<SuccessEnvelope<Value>, _> = serde_json::from_value(bad);
+        assert!(parsed.is_err(), "success envelope with ok=false must be rejected");
+    }
+
+    #[test]
+    fn error_envelope_requires_ok_false() {
+        let good = serde_json::json!({
+            "ok": false,
+            "error": {"code": "not_found", "message": "missing"}
+        });
+        let parsed: ErrorEnvelope = serde_json::from_value(good).unwrap();
+        assert!(parsed.validate().is_ok());
+
+        let bad = serde_json::json!({
+            "ok": true,
+            "error": {"code": "not_found", "message": "missing"}
+        });
+        let parsed: Result<ErrorEnvelope, _> = serde_json::from_value(bad);
+        assert!(parsed.is_err(), "error envelope with ok=true must be rejected");
+    }
+
+    #[test]
+    fn envelope_error_fields_must_be_non_empty() {
+        let empty_code = serde_json::json!({
+            "ok": false,
+            "error": {"code": "", "message": "missing"}
+        });
+        let parsed: ErrorEnvelope = serde_json::from_value(empty_code).unwrap();
+        assert!(parsed.validate().is_err());
+
+        let empty_message = serde_json::json!({
+            "ok": false,
+            "error": {"code": "not_found", "message": ""}
+        });
+        let parsed: ErrorEnvelope = serde_json::from_value(empty_message).unwrap();
+        assert!(parsed.validate().is_err());
+    }
+
+    #[test]
+    fn stream_frame_requires_non_empty_frame_id() {
+        let good = serde_json::json!({
+            "type": "event",
+            "topic": "context",
+            "seq": 1,
+            "frame_id": "f-1",
+            "timestamp_ms": 2
+        });
+        let parsed: StreamFrame = serde_json::from_value(good).unwrap();
+        assert!(parsed.validate().is_ok());
+
+        let bad = serde_json::json!({
+            "type": "event",
+            "frame_id": "",
+            "timestamp_ms": 2
+        });
+        let parsed: StreamFrame = serde_json::from_value(bad).unwrap();
+        assert!(parsed.validate().is_err());
+    }
+}

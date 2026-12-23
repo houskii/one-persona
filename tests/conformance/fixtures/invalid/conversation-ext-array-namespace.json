@@ -1,0 +1,19 @@
+{
+  "urn": "op://demo-im/conversation/7129415562094166017",
+  "source_id": "demo-im",
+  "native_id": "7129415562094166017",
+  "title": "Product Engineering Sync",
+  "kind": "group",
+  "updated_at_ms": 1735000000000,
+  "unread_count": 3,
+  "muted": false,
+  "pinned": true,
+  "capabilities": {
+    "can_read": true,
+    "can_write": true,
+    "write_mode": "confirm"
+  },
+  "ext": {
+    "demo": [1, 2, 3]
+  }
+}

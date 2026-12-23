@@ -1,0 +1,20 @@
+[
+  {
+    "seq": 1,
+    "event_id": "evt_seq_0001",
+    "source_id": "demo-im",
+    "driver_id": "im-shadow-demo-im-read",
+    "type": "message.created",
+    "timestamp_ms": 1735000001000,
+    "payload": {}
+  },
+  {
+    "seq": 1,
+    "event_id": "evt_seq_0002",
+    "source_id": "demo-im",
+    "driver_id": "im-shadow-demo-im-read",
+    "type": "message.created",
+    "timestamp_ms": 1735000002000,
+    "payload": {}
+  }
+]

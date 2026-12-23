@@ -1,0 +1,18 @@
+{
+  "urn": "op://demo-im/message/998877665544332211",
+  "conversation_urn": "op://demo-im/conversation/7129415562094166017",
+  "source_id": "demo-im",
+  "native_id": "998877665544332211",
+  "sender": {
+    "id": "actor_12345",
+    "name": "Placeholder Sender"
+  },
+  "is_mine": false,
+  "timestamp_ms": 1735000001234,
+  "content_type": "text",
+  "text": "Message whose ext namespace value is not a JSON object.",
+  "status": "normal",
+  "ext": {
+    "demo": "not-an-object"
+  }
+}

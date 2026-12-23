@@ -60,12 +60,16 @@ impl<'de> Deserialize<'de> for NullableUrn {
     }
 }
 
-/// Extension bag: `namespace -> { field: value }`. Unknown namespaces are
-/// preserved verbatim (serde_json maps are value-equality lossless).
-pub type ExtBag = serde_json::Map<String, serde_json::Value>;
-
 /// Convenience alias for a JSON object payload.
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
+
+/// Extension bag: `namespace -> { field: value }`.
+///
+/// Mirrors TS `ExtBagSchema` (`Record<string, Record<string, unknown>>`):
+/// every namespace value MUST be a JSON object. Unknown namespace names are
+/// preserved verbatim (value-equality lossless), but a non-object value such
+/// as `{"demo": "not-an-object"}` fails deserialization exactly like TS.
+pub type ExtBag = std::collections::BTreeMap<String, JsonObject>;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ActorRef {
@@ -316,6 +320,24 @@ impl ContextEvent {
     }
 }
 
+/// Validate that a batch of events carries strictly increasing `seq` values
+/// (`events[i].seq > events[i - 1].seq`). Mirrors the TS
+/// `validateEventSequence` helper; used by the gateway before persisting a
+/// pulled batch so `after_seq` replay is lossless.
+pub fn validate_event_sequence(events: &[ContextEvent]) -> Result<(), String> {
+    for pair in events.windows(2) {
+        let previous = &pair[0];
+        let current = &pair[1];
+        if current.seq <= previous.seq {
+            return Err(format!(
+                "context_event seq must be strictly increasing: {} followed by {}",
+                previous.seq, current.seq
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Opaque pagination cursor (non-empty string).
 pub type PageCursor = String;
 
@@ -341,6 +363,20 @@ impl<T> Page<T> {
 // read.* RPC requests / responses (§2.4)
 // ---------------------------------------------------------------------------
 
+fn check_limit(limit: u32, max: u32, what: &str) -> Result<(), String> {
+    if !(1..=max).contains(&limit) {
+        return Err(format!("{what}.limit must be in 1..={max}, got {limit}"));
+    }
+    Ok(())
+}
+
+fn check_non_empty(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{what} must be non-empty"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadConversationsListRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +387,13 @@ pub struct ReadConversationsListRequest {
     pub cursor: Option<PageCursor>,
     #[serde(default = "default_limit")]
     pub limit: u32,
+}
+
+impl ReadConversationsListRequest {
+    /// TS `limit: int().min(1).max(500).default(50)`.
+    pub fn validate(&self) -> Result<(), String> {
+        check_limit(self.limit, 500, "read.conversations.list")
+    }
 }
 
 fn default_limit() -> u32 {
@@ -370,6 +413,21 @@ pub struct ReadMessagesListRequest {
     pub limit: u32,
 }
 
+impl ReadMessagesListRequest {
+    /// TS: non-empty `conversation_id`, `limit` 1..=500, and `before_cursor`
+    /// and `after_cursor` are mutually exclusive.
+    pub fn validate(&self) -> Result<(), String> {
+        check_non_empty(&self.conversation_id, "read.messages.list.conversation_id")?;
+        check_limit(self.limit, 500, "read.messages.list")?;
+        if self.before_cursor.is_some() && self.after_cursor.is_some() {
+            return Err(
+                "read.messages.list: before_cursor and after_cursor are mutually exclusive".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub type ReadMessagesListResponse = Page<Message>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -378,9 +436,22 @@ pub struct ReadMessagesGetRequest {
     pub message_id: String,
 }
 
+impl ReadMessagesGetRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        check_non_empty(&self.conversation_id, "read.messages.get.conversation_id")?;
+        check_non_empty(&self.message_id, "read.messages.get.message_id")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadMessagesGetResponse {
     pub message: Message,
+}
+
+impl ReadMessagesGetResponse {
+    pub fn validate(&self) -> Result<(), String> {
+        self.message.validate()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -388,6 +459,13 @@ pub struct ReadActorsSearchRequest {
     pub query: String,
     #[serde(default = "default_actor_limit")]
     pub limit: u32,
+}
+
+impl ReadActorsSearchRequest {
+    /// TS `limit: int().min(1).max(100).default(20)`.
+    pub fn validate(&self) -> Result<(), String> {
+        check_limit(self.limit, 100, "read.actors.search")
+    }
 }
 
 fn default_actor_limit() -> u32 {
@@ -399,11 +477,33 @@ pub struct ReadActorsSearchResponse {
     pub items: Vec<ActorRef>,
 }
 
+impl ReadActorsSearchResponse {
+    pub fn validate(&self) -> Result<(), String> {
+        for actor in &self.items {
+            actor.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadMediaFetchRequest {
     pub media_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+}
+
+impl ReadMediaFetchRequest {
+    /// TS: `media_ref: min(1)`; `max_bytes: int().min(1)` when present.
+    pub fn validate(&self) -> Result<(), String> {
+        check_non_empty(&self.media_ref, "read.media.fetch.media_ref")?;
+        if let Some(max_bytes) = self.max_bytes {
+            if max_bytes < 1 {
+                return Err("read.media.fetch.max_bytes must be >= 1".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +513,19 @@ pub struct ReadMediaFetchResponse {
     pub data_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
+}
+
+impl ReadMediaFetchResponse {
+    /// TS: non-empty `mime_type`; `data_base64` or `local_path` must be present.
+    pub fn validate(&self) -> Result<(), String> {
+        check_non_empty(&self.mime_type, "read.media.fetch.mime_type")?;
+        if self.data_base64.is_none() && self.local_path.is_none() {
+            return Err(
+                "read.media.fetch response needs data_base64 or local_path".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -429,6 +542,13 @@ pub struct ReadItemsQueryRequest {
     pub limit: u32,
 }
 
+impl ReadItemsQueryRequest {
+    /// TS `limit: int().min(1).max(500).default(50)`.
+    pub fn validate(&self) -> Result<(), String> {
+        check_limit(self.limit, 500, "read.items.query")
+    }
+}
+
 pub type ReadItemsQueryResponse = Page<ContextItem>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,11 +559,27 @@ pub struct ReadEventsPullRequest {
     pub limit: u32,
 }
 
+impl ReadEventsPullRequest {
+    /// TS `limit: int().min(1).max(1000).default(100)`.
+    pub fn validate(&self) -> Result<(), String> {
+        check_limit(self.limit, 1000, "read.events.pull")
+    }
+}
+
 fn default_events_limit() -> u32 {
     100
 }
 
 pub type ReadEventsPullResponse = Vec<ContextEvent>;
+
+/// Validate a `read.events.pull` response: every event is well-formed and the
+/// batch has strictly increasing `seq`.
+pub fn validate_events_pull_response(events: &[ContextEvent]) -> Result<(), String> {
+    for event in events {
+        event.validate()?;
+    }
+    validate_event_sequence(events)
+}
 
 /// Method name registry for the Context Read Protocol v1.
 pub const CONTEXT_READ_METHODS: &[&str] = &[
@@ -455,3 +591,146 @@ pub const CONTEXT_READ_METHODS: &[&str] = &[
     "read.items.query",
     "read.events.pull",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: u64) -> ContextEvent {
+        ContextEvent {
+            seq,
+            event_id: format!("evt_{seq}"),
+            source_id: "demo-im".into(),
+            driver_id: "driver".into(),
+            event_type: ContextEventType::MessageCreated,
+            timestamp_ms: seq * 1000,
+            payload: JsonObject::new(),
+        }
+    }
+
+    #[test]
+    fn event_sequence_must_be_strictly_increasing() {
+        assert!(validate_event_sequence(&[]).is_ok());
+        assert!(validate_event_sequence(&[event(1)]).is_ok());
+        assert!(validate_event_sequence(&[event(1), event(2), event(5)]).is_ok());
+
+        assert!(validate_event_sequence(&[event(1), event(1)]).is_err());
+        assert!(validate_event_sequence(&[event(2), event(1)]).is_err());
+        assert!(validate_event_sequence(&[event(1), event(3), event(2)]).is_err());
+    }
+
+    #[test]
+    fn conversations_list_limit_bounds() {
+        let mut req = ReadConversationsListRequest {
+            query: None,
+            kind: None,
+            cursor: None,
+            limit: 50,
+        };
+        assert!(req.validate().is_ok());
+        req.limit = 0;
+        assert!(req.validate().is_err());
+        req.limit = 501;
+        assert!(req.validate().is_err());
+        req.limit = 500;
+        assert!(req.validate().is_ok());
+    }
+
+    #[test]
+    fn messages_list_validates_cursor_exclusivity_and_limit() {
+        let mut req = ReadMessagesListRequest {
+            conversation_id: "c1".into(),
+            before_cursor: None,
+            after_cursor: None,
+            limit: 50,
+        };
+        assert!(req.validate().is_ok());
+
+        req.conversation_id = String::new();
+        assert!(req.validate().is_err());
+        req.conversation_id = "c1".into();
+
+        req.before_cursor = Some("b".into());
+        req.after_cursor = Some("a".into());
+        assert!(req.validate().is_err(), "both cursors must be rejected");
+        req.after_cursor = None;
+        assert!(req.validate().is_ok());
+
+        req.limit = 0;
+        assert!(req.validate().is_err());
+        req.limit = 501;
+        assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn messages_get_and_media_fetch_validate_non_empty() {
+        let mut get = ReadMessagesGetRequest {
+            conversation_id: String::new(),
+            message_id: "m1".into(),
+        };
+        assert!(get.validate().is_err());
+        get.conversation_id = "c1".into();
+        assert!(get.validate().is_ok());
+        get.message_id = String::new();
+        assert!(get.validate().is_err());
+
+        let mut media = ReadMediaFetchRequest {
+            media_ref: String::new(),
+            max_bytes: None,
+        };
+        assert!(media.validate().is_err());
+        media.media_ref = "m".into();
+        assert!(media.validate().is_ok());
+        media.max_bytes = Some(0);
+        assert!(media.validate().is_err());
+    }
+
+    #[test]
+    fn media_fetch_response_needs_data_or_local_path() {
+        let mut resp = ReadMediaFetchResponse {
+            mime_type: "image/png".into(),
+            data_base64: None,
+            local_path: None,
+        };
+        assert!(resp.validate().is_err());
+        resp.local_path = Some("/tmp/x".into());
+        assert!(resp.validate().is_ok());
+        resp.local_path = None;
+        resp.data_base64 = Some("AAAA".into());
+        assert!(resp.validate().is_ok());
+
+        resp.mime_type = String::new();
+        assert!(resp.validate().is_err());
+    }
+
+    #[test]
+    fn remaining_rpc_limit_bounds() {
+        let actors = |limit| ReadActorsSearchRequest {
+            query: String::new(),
+            limit,
+        };
+        assert!(actors(1).validate().is_ok());
+        assert!(actors(100).validate().is_ok());
+        assert!(actors(101).validate().is_err());
+        assert!(actors(0).validate().is_err());
+
+        let items = |limit| ReadItemsQueryRequest {
+            query: String::new(),
+            kinds: None,
+            since_ms: None,
+            cursor: None,
+            limit,
+        };
+        assert!(items(1).validate().is_ok());
+        assert!(items(500).validate().is_ok());
+        assert!(items(501).validate().is_err());
+
+        let events = |limit| ReadEventsPullRequest {
+            after_cursor: None,
+            limit,
+        };
+        assert!(events(1).validate().is_ok());
+        assert!(events(1000).validate().is_ok());
+        assert!(events(1001).validate().is_err());
+    }
+}

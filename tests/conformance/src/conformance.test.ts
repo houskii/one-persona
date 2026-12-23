@@ -14,7 +14,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { FIXTURES_ROOT, loadManifest, readFixture } from "./fixtures.js";
+import { loadManifest, readFixture } from "./fixtures.js";
+import { SCHEMA_DIR, buildAjvValidator } from "./json-schema.js";
 import { getValidator, parseWithRegistry } from "./schema-registry.js";
 
 const manifest = loadManifest();
@@ -120,35 +121,122 @@ describe("protocol invariants beyond fixtures", () => {
   });
 });
 
-describe("generated JSON Schema agrees with JS SSOT", () => {
-  const schemaDir = resolve(FIXTURES_ROOT, "..", "..", "..", "docs", "protocols", "schemas");
+describe("event sequence monotonicity helper", () => {
+  it("accepts strictly increasing seq", async () => {
+    const { validateEventSequence } = await import("@one-persona/protocol");
+    const events = [
+      { seq: 1 },
+      { seq: 2 },
+      { seq: 5 },
+    ] as unknown as Parameters<typeof validateEventSequence>[0];
+    expect(validateEventSequence(events)).toEqual([]);
+    expect(validateEventSequence([])).toEqual([]);
+  });
 
-  it("has the required schema files", () => {
+  it("rejects equal or decreasing seq", async () => {
+    const { validateEventSequence } = await import("@one-persona/protocol");
+    for (const seqs of [[1, 1], [2, 1], [1, 3, 2]]) {
+      const events = seqs.map((seq) => ({ seq })) as unknown as Parameters<
+        typeof validateEventSequence
+      >[0];
+      const problems = validateEventSequence(events);
+      expect(problems.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("fixture valid sequence passes and invalid sequence fails the helper", () => {
+    expect(getValidator("ContextEventSequence")(readFixture("valid/context-events-sequence.json")).ok).toBe(true);
+    expect(getValidator("ContextEventSequence")(readFixture("invalid/context-events-seq-not-increasing.json")).ok).toBe(false);
+  });
+});
+
+// Fixtures whose invalidity is a SEMANTIC rule (approval state-machine
+// transitions, strict seq monotonicity) that plain JSON Schema cannot express;
+// their shape portion is still Ajv-validated, and the runtime TS/Rust
+// validators reject them (covered by the "invalid fixtures" suite above).
+const SEMANTIC_ONLY_INVALID = new Set([
+  "invalid/approval-transition-verified-executing.json",
+  "invalid/approval-transition-unconfirmed-executing.json",
+  "invalid/context-events-seq-not-increasing.json",
+]);
+
+describe("generated JSON Schema (Ajv Draft 2020-12) validates fixtures directly", () => {
+  it("has the required schema files with a 2020-12 $schema", () => {
     for (const name of [
       "plugin-manifest.schema.json",
       "context-read.schema.json",
       "write-permission.schema.json",
       "interaction-gateway.schema.json",
+      "plugin-wire.schema.json",
     ]) {
-      const raw = readFileSync(resolve(schemaDir, name), "utf8");
-      const doc = JSON.parse(raw) as Record<string, unknown>;
+      const doc = JSON.parse(readFileSync(resolve(SCHEMA_DIR, name), "utf8")) as Record<
+        string,
+        unknown
+      >;
       expect(doc.$schema).toContain("json-schema.org");
     }
   });
 
+  for (const entry of manifest.valid) {
+    it(`accepts ${entry.file} as ${entry.schema}`, () => {
+      const { validate, errors, target } = buildAjvValidator(entry.schema);
+      const value = readFixture(entry.file);
+      const ok = validate(value);
+      expect(ok, JSON.stringify((errors() ?? []).slice(0, 3))).toBe(true);
+      expect(target.file).toMatch(/\.schema\.json$/);
+    });
+  }
+
+  for (const entry of manifest.invalid) {
+    if (SEMANTIC_ONLY_INVALID.has(entry.file)) {
+      it(`rejects ${entry.file} as ${entry.schema} via runtime validator (semantic rule)`, () => {
+        // Shape passes Ajv (the JSON Schema cannot express the state machine /
+        // seq order); the runtime validator must still reject it.
+        const outcome = getValidator(entry.schema)(readFixture(entry.file));
+        expect(outcome.ok).toBe(false);
+      });
+      continue;
+    }
+    it(`rejects ${entry.file} as ${entry.schema} (${entry.reason ?? "invalid"})`, () => {
+      const { validate } = buildAjvValidator(entry.schema);
+      expect(validate(readFixture(entry.file))).toBe(false);
+    });
+  }
+
   it("plugin-manifest schema forbids read role + actions.*", () => {
-    const doc = JSON.parse(
-      readFileSync(resolve(schemaDir, "plugin-manifest.schema.json"), "utf8"),
-    ) as { allOf?: unknown[] };
-    expect(JSON.stringify(doc.allOf ?? [])).toContain("actions");
+    const validator = buildAjvValidator("PluginManifest");
+    const bad = {
+      ...(readFixture("valid/plugin-manifest-read.json") as Record<string, unknown>),
+      capabilities: ["read.conversations.list", "actions.execute"],
+    };
+    expect(validator.validate(bad)).toBe(false);
   });
 
   it("write-permission schema forbids gui + allow_whitelist", () => {
-    const doc = JSON.parse(
-      readFileSync(resolve(schemaDir, "write-permission.schema.json"), "utf8"),
-    ) as { properties?: { WritePolicy?: { allOf?: unknown[] } } };
-    expect(JSON.stringify(doc.properties?.WritePolicy?.allOf ?? [])).toContain(
-      "allow_whitelist",
-    );
+    const validator = buildAjvValidator("WritePolicy");
+    expect(
+      validator.validate({
+        default: "allow_whitelist",
+        whitelist_targets: ["op://demo-im/conversation/7129415562094166017"],
+        transport: "gui",
+      }),
+    ).toBe(false);
+    // Non-gui allow_whitelist is fine.
+    expect(
+      validator.validate({
+        default: "allow_whitelist",
+        whitelist_targets: ["op://demo-im/conversation/7129415562094166017"],
+        transport: "http",
+      }),
+    ).toBe(true);
+  });
+
+  it("context-read schema rejects a non-object ext namespace", () => {
+    const validator = buildAjvValidator("Message");
+    const bad = {
+      ...(readFixture("valid/message-im-a.json") as Record<string, unknown>),
+      ext: { demo: "not-an-object" },
+    };
+    expect(validator.validate(bad)).toBe(false);
   });
 });

@@ -7,6 +7,7 @@
     { "file": "valid/message-wechat.json", "schema": "Message" },
     { "file": "valid/context-item-github.json", "schema": "ContextItem" },
     { "file": "valid/context-event.json", "schema": "ContextEvent" },
+    { "file": "valid/context-events-sequence.json", "schema": "ContextEventSequence" },
     { "file": "valid/plugin-manifest-read.json", "schema": "PluginManifest" },
     { "file": "valid/plugin-manifest-write-http.json", "schema": "PluginManifest" },
     { "file": "valid/plugin-manifest-write-gui.json", "schema": "PluginManifest" },
@@ -25,7 +26,10 @@
     { "file": "invalid/write-policy-gui-allow-whitelist.json", "schema": "WritePolicy", "reason": "transport=gui with allow_whitelist and no unsafe switch" },
     { "file": "invalid/approval-transition-verified-executing.json", "schema": "ApprovalTransition", "reason": "verified -> executing is illegal" },
     { "file": "invalid/approval-transition-unconfirmed-executing.json", "schema": "ApprovalTransition", "reason": "unconfirmed -> executing is illegal" },
-    { "file": "invalid/action-request-empty-idempotency.json", "schema": "ActionRequest", "reason": "idempotency_key must be non-empty" }
+    { "file": "invalid/action-request-empty-idempotency.json", "schema": "ActionRequest", "reason": "idempotency_key must be non-empty" },
+    { "file": "invalid/ext-non-object-namespace.json", "schema": "Message", "reason": "ext namespace value is a string, not a JSON object" },
+    { "file": "invalid/conversation-ext-array-namespace.json", "schema": "Conversation", "reason": "ext namespace value is an array, not a JSON object" },
+    { "file": "invalid/context-events-seq-not-increasing.json", "schema": "ContextEventSequence", "reason": "events[i].seq must be strictly greater than events[i-1].seq" }
   ],
   "ext_roundtrip": [
     "valid/message-im-a.json",
