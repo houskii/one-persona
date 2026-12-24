@@ -102,6 +102,9 @@ pub struct MessageRow {
     pub type_code: SqlValue,
     /// `ext.lark` extras (msg_type, root_id, segments …).
     pub ext: JsonObject,
+    /// Exact decoded body (clean text, attachments, card, annotations) for
+    /// known message kinds; `None` for rows without a protobuf payload.
+    pub decoded: Option<crate::local_content::Body>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,24 +183,38 @@ pub fn chat_kind_from_type(raw: &SqlValue) -> String {
 
 /// Map the real `messages.type_` column (integer or string) to the canonical
 /// content type string stored in `MessageRow.msg_type`.
+///
+/// The exact integer mapping matches `MESSAGE_LABELS` in the legacy
+/// source: `2` POST (rich text) and `4` TEXT both surface as `text`, `6` is
+/// the system message kind (never `audio`), `10` is a sticker, `13` is a card.
 pub fn msg_type_from_type(raw: &SqlValue) -> String {
+    let numeric = match raw {
+        SqlValue::Integer(i) => Some(*i),
+        SqlValue::Text(t) => t.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    if let Some(code) = numeric {
+        // Legacy rich_text/system/card codes used by synthetic fixtures and
+        // older rows keep their historical label; the exact MESSAGE_LABELS
+        // codes for the real desktop schema win everywhere else.
+        return match code {
+            14 => "rich_text".to_string(),
+            16 => "system".to_string(),
+            20 => "card".to_string(),
+            other => crate::local_content::content_type_from_kind(other).to_string(),
+        };
+    }
     match raw {
-        SqlValue::Integer(4) => "text".into(),
-        SqlValue::Integer(5) => "image".into(),
-        SqlValue::Integer(6) => "audio".into(),
-        SqlValue::Integer(7) => "file".into(),
-        SqlValue::Integer(14) => "rich_text".into(),
-        SqlValue::Integer(16) => "system".into(),
-        SqlValue::Integer(20) => "card".into(),
-        SqlValue::Integer(_) => "other".into(),
         SqlValue::Text(t) => match t.trim().to_lowercase().as_str() {
-            "4" | "text" => "text".into(),
-            "5" | "image" => "image".into(),
-            "6" | "audio" => "audio".into(),
-            "7" | "file" => "file".into(),
-            "14" | "rich_text" | "rich" => "rich_text".into(),
-            "16" | "system" => "system".into(),
-            "20" | "card" => "card".into(),
+            "text" => "text".into(),
+            "rich_text" | "rich" | "post" => "rich_text".into(),
+            "file" => "file".into(),
+            "image" => "image".into(),
+            "audio" => "audio".into(),
+            "video" => "video".into(),
+            "card" => "card".into(),
+            "system" => "system".into(),
+            "sticker" => "sticker".into(),
             _ => "other".into(),
         },
         _ => "other".into(),
@@ -1143,6 +1160,9 @@ impl LarkDriver {
             "card" => MessageContentType::Card,
             "system" => MessageContentType::System,
             "text" => MessageContentType::Text,
+            // Stickers surface as image content (the attachment carries the
+            // sticker kind and the canonical stickers media URN).
+            "sticker" => MessageContentType::Image,
             _ => MessageContentType::Other,
         }
     }
@@ -1232,9 +1252,11 @@ impl LarkDriver {
         }
         // Structured interactive card: store the bounded card view under
         // `ext.lark.card` and synthesize a plain-text fallback when the
-        // decoded raw text is empty.
+        // decoded raw text is empty or is raw card JSON.
         let mut text = row.text.clone();
-        if let Some(card) = build_card_for_row(row) {
+        let decoded_card = row.decoded.as_ref().and_then(|b| b.card.clone());
+        let card = decoded_card.or_else(|| build_card_for_row(row));
+        if let Some(card) = card {
             // Synthesize the plain-text fallback when the decoded message text
             // is empty or is just the raw card JSON blob: store the structured
             // view under `ext.lark.card` and a clean summary in `content.text`.
@@ -1246,8 +1268,16 @@ impl LarkDriver {
             }
             ns.insert("card".into(), card);
         }
-        // Canonical attachments extracted from the raw content payload.
-        let attachments = extract_attachments_for_row(row);
+        // Canonical attachments: prefer the exact protobuf decoder, falling
+        // back to the JSON fixture extractor.
+        let mut attachments: Vec<AttachmentRef> = row
+            .decoded
+            .as_ref()
+            .map(|b| b.pictures.clone())
+            .unwrap_or_default();
+        if attachments.is_empty() {
+            attachments = extract_attachments_for_row(row);
+        }
         ext.insert(SOURCE_ID.to_string(), ns);
 
         let sender_name = row
@@ -1347,9 +1377,17 @@ impl LarkDriver {
             None => 0,
         };
         let end = (start + limit).min(chats.len());
-        let page: Vec<Conversation> = chats[start..end]
+        let page_chats = &chats[start..end];
+        let previews = self.conversation_previews(page_chats);
+        let page: Vec<Conversation> = page_chats
             .iter()
-            .map(|c| self.to_conversation(c))
+            .map(|c| {
+                let mut conv = self.to_conversation(c);
+                if let Some(preview) = previews.get(&c.chat_id).filter(|p| !p.is_empty()) {
+                    conv.last_message_preview = Some(preview.clone());
+                }
+                conv
+            })
             .collect();
         let has_more = end < chats.len();
         let next_cursor = if has_more {
@@ -1362,6 +1400,68 @@ impl LarkDriver {
             "next_cursor": next_cursor,
             "has_more": has_more,
         }))
+    }
+
+    /// Build clean last-message previews for the given chats: the latest
+    /// non-deleted message, decoded with the exact content decoder, trimmed to
+    /// a single line (max 120 chars) with a sender prefix in group chats.
+    fn conversation_previews(&self, chats: &[ChatRow]) -> HashMap<String, String> {
+        let mut out: HashMap<String, String> = HashMap::new();
+        if chats.is_empty() || self.mirror("messages.db").is_none() {
+            return out;
+        }
+        let chat_ids: HashSet<String> = chats.iter().map(|c| c.chat_id.clone()).collect();
+        // Latest non-deleted message per chat (one pass, ordered by time asc so
+        // the last write wins per chat).
+        let latest: Vec<MessageRow> = match self.with_conn("messages.db", |conn| {
+            let me = self.config.my_user_id.clone().unwrap_or_default();
+            let mut stmt = conn.prepare(
+                "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
+                        type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
+                        COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
+                        (COALESCE(CAST(from_id AS TEXT), '') = ?1) AS is_mine
+                 FROM messages
+                 WHERE COALESCE(is_deleted, 0) = 0
+                 ORDER BY create_time ASC, id ASC",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![me])?;
+            let mut per_chat: HashMap<String, MessageRow> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let row = map_message_row(r)?;
+                if chat_ids.contains(&row.chat_id) {
+                    per_chat.insert(row.chat_id.clone(), row);
+                }
+            }
+            Ok(per_chat.into_values().collect::<Vec<_>>())
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return out,
+        };
+        let contacts = self.contact_map();
+        let chat_types: HashMap<&str, &str> = chats.iter().map(|c| (c.chat_id.as_str(), c.chat_type.as_str())).collect();
+        for row in latest {
+            let msg = self.to_message(&row, &contacts);
+            let clean = clean_preview_text(&msg.text);
+            if clean.is_empty() {
+                continue;
+            }
+            let is_group = chat_types.get(row.chat_id.as_str()).copied() == Some("group");
+            let is_system = msg.content_type == MessageContentType::System
+                || type_code_i64(&row.type_code) == 6
+                || row.sender_id == "1";
+            let preview = if is_group && !is_system && !row.sender_id.is_empty() {
+                let sender = msg.sender.name.trim();
+                if sender.is_empty() {
+                    clean
+                } else {
+                    format!("{sender}: {clean}")
+                }
+            } else {
+                clean
+            };
+            out.insert(row.chat_id.clone(), truncate_chars(&preview, 120));
+        }
+        out
     }
 
     pub fn list_messages(&self, params: &Value) -> Result<Value, DriverError> {
@@ -1534,7 +1634,7 @@ impl LarkDriver {
             local_path: None,
             size_bytes: Some(resolved.size_bytes() as u64),
         };
-        let mut value = serde_json::to_value(&response)
+        let value = serde_json::to_value(&response)
             .map_err(|e| DriverError::InvalidParams(format!("serialize media response: {e}")))?;
         Ok(value)
     }
@@ -1743,6 +1843,7 @@ fn map_message_row_unwrapped(r: &rusqlite::Row<'_>) -> MessageRow {
         content_raw: SqlValue::Null,
         type_code: SqlValue::Null,
         ext: JsonObject::new(),
+        decoded: None,
     })
 }
 
@@ -1761,8 +1862,26 @@ fn map_message_row_inner(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> 
     let thread_id: SqlValue = r.get(11)?;
     let is_mine: bool = r.get::<_, i64>(12).map(|v| v != 0).unwrap_or(false);
 
-    let msg_type = msg_type_from_type(&type_col);
-    let text = content_text(&content_col);
+    let mut msg_type = msg_type_from_type(&type_col);
+    let code = type_code_i64(&type_col);
+    let base_text = content_text(&content_col);
+    // Exact protobuf decoder for the known message kinds: rich text (`2`/`4`),
+    // image/sticker (`5`/`10`), file (`3`), merge forward (`11`), card (`13`)
+    // and system (`6`). Real content is protobuf-wire bytes (BLOB); synthetic
+    // fixtures store plain UTF-8 / JSON text, which stays readable as-is.
+    let decoded = decode_row_content(code, &content_col);
+    let mut text = base_text;
+    if let Some(decoded) = &decoded {
+        if let Some(t) = &decoded.text {
+            text = t.clone();
+        }
+        // The exact `type_` integer mapping wins over the legacy mapping for
+        // any code that produced a clean decoded body (e.g. `type_ = 2`).
+        if let Some(ct) = decoded.content_type {
+            msg_type = ct.to_string();
+        }
+    }
+
     let reply_to_msg_id = id_opt(&parent_id);
     let root = id_opt(&root_id);
     let thread_id = id_opt(&thread_id);
@@ -1793,6 +1912,17 @@ fn map_message_row_inner(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> 
     if let Some(reply) = &reply_to_msg_id {
         ext.insert("parent_id".into(), json!(reply));
     }
+    // Bounded display annotations from field 2001 (never in `text`).
+    if let Some(decoded) = &decoded {
+        if !decoded.annotations.is_empty() {
+            let list: Vec<Value> = decoded
+                .annotations
+                .iter()
+                .map(|a| json!({"kind": a.kind, "terms": a.terms}))
+                .collect();
+            ext.insert("annotations".into(), json!(list));
+        }
+    }
 
     Ok(MessageRow {
         msg_id,
@@ -1813,7 +1943,120 @@ fn map_message_row_inner(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> 
         content_raw: content_col,
         type_code: type_col,
         ext,
+        decoded: decoded.and_then(|d| d.body),
     })
+}
+
+/// Output of the exact row-content decode.
+struct DecodedRow {
+    /// Clean text (overrides the generic extractor when present).
+    text: Option<String>,
+    /// Canonical content type from the exact `type_` integer mapping.
+    content_type: Option<&'static str>,
+    /// Bounded annotations from field 2001.
+    annotations: Vec<crate::local_content::Annotation>,
+    /// Attachments / card extracted by the exact decoder.
+    body: Option<crate::local_content::Body>,
+}
+
+/// Decode a row's `content` using the exact protobuf schema.
+///
+/// - Known kind with a protobuf-wire BLOB -> `local_content::decode(kind, blob)`.
+/// - Known kind with JSON text (synthetic fixtures) -> JSON extraction
+///   (keeps the legacy fixture behavior: e.g. `{"cardContent": ...}` cards,
+///   `{"image": {...}}` images).
+/// - Everything else -> `None` (the generic text extractor is used).
+fn decode_row_content(code: i64, raw: &SqlValue) -> Option<DecodedRow> {
+    let kind = code;
+    let is_known = matches!(kind, 2 | 3 | 4 | 5 | 6 | 10 | 11 | 13 | 15);
+    if !is_known {
+        return None;
+    }
+    let blob: &[u8] = match raw {
+        SqlValue::Blob(b) => b.as_slice(),
+        SqlValue::Text(t) => t.as_bytes(),
+        _ => return None,
+    };
+    if blob.is_empty() {
+        return None;
+    }
+    if kind == 4 {
+        // Plain text: a valid UTF-8 string without protobuf structure stays
+        // exactly as-is (fixtures and plain-text rows).
+        if let Ok(s) = std::str::from_utf8(blob) {
+            if !s.contains('\u{0}') && serde_json::from_str::<Value>(s).is_err() {
+                return None;
+            }
+        }
+        // JSON text is treated as a plain text row.
+        if let Ok(s) = std::str::from_utf8(blob) {
+            if serde_json::from_str::<Value>(s).is_ok() {
+                return None;
+            }
+        }
+    }
+    // JSON text fixtures: keep the existing JSON behavior.
+    if let Ok(s) = std::str::from_utf8(blob) {
+        if let Ok(value) = serde_json::from_str::<Value>(s) {
+            if kind == 13 {
+                if let Some(card) = crate::message_cards::card_view(&value) {
+                    let text = crate::message_cards::card_text(&card, 8000);
+                    let body = crate::local_content::Body {
+                        text: text.clone(),
+                        card: Some(card),
+                        ..Default::default()
+                    };
+                    return Some(DecodedRow {
+                        text: Some(text),
+                        content_type: Some("card"),
+                        annotations: Vec::new(),
+                        body: Some(body),
+                    });
+                }
+            }
+            // Other JSON fixtures: leave the mapping to the legacy extractors.
+            let _ = value;
+            return None;
+        }
+    }
+    let body = crate::local_content::decode(kind, blob);
+    let content_type = crate::local_content::content_type_from_kind(kind);
+    let text = if body.text.trim().is_empty() { None } else { Some(body.text.clone()) };
+    Some(DecodedRow {
+        text,
+        content_type: Some(content_type),
+        annotations: body.annotations.clone(),
+        body: Some(body),
+    })
+}
+
+/// Collapse a preview into a clean single line: whitespace runs become one
+/// space, and any raw JSON object/array payload is dropped (a preview must
+/// never carry `{"body":{"elements":...}}` markup).
+fn clean_preview_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Drop raw JSON-shaped content entirely — the decoder already produced a
+    // clean text for every known kind; a JSON blob here is a legacy/malformed
+    // payload that must not leak into the sidebar preview.
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return String::new();
+    }
+    let line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    line
+}
+
+/// Truncate a string to at most `limit` characters (Unicode scalar count),
+/// appending an ellipsis when cut.
+fn truncate_chars(s: &str, limit: usize) -> String {
+    if s.chars().count() <= limit {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Extract the last path segment after `marker` (e.g. `op://lark/conversation/42`
@@ -1879,8 +2122,9 @@ mod tests {
         assert_eq!(chat_kind_from_type(&SqlValue::Text("topic_group".into())), "channel");
         assert_eq!(msg_type_from_type(&SqlValue::Integer(4)), "text");
         assert_eq!(msg_type_from_type(&SqlValue::Integer(5)), "image");
-        assert_eq!(msg_type_from_type(&SqlValue::Integer(6)), "audio");
-        assert_eq!(msg_type_from_type(&SqlValue::Integer(7)), "file");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(6)), "system");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(3)), "file");
+        assert_eq!(msg_type_from_type(&SqlValue::Integer(7)), "audio");
         assert_eq!(msg_type_from_type(&SqlValue::Integer(14)), "rich_text");
         assert_eq!(msg_type_from_type(&SqlValue::Integer(16)), "system");
         assert_eq!(msg_type_from_type(&SqlValue::Integer(20)), "card");
@@ -2547,5 +2791,150 @@ mod tests {
         assert_eq!(e.payload.get("native_id").and_then(|v| v.as_str()), Some("m-new"));
         // Second poll: no duplicate.
         assert!(driver.poll_new_messages().unwrap().is_empty());
+    }
+
+    // -- Phase 7A: exact protobuf decoding + clean conversation previews -----
+
+    fn pb_varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        out
+    }
+    fn pb_field(no: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = pb_varint((no << 3) | 2);
+        out.extend_from_slice(&pb_varint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+    fn pb_int(no: u64, value: u64) -> Vec<u8> {
+        let mut out = pb_varint((no << 3) | 0);
+        out.extend_from_slice(&pb_varint(value));
+        out
+    }
+
+    /// Build a rich-text payload (`type 4`): one text node plus a field-2001
+    /// dictionary annotation that must never appear in `Message.text`.
+    fn rich_text_blob(text: &str, with_annotation: bool) -> Vec<u8> {
+        let node = {
+            let props = pb_field(3, &pb_field(1, text.as_bytes()));
+            let mut n = pb_int(1, 1);
+            n.extend_from_slice(&pb_field(3, &props));
+            n
+        };
+        let entry = {
+            let mut e = Vec::new();
+            e.extend_from_slice(&pb_field(1, b"1"));
+            e.extend_from_slice(&pb_field(2, &node));
+            e
+        };
+        let rich = {
+            let mut r = Vec::new();
+            r.extend_from_slice(&pb_field(1, b"1"));
+            r.extend_from_slice(&pb_field(3, &entry));
+            r
+        };
+        let mut obj = pb_field(800, &rich);
+        if with_annotation {
+            let item = pb_field(2, b"enterprise_7112760504");
+            let group = pb_field(1, &item);
+            let mut ann = Vec::new();
+            ann.extend_from_slice(&pb_field(1, b"baike"));
+            ann.extend_from_slice(&pb_field(2, &pb_field(1, &group)));
+            obj.extend_from_slice(&pb_field(2001, &ann));
+        }
+        obj
+    }
+
+    #[test]
+    fn protobuf_field_800_decodes_text_and_ignores_field_2001_annotations() {
+        let fx = fixture_account("p7a-rich");
+        fx.append_blob_message("m-rich", "c-pin", "u-bob", 4, &rich_text_blob("现在怎么维护", true), 1735001000000);
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        let msg = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-rich"}))
+            .unwrap();
+        assert_eq!(msg["message"]["content_type"], "text");
+        let text = msg["message"]["text"].as_str().unwrap();
+        assert_eq!(text, "现在怎么维护");
+        assert!(!text.contains("enterprise_"), "annotation leaked: {text}");
+        assert!(!text.contains("baike"), "annotation leaked: {text}");
+    }
+
+    #[test]
+    fn protobuf_type_13_card_decodes_field_1000_to_clean_text_and_card_ext() {
+        let fx = fixture_account("p7a-card");
+        let card_body = json!({
+            "header": {"title": {"tag": "plain_text", "property": {"content": "需求评审"}}},
+            "body": {"elements": [
+                {"tag": "markdown", "property": {"elements": [{"tag": "plain_text", "property": {"content": "请点击确认"}}]}}
+            ]}
+        });
+        let mut data = Vec::new();
+        data.extend_from_slice(&pb_field(15, card_body.to_string().as_bytes()));
+        data.extend_from_slice(&pb_field(6, &pb_field(1, "需求评审".as_bytes())));
+        let blob = pb_field(1000, &data);
+        fx.append_blob_message("m-card2", "c-pin", "u-bob", 13, &blob, 1735001001000);
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        let msg = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-card2"}))
+            .unwrap();
+        assert_eq!(msg["message"]["content_type"], "card");
+        let text = msg["message"]["text"].as_str().unwrap();
+        assert!(!text.contains("{\"body\""), "raw card json leaked: {text}");
+        assert!(text.contains("需求评审"), "clean summary: {text}");
+        assert!(text.contains("请点击确认"), "clean summary: {text}");
+        let card = &msg["message"]["ext"]["lark"]["card"];
+        assert_eq!(card["title"], "需求评审", "card view: {card}");
+    }
+
+    #[test]
+    fn protobuf_type_6_system_is_system_never_audio_and_substitutes_placeholders() {
+        let fx = fixture_account("p7a-sys");
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&pb_field(1, b"{from_user} invited {to_chatters} to the group."));
+        blob.extend_from_slice(&pb_field(2, b"from_user"));
+        blob.extend_from_slice(&pb_field(2, "\u{5f20}\u{4e09}".as_bytes()));
+        blob.extend_from_slice(&pb_field(3, b"to_chatters"));
+        blob.extend_from_slice(&pb_field(3, "\u{674e}\u{56db}".as_bytes()));
+        fx.append_blob_message("m-sys", "c-pin", "u-system", 6, &blob, 1735001002000);
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        let msg = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-sys"}))
+            .unwrap();
+        assert_eq!(msg["message"]["content_type"], "system");
+        assert_ne!(msg["message"]["content_type"], "audio");
+        let text = msg["message"]["text"].as_str().unwrap();
+        assert_eq!(text, "\u{5f20}\u{4e09} invited \u{674e}\u{56db} to the group.");
+        assert!(!text.contains("to_chatters"));
+        assert!(!text.contains("{from_user}"));
+    }
+
+    #[test]
+    fn conversations_list_populates_clean_last_message_preview() {
+        let fx = fixture_account("p7a-preview");
+        // Latest message in c-pin is a rich-text protobuf with an annotation;
+        // the sidebar preview must be the clean text with a group sender prefix.
+        fx.append_blob_message("m-prev", "c-pin", "u-bob", 4, &rich_text_blob("现在怎么维护", true), 1735001009000);
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        let list = driver.list_conversations(&json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        let pinned = items.iter().find(|c| c["native_id"] == "c-pin").unwrap();
+        let preview = pinned["last_message_preview"].as_str().unwrap();
+        assert_eq!(preview, "Bob: 现在怎么维护");
+        assert!(!preview.contains("enterprise_"));
+        assert!(!preview.contains("baike"));
+        // DM chat also gets a clean preview (no sender prefix in DMs).
+        let dm = items.iter().find(|c| c["native_id"] == "c-dm").unwrap();
+        assert_eq!(dm["last_message_preview"], "hi bob");
     }
 }

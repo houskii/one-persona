@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ContextEvent } from "@one-persona/protocol";
 
 import { AutoReplyEngine, CuratorScenario, deterministicIdempotencyKey } from "../src/index.js";
+import { extractTopicsFromTexts, stripJsonNoise, tokenizeTopics, cleanDigestText } from "../src/scenarios/curator.js";
 import type { AgentAdapter, AgentRunResult } from "../src/agents/types.js";
 import { AgentPool } from "../src/agents/agent-pool.js";
 import { InMemoryGateway, makeMessage, makeMessageEvent } from "./helpers.js";
@@ -497,5 +498,94 @@ describe("Auto-Reply safety invariants", () => {
     expect(out[0]!.errorCode).toBe("draft_failed");
     expect(gw.actionRequests.length).toBe(0);
     await engine.stop();
+  });
+});
+
+describe("Curator clean topic extraction (Phase 7A)", () => {
+  it("rejects JSON/markup noise tokens, internal ids and hashes from topics", () => {
+    const texts = [
+      '{"body":{"elements":[{"tag":"div","property":{"textStyle":{"attributes":["bold"]},"content":"hello"},"textAlign":"left"}]}}',
+      "property tag elements body textStyle textAlign attributes markdown plain_text content left right center bold color background border width height style http https www com cn json true false null undefined",
+      "enterprise_12345 img_v3_abc act_v1_xyz op://lark/media/images/abc deadbeefcafebabe",
+      "roadmap launch plan",
+    ];
+    const topics = extractTopicsFromTexts(texts, 8);
+    expect(topics).toContain("roadmap");
+    expect(topics).toContain("launch");
+    const banned = /\b(property|tag|elements|body|textStyle|textAlign|attributes|markdown|plain_text|content|left|right|center|bold|color|background|border|width|height|style|http|https|www|com|cn|json|true|false|null|undefined)\b/i;
+    for (const t of topics) {
+      expect(banned.test(t), `noise topic leaked: ${t}`).toBe(false);
+      expect(t.startsWith("enterprise_") || t.startsWith("img_v") || t.startsWith("act_v") || t.startsWith("op://")).toBe(false);
+      expect(/^[0-9a-f]{8,}$/i.test(t), `hex hash leaked: ${t}`).toBe(false);
+      expect(/_/.test(t) && /\d/.test(t), `id token leaked: ${t}`).toBe(false);
+    }
+  });
+
+  it("strips raw JSON blocks before tokenizing and caps topics per batch at 4", () => {
+    expect(stripJsonNoise('{"body":{"elements":[{"tag":"div"}]}}')).toBe("");
+    expect(stripJsonNoise('hello {"tag":"div"} world')).toBe("hello world");
+    expect(cleanDigestText('[图片]')).toBe("");
+    expect(tokenizeTopics('{"body":{"elements":[{"tag":"div","property":{"content":"x"}}]}}')).toEqual([]);
+    const many = Array.from({ length: 12 }, (_, i) => `unique topicword${String.fromCharCode(97 + i)} alpha`).join(" ");
+    const topics = extractTopicsFromTexts([many]);
+    expect(topics.length).toBeLessThanOrEqual(4);
+  });
+
+  it("skips system messages and never dumps raw card JSON into digests or graph topics", async () => {
+    const dir = tempDir("orch-cur-clean-");
+    const gw = new InMemoryGateway();
+    const curator = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000 });
+    const rawCard = JSON.stringify({
+      body: {
+        elements: [
+          { tag: "div", property: { textStyle: { attributes: ["bold"] }, content: "Sprint review" }, textAlign: "left" },
+          { tag: "markdown", property: { elements: [{ tag: "plain_text", property: { content: "Ship the alpha release" } }] } },
+        ],
+      },
+    });
+    const card = makeMessage({ sourceId: "lark", nativeId: "c1", conversationNativeId: "cc", text: rawCard });
+    const sys = makeMessage({ sourceId: "lark", nativeId: "s1", conversationNativeId: "cc", text: "张三 invited 李四 to the group." });
+    sys.content_type = "system";
+    const human = makeMessage({ sourceId: "lark", nativeId: "h1", conversationNativeId: "cc", text: "现在怎么维护部署流程" });
+    const events = [
+      makeMessageEvent({ eventId: "ce1", sourceId: "lark", message: card }),
+      makeMessageEvent({ eventId: "ce2", sourceId: "lark", message: sys }),
+      makeMessageEvent({ eventId: "ce3", sourceId: "lark", message: human }),
+    ].map((e, i) => ({ ...e, seq: i + 1 }));
+    curator.onEvents(events);
+    const summary = await curator.flush();
+    expect(summary).not.toBeNull();
+    // The system message is skipped: it never contributes text or topics.
+    const digestText = summary!.digestItems.map((d) => d.text).join("\n");
+    expect(digestText).not.toContain("张三 invited");
+    for (const item of summary!.digestItems) {
+      expect(item.text).not.toContain('"elements"');
+      expect(item.text).not.toContain('"tag"');
+    }
+    // No garbage topic nodes from raw card JSON keys or system text.
+    const graph = curator.getGraph();
+    const topicLabels = graph.nodes.filter((n) => n.kind === "topic").map((n) => n.label);
+    for (const bad of ["property", "tag", "elements", "body", "textstyle", "textalign", "markdown", "plain_text", "content", "left"]) {
+      expect(topicLabels).not.toContain(bad);
+    }
+    expect(graph.nodes.some((n) => n.kind === "person" && n.label.includes("张三 invited"))).toBe(false);
+    // Clean human text still produces meaningful topics.
+    expect(summary!.topics.length).toBeGreaterThan(0);
+    expect(summary!.topics.length).toBeLessThanOrEqual(4);
+    await curator.stop();
+  });
+
+  it("only system messages in a batch produce no digest content and no graph topic nodes", async () => {
+    const dir = tempDir("orch-cur-sysonly-");
+    const gw = new InMemoryGateway();
+    const curator = new CuratorScenario({ gateway: gw, stateDir: dir, batchWindowMs: 60_000 });
+    const sys = makeMessage({ sourceId: "lark", nativeId: "s2", conversationNativeId: "cs", text: "系统消息" });
+    sys.content_type = "system";
+    curator.onEvents([{ ...makeMessageEvent({ eventId: "so1", sourceId: "lark", message: sys }), seq: 1 }]);
+    const summary = await curator.flush();
+    expect(summary!.digestItems[0]!.text).toBe("No textual content in this batch.");
+    expect(summary!.topics).toEqual([]);
+    expect(curator.getGraph().nodes.filter((n) => n.kind === "topic")).toEqual([]);
+    await curator.stop();
   });
 });

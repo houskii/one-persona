@@ -9,6 +9,7 @@
 mod attachments;
 mod driver;
 mod emoji;
+mod local_content;
 mod media;
 mod message_cards;
 #[cfg(test)]

@@ -159,21 +159,168 @@ const STOPWORDS = new Set([
 
 const CJK_STOP = new Set(["的", "了", "我", "你", "他", "她", "它", "是", "在", "有", "和", "就", "不", "也", "都", "这", "那", "吗", "吧", "啊", "呀", "呢", "个", "很", "会", "可以", "我们", "你们", "他们"]);
 
+/**
+ * JSON / markup / UI-property noise tokens that must never become topics:
+ * card JSON keys (`property`, `tag`, `elements`, `body`, `textStyle` …),
+ * literal JSON values (`true`, `false`, `null`) and URL fragments.
+ */
+const NOISE_TOKENS = new Set([
+  "property", "properties", "tag", "tags", "elements", "element", "body", "header", "config",
+  "textstyle", "textalign", "attributes", "attribute", "markdown", "plain_text", "plaintext",
+  "content", "left", "right", "center", "bold", "italic", "underline", "color", "background",
+  "border", "width", "height", "style", "styles", "font", "size", "margin", "padding",
+  "http", "https", "www", "com", "cn", "org", "net", "io", "url", "href", "json", "true",
+  "false", "null", "undefined", "object", "array", "string", "number", "boolean", "type",
+  "value", "values", "key", "keys", "name", "names", "title", "text", "label", "labels",
+  "button", "buttons", "action", "actions", "column", "columns", "row", "rows", "table",
+  "summary", "subtitle", "template", "lt", "gt", "amp", "nbsp", "ocr",
+]);
+
+/** Internal ids / opaque hashes that must never become topic nodes. */
+const NOISE_TOKEN_PATTERNS: RegExp[] = [
+  /^enterprise_\d+$/i,
+  /^img_v\d+_/i,
+  /^act_v\d+_/i,
+  /^op:\/\//i,
+  /^[a-z]+_\d+$/i,
+  /_[a-z0-9]*\d+[a-z0-9]*_/i,
+];
+
+function isNoiseToken(token: string): boolean {
+  if (NOISE_TOKENS.has(token)) return true;
+  if (NOISE_TOKEN_PATTERNS.some((re) => re.test(token))) return true;
+  // Pure hex string of 8+ chars (hashes / opaque ids).
+  if (token.length >= 8 && /^[0-9a-f]+$/i.test(token)) return true;
+  // Tokens containing underscores plus digits (generated ids like img_v3_abc).
+  if (/_/.test(token) && /\d/.test(token)) return true;
+  return false;
+}
+
+/** Does `text[start]` (a `{`) open a JSON-object-looking brace span? */
+function looksLikeJsonObject(text: string, start: number): boolean {
+  const window = text.slice(start, Math.min(text.length, start + 400));
+  return /^\{\s*"/.test(window) || /"\s*:/.test(window);
+}
+
+/** Does `text[start]` (a `[`) open a JSON-array-looking bracket span? */
+function looksLikeJsonArray(text: string, start: number): boolean {
+  const window = text.slice(start, Math.min(text.length, start + 400));
+  return /^\[\s*[{"]/.test(window);
+}
+
+/**
+ * Remove raw JSON object/array blocks from text so legacy or malformed payloads
+ * can never pollute topic nodes or memory digests. A brace span `{...}` is
+ * dropped only when it looks like a JSON object; a bracket span `[...]` is
+ * dropped only when it looks like a JSON array. Plain bracketed text such as
+ * `[OCR: ...]` is preserved.
+ */
+export function stripJsonNoise(text: string): string {
+  if (!text) return "";
+  const trimmed = text.trim();
+  // Whole-message JSON blob: drop it entirely.
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      JSON.parse(trimmed);
+      return "";
+    } catch {
+      // Not valid JSON: fall through to span stripping.
+    }
+  }
+  if (!text.includes("{") && !text.includes("[")) return text;
+  let out = "";
+  let skipDepth = 0;
+  let skipChar = "{"; // which closer ends the current skipped span
+  let skipIsBrace = false;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (skipDepth > 0) {
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (skipIsBrace) {
+        if (ch === "{") skipDepth += 1;
+        else if (ch === "}") {
+          skipDepth -= 1;
+          if (skipDepth === 0) skipChar = "{";
+        }
+      } else {
+        if (ch === "[") skipDepth += 1;
+        else if (ch === "]") {
+          skipDepth -= 1;
+          if (skipDepth === 0) skipChar = "{";
+        }
+      }
+      continue;
+    }
+    if (ch === "{") {
+      if (looksLikeJsonObject(text, i)) {
+        skipDepth = 1;
+        skipIsBrace = true;
+        skipChar = "{";
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      if (looksLikeJsonArray(text, i)) {
+        skipDepth = 1;
+        skipIsBrace = false;
+        skipChar = "]";
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  void skipChar;
+  return out.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Normalize message text for digesting: strip JSON noise, system-message
+ * content and non-readable placeholders. Returns "" when nothing readable
+ * remains.
+ */
+export function cleanDigestText(text: string): string {
+  const stripped = stripJsonNoise(text ?? "");
+  if (/^\s*\[(?:图片|表情|卡片|系统消息|合并转发|文件|正文暂不可用)\]\s*$/.test(stripped)) return "";
+  return stripped.trim();
+}
+
+/** Maximum meaningful topic keywords per batch. */
+const MAX_TOPICS_PER_BATCH = 4;
+/** Maximum topic nodes kept in the persisted people/topic graph. */
+const MAX_GRAPH_TOPIC_NODES = 120;
+
 /** Extract deterministic candidate topics (frequency-ranked core tokens). */
-export function extractTopicsFromTexts(texts: string[], limit = 8): string[] {
+export function extractTopicsFromTexts(texts: string[], limit = MAX_TOPICS_PER_BATCH): string[] {
   const counts = new Map<string, number>();
   const bump = (token: string, weight = 1): void => {
     const normalized = token.trim().toLowerCase();
     if (normalized.length < 2) return;
+    if (isNoiseToken(normalized)) return;
     counts.set(normalized, (counts.get(normalized) ?? 0) + weight);
   };
-  for (const text of texts) {
+  for (const raw of texts) {
+    const text = stripJsonNoise(raw ?? "");
     if (!text) continue;
     // Latin / alphanumeric words.
     const latin = text.match(/[A-Za-z][A-Za-z0-9_'-]{1,}/g) ?? [];
     for (const word of latin) {
       const w = word.toLowerCase();
-      if (STOPWORDS.has(w)) continue;
+      if (STOPWORDS.has(w) || isNoiseToken(w)) continue;
       if (w.length < 3) continue;
       bump(w, 1);
     }
@@ -191,7 +338,7 @@ export function extractTopicsFromTexts(texts: string[], limit = 8): string[] {
     }
   }
   return [...counts.entries()]
-    .filter(([, c]) => c >= 1)
+    .filter(([token, c]) => c >= 1 && !isNoiseToken(token))
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .slice(0, limit)
     .map(([token]) => token);
@@ -204,12 +351,15 @@ export function tokenizeTopics(text: string, limit = 24): string[] {
   const push = (token: string): void => {
     const normalized = token.trim().toLowerCase();
     if (normalized.length < 2 || seen.has(normalized) || STOPWORDS.has(normalized)) return;
+    if (isNoiseToken(normalized)) return;
     if (normalized.length < 3 && !/[\u4e00-\u9fff]/.test(normalized)) return;
     seen.add(normalized);
     out.push(normalized);
   };
-  for (const word of text.match(/[A-Za-z][A-Za-z0-9_'-]{1,}/g) ?? []) push(word);
-  for (const chunk of text.match(/[\u4e00-\u9fff]{2,8}/g) ?? []) {
+  const cleaned = stripJsonNoise(text ?? "");
+  if (!cleaned) return out;
+  for (const word of cleaned.match(/[A-Za-z][A-Za-z0-9_'-]{1,}/g) ?? []) push(word);
+  for (const chunk of cleaned.match(/[\u4e00-\u9fff]{2,8}/g) ?? []) {
     if (CJK_STOP.has(chunk)) continue;
     push(chunk);
     if (chunk.length > 4) {
@@ -219,21 +369,31 @@ export function tokenizeTopics(text: string, limit = 24): string[] {
   return out.slice(0, limit);
 }
 
+/** True for messages that should never be digested or turned into topics. */
+export function isDigestibleMessage(message: Message): boolean {
+  if (message.content_type === "system") return false;
+  if (typeof message.text !== "string") return false;
+  return cleanDigestText(message.text) !== "";
+}
+
 /** Deterministic extractive digest when no agent/LLM is available. */
 export function buildExtractiveDigest(
   messages: Array<{ event: ContextEvent; message: Message }>,
   batchId: string,
   nowMs: number,
 ): { title: string; text: string; topics: string[]; decisions: string[]; todos: string[] } {
-  const texts = messages.map((m) => m.message.text).filter((t) => t.trim() !== "");
-  const topics = extractTopicsFromTexts(texts);
+  const digestible = messages.filter((m) => isDigestibleMessage(m.message));
+  const texts = digestible.map((m) => cleanDigestText(m.message.text)).filter((t) => t !== "");
+  const topics = extractTopicsFromTexts(texts, MAX_TOPICS_PER_BATCH);
   const decisions = texts.filter((t) => /\b(decided|decision|agreed|approved|confirmed|go ahead|will do|决定|确认|同意)\b/i.test(t));
   const todos = texts.filter((t) => /\b(todo|to-do|action item|follow up|need to|please|remind|待办|记得)\b/i.test(t));
   const perConversation = new Map<string, string[]>();
-  for (const { message } of messages) {
+  for (const { message } of digestible) {
+    const clean = cleanDigestText(message.text);
+    if (clean === "") continue;
     const key = message.conversation_urn;
     const arr = perConversation.get(key) ?? [];
-    arr.push(`${actorLabel(message.sender)}: ${message.text}`);
+    arr.push(`${actorLabel(message.sender)}: ${clean}`);
     perConversation.set(key, arr);
   }
   const lines: string[] = [];
@@ -506,7 +666,8 @@ export class CuratorScenario {
     topics: string[];
     method: "agent" | "extractive";
   }> {
-    const texts = batch.messages.map((m) => m.message.text).filter((t) => t.trim() !== "");
+    const digestible = batch.messages.filter((m) => isDigestibleMessage(m.message));
+    const texts = digestible.map((m) => cleanDigestText(m.message.text)).filter((t) => t !== "");
     const extractive = buildExtractiveDigest(batch.messages, batchId, nowMs);
 
     // Try the optional agent/LLM summarizer ONLY when the explicitly configured
@@ -526,7 +687,7 @@ export class CuratorScenario {
           );
           const parsed = this.parseAgentSummary(res.output, batch, batchId, nowMs, extractive);
           if (parsed) {
-            return { digestItems: parsed, topics: extractTopicsFromTexts(texts, 8), method: "agent" };
+            return { digestItems: parsed, topics: extractTopicsFromTexts(texts, MAX_TOPICS_PER_BATCH), method: "agent" };
           }
         } catch {
           /* fall through to extractive */
@@ -553,6 +714,7 @@ export class CuratorScenario {
   private buildSummarizerPrompt(batch: PendingBatch): string {
     const perConv = new Map<string, Message[]>();
     for (const { message } of batch.messages) {
+      if (!isDigestibleMessage(message)) continue;
       const arr = perConv.get(message.conversation_urn) ?? [];
       arr.push(message);
       perConv.set(message.conversation_urn, arr);
@@ -561,7 +723,7 @@ export class CuratorScenario {
     for (const [conv, msgs] of perConv) {
       lines.push(`## conversation ${conv}`);
       for (const m of msgs.slice(-this.maxMessagesPerConversation)) {
-        lines.push(`[${actorLabel(m.sender)}] ${m.text}`);
+        lines.push(`[${actorLabel(m.sender)}] ${cleanDigestText(m.text)}`);
       }
     }
     return [
@@ -593,8 +755,14 @@ export class CuratorScenario {
     }
     const summaryText = typeof parsed.summary === "string" && parsed.summary.trim() !== "" ? parsed.summary : fallback.text;
     const topics = Array.isArray(parsed.topics)
-      ? parsed.topics.filter((t): t is string => typeof t === "string" && t.trim() !== "").map((t) => t.trim().toLowerCase())
-      : extractTopicsFromTexts(batch.messages.map((m) => m.message.text));
+      ? parsed.topics
+          .filter((t): t is string => typeof t === "string" && t.trim() !== "" && !isNoiseToken(t.trim().toLowerCase()))
+          .map((t) => t.trim().toLowerCase())
+          .slice(0, MAX_TOPICS_PER_BATCH)
+      : extractTopicsFromTexts(
+          batch.messages.filter((m) => isDigestibleMessage(m.message)).map((m) => cleanDigestText(m.message.text)),
+          MAX_TOPICS_PER_BATCH,
+        );
     const out: CuratorDigestItem[] = [];
     out.push(this.makeDigest(batch, batchId, "summary", `Digest ${batchId}: ${topics.slice(0, 3).join(", ") || "update"}`, summaryText, topics, nowMs, 0));
     const decisions = Array.isArray(parsed.decisions) ? parsed.decisions.filter((d): d is string => typeof d === "string" && d.trim() !== "") : [];
@@ -722,9 +890,11 @@ export class CuratorScenario {
 
       // Topic nodes keyed ONLY by normalized topic (NO source in the key) so
       // the same topic appearing across sources produces cross-source edges.
-      // Every non-stopword token of a single message becomes a topic node; the
+      // Every non-noise token of a single message becomes a topic node; the
       // batched digest topics (frequency-ranked) are the higher-level view.
-      const topics = tokenizeTopics(message.text);
+      // System messages and raw JSON payloads never create topic nodes.
+      if (!isDigestibleMessage(message)) continue;
+      const topics = tokenizeTopics(cleanDigestText(message.text));
       for (const topic of topics) {
         const topicId = `topic:${topic}`;
         this.upsertNode({
@@ -739,6 +909,24 @@ export class CuratorScenario {
       }
     }
     this.graph.updatedAtMs = nowMs;
+    this.capGraphTopics();
+  }
+
+  /**
+   * Keep the persisted topic graph readable: when topic nodes exceed the cap,
+   * drop the lowest-weight (least recently seen) topic nodes along with their
+   * edges. Person and conversation nodes are never dropped.
+   */
+  private capGraphTopics(): void {
+    const topicNodes = this.graph.nodes.filter((n) => n.kind === "topic");
+    if (topicNodes.length <= MAX_GRAPH_TOPIC_NODES) return;
+    const ranked = [...topicNodes].sort(
+      (a, b) => a.weight - b.weight || a.lastSeenMs - b.lastSeenMs || a.id.localeCompare(b.id),
+    );
+    const dropCount = topicNodes.length - MAX_GRAPH_TOPIC_NODES;
+    const dropIds = new Set(ranked.slice(0, dropCount).map((n) => n.id));
+    this.graph.nodes = this.graph.nodes.filter((n) => !dropIds.has(n.id));
+    this.graph.edges = this.graph.edges.filter((e) => !dropIds.has(e.from) && !dropIds.has(e.to));
   }
 
   private upsertNode(input: {
