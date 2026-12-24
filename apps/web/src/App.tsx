@@ -14,7 +14,7 @@ export function App({ createStreamClient, fetchImpl }: AppProps = {}) {
   return (
     <AuthGate
       {...(fetchImpl ? { fetchImpl } : {})}
-      onSession={(s) => setSession(s)}
+      onSession={setSession}
     >
       {({ onSignedOut }) => (
         <AppShell

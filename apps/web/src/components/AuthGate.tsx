@@ -55,31 +55,31 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
   /** Set on an explicit user sign-out so the probe does not silently re-enter. */
   const signedOutManuallyRef = useRef(false);
   const mounted = useRef(true);
+  const onSessionRef = useRef(onSession);
+  onSessionRef.current = onSession;
 
   const doFetch = useCallback<typeof fetch>(
     (input, init) => (fetchImpl ? fetchImpl(input, init) : fetch(input, init)),
     [fetchImpl],
   );
 
-  const applySession = useCallback(
-    (s: SessionInfo) => {
-      // Keep the CSRF token strictly in memory.
-      setCsrfToken(s.csrf_token ?? getCsrfToken());
-      setSession(s);
-      setStatus("authenticated");
-      setError(null);
-      onSession?.(s);
-    },
-    [onSession],
-  );
+  const applySession = useCallback((s: SessionInfo) => {
+    // Keep the CSRF token strictly in memory.
+    setCsrfToken(s.csrf_token ?? getCsrfToken());
+    setSession(s);
+    setStatus("authenticated");
+    setError(null);
+    onSessionRef.current?.(s);
+  }, []);
 
   /** Exchange `{}` for a local web session (loopback passwordless). */
-  const silentLoopbackLogin = useCallback(async (): Promise<boolean> => {
+  const silentLoopbackLogin = useCallback(async (allowAfterSignOut = false): Promise<boolean> => {
     const res = await apiRequestWith<typeof fetch, LoginResponse>(doFetch, "/api/v1/auth/web/login", {
       method: "POST",
       body: {},
     });
-    if (!mounted.current) return false;
+    if (!mounted.current || (!allowAfterSignOut && signedOutManuallyRef.current)) return false;
+    signedOutManuallyRef.current = false;
     applySession({
       client_type: "web",
       scopes: res.scopes,
@@ -93,7 +93,7 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
   const probe = useCallback(async () => {
     try {
       const s = await apiRequestWith<typeof fetch, SessionInfo>(doFetch, "/api/v1/auth/session");
-      if (!mounted.current) return;
+      if (!mounted.current || signedOutManuallyRef.current) return;
       applySession(s);
     } catch (err) {
       if (!mounted.current) return;
@@ -105,8 +105,8 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
         // (no advertisement) never attempts `{}` login.
         if (loopback && !signedOutManuallyRef.current) {
           try {
-            await silentLoopbackLogin();
-            if (mounted.current) return;
+            const ok = await silentLoopbackLogin(false);
+            if (ok && mounted.current) return;
           } catch {
             // Auto-login failed: fall back to the login card (no extra error).
           }
@@ -150,6 +150,7 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
         csrf_token: res.csrf_token,
       };
       if (!mounted.current) return;
+      signedOutManuallyRef.current = false;
       applySession(s);
       setValue("");
     } catch (err) {
@@ -166,7 +167,7 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
     setBusy(true);
     setError(null);
     try {
-      await silentLoopbackLogin();
+      await silentLoopbackLogin(true);
     } catch (err) {
       if (!mounted.current) return;
       if (err instanceof ApiError && err.status === 401) setError(copy.loginInvalid);

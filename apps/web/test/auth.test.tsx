@@ -289,4 +289,54 @@ describe("AuthGate", () => {
     expect(screen.queryByTestId("quick-enter-button")).toBeNull();
     expect(screen.queryByTestId("authed-app")).toBeNull();
   });
+
+  it("stateful parent with inline onSession does not loop GET /auth/session or re-auth on sign-out", async () => {
+    let authed = false;
+    const { fetchImpl, calls } = fakeFetch({
+      "GET /api/v1/auth/session": () =>
+        authed
+          ? { status: 200, body: { ok: true, data: { client_type: "web", scopes: ["context:read"], expires_at_ms: Date.now() + 3600_000, csrf_token: "csrf-loop" } } }
+          : { status: 401, body: { ok: false, error: { code: "unauthorized", message: "authentication required", details: { passwordless_loopback: true } } } },
+      "POST /api/v1/auth/web/login": () => {
+        authed = true;
+        return { status: 200, body: { ok: true, data: { csrf_token: "csrf-loop", expires_at_ms: Date.now() + 3600_000, scopes: ["context:read"] } } };
+      },
+      "POST /api/v1/auth/web/logout": () => {
+        authed = false;
+        return { status: 200, body: { ok: true, data: { logged_out: true } } };
+      },
+    });
+    const { useState } = await import("react");
+    function StatefulHost() {
+      const [sess, setSess] = useState<unknown>(null);
+      return (
+        <AuthGate fetchImpl={fetchImpl} onSession={(s) => setSess(s)}>
+          {({ onSignedOut }) => (
+            <button
+              type="button"
+              data-testid="host-signout"
+              data-has-session={sess ? "1" : "0"}
+              onClick={() => {
+                setSess(null);
+                onSignedOut();
+              }}
+            >
+              SIGN OUT
+            </button>
+          )}
+        </AuthGate>
+      );
+    }
+    render(<StatefulHost />);
+    await waitFor(() => screen.getByTestId("host-signout"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls.filter((c) => c.url === "/api/v1/auth/session").length).toBe(1);
+    expect(calls.filter((c) => c.url === "/api/v1/auth/web/login").length).toBe(1);
+
+    fireEvent.click(screen.getByTestId("host-signout"));
+    await waitFor(() => screen.getByTestId("login-gate"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls.filter((c) => c.url === "/api/v1/auth/session").length).toBe(1);
+    expect(calls.filter((c) => c.url === "/api/v1/auth/web/login").length).toBe(1);
+  });
 });
