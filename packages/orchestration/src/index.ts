@@ -27,4 +27,6 @@ export * from "./scenarios/curator.js";
 export * from "./scenarios/scheduler.js";
 export * from "./scenarios/webhooks.js";
 export * from "./scenarios/auto-reply.js";
+export * from "./scenarios/backfill.js";
+export * from "./scenarios/custom-analysis.js";
 export * from "./orchestrator.js";

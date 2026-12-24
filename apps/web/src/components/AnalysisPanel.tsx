@@ -1,0 +1,561 @@
+/**
+ * Historical Backfill & Custom Analysis panel — embedded in the Intelligence &
+ * Graph space (Phase 6B).
+ *
+ * - Conversation selector (populated from the loaded conversations).
+ * - Backfill time-range selector (`24h` / `7d` / `30d`), `Skip already analyzed`
+ *   toggle, **Start Backfill** button.
+ * - Live job progress indicator (`processed_batches / total_batches`, status
+ *   badge, **Cancel** button) reacting to SSE `backfill.*` frames.
+ * - Custom Analysis form (`instruction` textarea, message count selector,
+ *   `Suggest reply draft` checkbox, **Run Analysis** button) showing the result
+ *   + an optional copyable reply draft (propose-only, never sent).
+ * - Saved backfill/custom analysis cards with **Delete**.
+ *
+ * Every piece of server text is rendered as a React text node — ZERO raw HTML
+ * injection sinks.
+ */
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { api } from "../api/client";
+import { relativeTime } from "../lib/copy";
+import type {
+  AnalysisRecord,
+  BackfillJob,
+  Conversation,
+  CustomAnalysisRecord,
+} from "../api/types";
+import { BoltIcon, CopyIcon, TrashIcon } from "./Icons";
+
+export interface BackfillFrameEvent {
+  /** `backfill.started` | `backfill.progress` | `backfill.completed` | `backfill.failed` | `backfill.cancelled` */
+  event_type: string;
+  data: Partial<BackfillJob> & { job_id?: string };
+}
+
+export interface AnalysisPanelProps {
+  conversations: Conversation[];
+  onToast: (message: string) => void;
+  /** Live `backfill.*` frames forwarded from `/api/v1/stream`. */
+  backfillFrames?: BackfillFrameEvent[];
+  refreshTick?: number;
+}
+
+type RangeKey = "24h" | "7d" | "30d";
+const RANGE_MS: Record<RangeKey, number> = {
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+
+const COUNT_OPTIONS = [20, 50, 100, 200];
+
+function statusTone(status: string | undefined): string {
+  if (status === "completed") return "ok";
+  if (status === "failed") return "danger";
+  if (status === "cancelled") return "warn";
+  if (status === "running" || status === "queued") return "signal";
+  return "muted";
+}
+
+function isActive(job: BackfillJob | null): boolean {
+  return job !== null && (job.status === "queued" || job.status === "running");
+}
+
+// Hand-rolled clipboard copy (keeps it testable with jsdom's navigator).
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fall through */
+  }
+  return false;
+}
+
+export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshTick = 0 }: AnalysisPanelProps) {
+  const [conversationUrn, setConversationUrn] = useState<string>(conversations[0]?.urn ?? "");
+  const [range, setRange] = useState<RangeKey>("7d");
+  const [skipAnalyzed, setSkipAnalyzed] = useState(true);
+  const [starting, setStarting] = useState(false);
+  const [job, setJob] = useState<BackfillJob | null>(null);
+
+  const [instruction, setInstruction] = useState("");
+  const [count, setCount] = useState<number>(50);
+  const [wantReply, setWantReply] = useState(false);
+  const [runningCustom, setRunningCustom] = useState(false);
+  const [customResult, setCustomResult] = useState<CustomAnalysisRecord | null>(null);
+
+  const [analyses, setAnalyses] = useState<AnalysisRecord[]>([]);
+  const [customs, setCustoms] = useState<CustomAnalysisRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Default the selector to the first conversation once they arrive.
+  useEffect(() => {
+    if (!conversationUrn && conversations.length > 0) setConversationUrn(conversations[0]!.urn);
+  }, [conversationUrn, conversations]);
+
+  const loadSaved = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [a, c] = await Promise.all([
+        api.analyses(conversationUrn ? { conversation_urn: conversationUrn, limit: 100 } : { limit: 100 }),
+        api.customAnalyses(conversationUrn ? { conversation_urn: conversationUrn, limit: 50 } : { limit: 50 }),
+      ]);
+      setAnalyses(a.items ?? []);
+      setCustoms(c.items ?? []);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to load analyses");
+    } finally {
+      setLoading(false);
+    }
+  }, [conversationUrn, onToast]);
+
+  useEffect(() => {
+    void loadSaved();
+  }, [loadSaved, refreshTick]);
+
+  // Poll the backfill status for the selected conversation; merge with SSE frames.
+  const loadStatus = useCallback(async () => {
+    try {
+      const res = await api.backfillStatus(conversationUrn || undefined);
+      if (res.job) setJob(res.job);
+    } catch {
+      /* non-fatal */
+    }
+  }, [conversationUrn]);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  // React to SSE `backfill.*` frames forwarded from the live stream.
+  useEffect(() => {
+    if (!backfillFrames || backfillFrames.length === 0) return;
+    for (const frame of backfillFrames) {
+      const data = frame.data ?? {};
+      setJob((prev) => {
+        // Only track the frame matching our current job (or adopt the first
+        // frame for the selected conversation when we have no job yet).
+        if (prev && data.job_id && data.job_id !== prev.id && data.conversation_urn && data.conversation_urn !== prev.conversation_urn) {
+          return prev;
+        }
+        const next: BackfillJob = {
+          id: data.id ?? data.job_id ?? prev?.id ?? "",
+          conversation_urn: data.conversation_urn ?? prev?.conversation_urn ?? conversationUrn,
+          source_id: data.source_id ?? prev?.source_id ?? "",
+          start_ms: data.start_ms ?? prev?.start_ms ?? 0,
+          end_ms: data.end_ms ?? prev?.end_ms ?? 0,
+          skip_analyzed: data.skip_analyzed ?? prev?.skip_analyzed ?? true,
+          batch_size: data.batch_size ?? prev?.batch_size ?? 100,
+          max_messages: data.max_messages ?? prev?.max_messages ?? 2000,
+          status: data.status ?? prev?.status ?? "running",
+          fetched: data.fetched ?? prev?.fetched ?? 0,
+          skipped: data.skipped ?? prev?.skipped ?? 0,
+          total_messages: data.total_messages ?? prev?.total_messages ?? 0,
+          total_batches: data.total_batches ?? prev?.total_batches ?? 0,
+          completed_batches: data.completed_batches ?? prev?.completed_batches ?? 0,
+          created_ids: data.created_ids ?? prev?.created_ids ?? [],
+          truncated: data.truncated ?? prev?.truncated ?? false,
+          ...(data.error ?? prev?.error ? { error: data.error ?? prev?.error } : {}),
+          started_at_ms: data.started_at_ms ?? prev?.started_at_ms ?? Date.now(),
+          updated_at_ms: data.updated_at_ms ?? Date.now(),
+          ...(data.finished_at_ms ?? prev?.finished_at_ms ? { finished_at_ms: data.finished_at_ms ?? prev?.finished_at_ms } : {}),
+        };
+        return next;
+      });
+      if (frame.event_type === "backfill.completed" || frame.event_type === "backfill.failed") {
+        void loadSaved();
+      }
+    }
+  }, [backfillFrames, conversationUrn, loadSaved]);
+
+  const selectedConversation = useMemo(
+    () => conversations.find((c) => c.urn === conversationUrn) ?? null,
+    [conversations, conversationUrn],
+  );
+
+  const startBackfill = async () => {
+    if (!conversationUrn) {
+      onToast("Select a conversation first.");
+      return;
+    }
+    setStarting(true);
+    try {
+      const now = Date.now();
+      const started = await api.startBackfill({
+        conversation_urn: conversationUrn,
+        ...(selectedConversation?.source_id ? { source_id: selectedConversation.source_id } : {}),
+        start_ms: now - RANGE_MS[range],
+        end_ms: now,
+        skip_analyzed: skipAnalyzed,
+      });
+      setJob(started);
+      onToast("Backfill started.");
+      // Poll until the job reaches a terminal state (SSE frames make this fast,
+      // but the poll covers missed frames).
+      const poll = setInterval(async () => {
+        try {
+          const res = await api.backfillStatus(conversationUrn);
+          const current = res.jobs.find((j) => j.id === started.id) ?? res.job;
+          if (current) setJob(current);
+          if (current && !isActive(current)) {
+            clearInterval(poll);
+            void loadSaved();
+          }
+        } catch {
+          /* keep polling */
+        }
+      }, 600);
+      // Safety: never leak the interval beyond 60s.
+      setTimeout(() => clearInterval(poll), 60_000);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to start backfill");
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const cancelBackfill = async () => {
+    if (!job) return;
+    try {
+      const res = await api.cancelBackfill(job.id);
+      if (res.job) setJob(res.job);
+      onToast("Backfill cancelled.");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to cancel backfill");
+    }
+  };
+
+  const runCustom = async () => {
+    const trimmed = instruction.trim();
+    if (!conversationUrn) {
+      onToast("Select a conversation first.");
+      return;
+    }
+    if (!trimmed) {
+      onToast("Enter an analysis instruction.");
+      return;
+    }
+    setRunningCustom(true);
+    try {
+      const record = await api.runCustomAnalysis({
+        conversation_urn: conversationUrn,
+        ...(selectedConversation?.source_id ? { source_id: selectedConversation.source_id } : {}),
+        instruction: trimmed,
+        count,
+        want_reply: wantReply,
+      });
+      setCustomResult(record);
+      onToast("Custom analysis complete.");
+      await loadSaved();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Custom analysis failed");
+    } finally {
+      setRunningCustom(false);
+    }
+  };
+
+  const deleteAnalysis = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await api.deleteAnalysis(id);
+      setAnalyses((prev) => prev.filter((a) => a.id !== id));
+      onToast("Analysis deleted.");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to delete analysis");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const deleteCustom = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await api.deleteCustomAnalysis(id);
+      setCustoms((prev) => prev.filter((c) => c.id !== id));
+      if (customResult?.id === id) setCustomResult(null);
+      onToast("Custom analysis deleted.");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to delete custom analysis");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const copyDraft = async (text: string) => {
+    const ok = await copyText(text);
+    onToast(ok ? "Reply draft copied." : "Copy failed — select the text to copy.");
+  };
+
+  const jobActive = isActive(job);
+  const pct = job && job.total_batches > 0 ? Math.min(100, Math.round((job.completed_batches / job.total_batches) * 100)) : 0;
+
+  return (
+    <section className="wb-analysis-panel" data-testid="analysis-panel" aria-label="Historical Backfill and Custom Analysis">
+      <div className="wb-side-head">
+        <h2>Historical Backfill &amp; Custom Analysis</h2>
+        <button
+          type="button"
+          className="wb-btn sm ghost"
+          onClick={() => void loadSaved()}
+          disabled={loading}
+          data-testid="analysis-refresh"
+        >
+          Refresh
+        </button>
+      </div>
+
+      <div className="wb-analysis-form" data-testid="backfill-form">
+        <div className="wb-analysis-row">
+          <label className="wb-analysis-field">
+            <span>Conversation</span>
+            <select
+              className="wb-select"
+              value={conversationUrn}
+              onChange={(e) => setConversationUrn(e.target.value)}
+              aria-label="Backfill conversation"
+              data-testid="backfill-conversation"
+            >
+              {conversations.length === 0 ? <option value="">No conversations</option> : null}
+              {conversations.map((c) => (
+                <option key={c.urn} value={c.urn}>
+                  {c.title || c.native_id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="wb-analysis-field">
+            <span>Time range</span>
+            <select
+              className="wb-select"
+              value={range}
+              onChange={(e) => setRange(e.target.value as RangeKey)}
+              aria-label="Backfill time range"
+              data-testid="backfill-range"
+            >
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+            </select>
+          </label>
+        </div>
+        <label className="wb-analysis-toggle">
+          <input
+            type="checkbox"
+            checked={skipAnalyzed}
+            onChange={(e) => setSkipAnalyzed(e.target.checked)}
+            data-testid="backfill-skip-analyzed"
+          />
+          <span>Skip already analyzed</span>
+        </label>
+        <div className="wb-analysis-actions">
+          <button
+            type="button"
+            className="wb-btn sm primary"
+            onClick={() => void startBackfill()}
+            disabled={starting || !conversationUrn || jobActive}
+            data-testid="backfill-start"
+          >
+            <BoltIcon size={13} /> {starting ? "Starting…" : "Start Backfill"}
+          </button>
+          {jobActive ? (
+            <button
+              type="button"
+              className="wb-btn sm danger"
+              onClick={() => void cancelBackfill()}
+              data-testid="backfill-cancel"
+            >
+              Cancel
+            </button>
+          ) : null}
+        </div>
+
+        {job ? (
+          <div className="wb-analysis-progress" data-testid="backfill-progress">
+            <div className="wb-analysis-progress-head">
+              <span className={`wb-tag ${statusTone(job.status)}`} data-testid="backfill-status">
+                {job.status}
+              </span>
+              <span className="wb-analysis-count" data-testid="backfill-batches">
+                {job.completed_batches} / {job.total_batches} batches
+              </span>
+              <span className="wb-analysis-count" data-testid="backfill-messages">
+                {job.total_messages} messages
+              </span>
+              {job.skipped > 0 ? (
+                <span className="wb-analysis-count" data-testid="backfill-skipped">
+                  {job.skipped} skipped
+                </span>
+              ) : null}
+            </div>
+            <div className="wb-analysis-bar" aria-hidden="true">
+              <div className="wb-analysis-bar-fill" style={{ width: `${pct}%` }} />
+            </div>
+            {job.error ? (
+              <div className="wb-analysis-error" role="alert" data-testid="backfill-error">
+                {job.error}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="wb-analysis-form" data-testid="custom-form">
+        <div className="wb-analysis-subhead">Custom Analysis</div>
+        <label className="wb-analysis-field">
+          <span>Instruction</span>
+          <textarea
+            className="wb-textarea"
+            rows={3}
+            placeholder="e.g. Summarize the open questions and draft a reply"
+            value={instruction}
+            onChange={(e) => setInstruction(e.target.value)}
+            aria-label="Custom analysis instruction"
+            data-testid="custom-instruction"
+          />
+        </label>
+        <div className="wb-analysis-row">
+          <label className="wb-analysis-field">
+            <span>Message count</span>
+            <select
+              className="wb-select"
+              value={count}
+              onChange={(e) => setCount(Number(e.target.value))}
+              aria-label="Custom analysis message count"
+              data-testid="custom-count"
+            >
+              {COUNT_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="wb-analysis-toggle">
+            <input
+              type="checkbox"
+              checked={wantReply}
+              onChange={(e) => setWantReply(e.target.checked)}
+              data-testid="custom-want-reply"
+            />
+            <span>Suggest reply draft</span>
+          </label>
+        </div>
+        <div className="wb-analysis-actions">
+          <button
+            type="button"
+            className="wb-btn sm primary"
+            onClick={() => void runCustom()}
+            disabled={runningCustom || !conversationUrn}
+            data-testid="custom-run"
+          >
+            {runningCustom ? "Analyzing…" : "Run Analysis"}
+          </button>
+        </div>
+
+        {customResult ? (
+          <article className="wb-analysis-card" data-testid="custom-result">
+            <div className="wb-memory-head">
+              <span className="wb-tag signal">custom</span>
+              <strong>{customResult.instruction}</strong>
+            </div>
+            <div className="wb-memory-text">
+              <span data-testid="custom-result-summary">{customResult.summary}</span>
+            </div>
+            {customResult.suggested_reply ? (
+              <div className="wb-analysis-draft" data-testid="custom-draft">
+                <div className="wb-analysis-draft-head">
+                  <span className="wb-tag warn">draft · not sent</span>
+                  <button
+                    type="button"
+                    className="wb-btn sm ghost"
+                    onClick={() => void copyDraft(customResult.suggested_reply ?? "")}
+                    data-testid="custom-draft-copy"
+                  >
+                    <CopyIcon size={12} /> Copy
+                  </button>
+                </div>
+                <div className="wb-memory-text" data-testid="custom-draft-text">
+                  {customResult.suggested_reply}
+                </div>
+              </div>
+            ) : null}
+          </article>
+        ) : null}
+      </div>
+
+      <div className="wb-analysis-saved" data-testid="saved-analyses">
+        <div className="wb-analysis-subhead">Saved Analyses</div>
+        {!loading && analyses.length === 0 && customs.length === 0 ? (
+          <div className="wb-empty">No saved backfill or custom analyses yet.</div>
+        ) : null}
+        {analyses.map((a) => (
+          <article key={a.id} className="wb-analysis-card" data-testid="analysis-card">
+            <div className="wb-memory-head">
+              <span className={`wb-tag ${a.kind === "merged" ? "signal" : "ok"}`} data-testid="analysis-kind">
+                {a.kind}
+              </span>
+              <strong>{a.day || a.conversation_urn}</strong>
+              <button
+                type="button"
+                className="wb-btn sm danger"
+                onClick={() => void deleteAnalysis(a.id)}
+                disabled={deletingId === a.id}
+                data-testid="analysis-delete"
+                aria-label={`Delete analysis ${a.id}`}
+              >
+                <TrashIcon size={12} /> Delete
+              </button>
+            </div>
+            <div className="wb-memory-text">
+              <span data-testid="analysis-summary">{a.summary}</span>
+            </div>
+            <div className="wb-memory-meta">
+              <span>{a.source_id}</span>
+              <span>{a.message_count} messages</span>
+              <span>{relativeTime(a.created_at_ms)}</span>
+              {a.topics.slice(0, 4).map((t) => (
+                <span key={t}>#{t}</span>
+              ))}
+            </div>
+          </article>
+        ))}
+        {customs.map((c) => (
+          <article key={c.id} className="wb-analysis-card" data-testid="custom-analysis-card">
+            <div className="wb-memory-head">
+              <span className="wb-tag signal">custom</span>
+              <strong>{c.instruction}</strong>
+              <button
+                type="button"
+                className="wb-btn sm danger"
+                onClick={() => void deleteCustom(c.id)}
+                disabled={deletingId === c.id}
+                data-testid="custom-delete"
+                aria-label={`Delete custom analysis ${c.id}`}
+              >
+                <TrashIcon size={12} /> Delete
+              </button>
+            </div>
+            <div className="wb-memory-text">
+              <span data-testid="custom-analysis-summary">{c.summary}</span>
+            </div>
+            {c.suggested_reply ? (
+              <div className="wb-analysis-draft">
+                <span className="wb-tag warn">draft · not sent</span>
+                <div className="wb-memory-text" data-testid="custom-analysis-draft">{c.suggested_reply}</div>
+              </div>
+            ) : null}
+            <div className="wb-memory-meta">
+              <span>{c.message_count} messages</span>
+              <span>{relativeTime(c.created_at_ms)}</span>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}

@@ -64,9 +64,25 @@ export class InMemoryGateway implements ContextGatewayClient {
     return { items: [...this.conversations], next_cursor: null, has_more: false };
   }
 
+  /**
+   * Newest-first cursor pagination mirroring the real gateway: messages are
+   * ordered by `timestamp_ms` descending; `before_cursor` is an opaque cursor
+   * (the previous page's `next_cursor`), and `next_cursor` is the last
+   * returned message's URN when more older messages remain.
+   */
   async listMessages(params: ListMessagesParams): Promise<Page<Message>> {
     const items = this.messages.get(params.conversation_id) ?? [];
-    return { items: items.slice(0, params.limit ?? items.length), next_cursor: null, has_more: false };
+    const sorted = [...items].sort((a, b) => b.timestamp_ms - a.timestamp_ms || (a.urn < b.urn ? -1 : a.urn > b.urn ? 1 : 0));
+    let startIdx = 0;
+    if (params.before_cursor) {
+      const idx = sorted.findIndex((m) => m.urn === params.before_cursor);
+      startIdx = idx === -1 ? sorted.length : idx + 1;
+    }
+    const limit = params.limit ?? sorted.length;
+    const page = sorted.slice(startIdx, startIdx + limit);
+    const hasMore = startIdx + page.length < sorted.length;
+    const last = page[page.length - 1];
+    return { items: page, next_cursor: hasMore && last ? last.urn : null, has_more: hasMore };
   }
 
   async getMessage(params: { conversation_id: string; message_id: string }): Promise<{ message: Message }> {

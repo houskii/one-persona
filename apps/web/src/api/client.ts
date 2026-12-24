@@ -10,20 +10,26 @@ import { getCsrfToken } from "./session";
 import type {
   ActionResult,
   AgentRunResult,
+  AnalysisRecord,
   ApiKeyInfo,
   ApprovalRecord,
+  BackfillJob,
+  BackfillStatusResponse,
   ContextItem,
   Conversation,
+  CustomAnalysisRecord,
   Envelope,
   GraphNode,
   HealthResponse,
   Message,
   Page,
   PluginInfo,
+  RunCustomAnalysisInput,
   SchedulerJob,
   SchedulerRunRecord,
   SessionInfo,
   SourceInfo,
+  StartBackfillInput,
   TopicGraph,
   WebhookDelivery,
   WebhookSubscription,
@@ -224,6 +230,30 @@ export const api = {
     apiRequest<SchedulerRunRecord>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}/trigger`, { method: "POST", body: {} }),
   schedulerHistory: (jobId?: string) =>
     apiRequest<{ items: SchedulerRunRecord[] }>(`/api/v1/scheduler/history${qs({ job_id: jobId })}`),
+
+  // ---- Analyses (historical backfill + custom analysis) ----------------
+  backfillStatus: (conversationUrn?: string) =>
+    apiRequest<BackfillStatusResponse>(`/api/v1/analyses/backfill${qs({ conversation_urn: conversationUrn })}`),
+  startBackfill: (input: StartBackfillInput) =>
+    apiRequest<BackfillJob>("/api/v1/analyses/backfill", { method: "POST", body: input }),
+  cancelBackfill: (jobId: string) =>
+    apiRequest<{ id: string; cancelled: boolean; job?: BackfillJob }>(
+      `/api/v1/analyses/backfill/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST", body: {} },
+    ),
+  analyses: (params: { conversation_urn?: string; limit?: number } = {}) =>
+    apiRequest<{ items: AnalysisRecord[] }>(`/api/v1/analyses${qs(params)}`),
+  analysis: (id: string) => apiRequest<AnalysisRecord>(`/api/v1/analyses/${encodeURIComponent(id)}`),
+  deleteAnalysis: (id: string) =>
+    apiRequest<{ id: string; removed: boolean }>(`/api/v1/analyses/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  mergeAnalyses: (input: { conversation_urn: string; analysis_ids?: string[]; day?: string }) =>
+    apiRequest<AnalysisRecord>("/api/v1/analyses/merge", { method: "POST", body: input }),
+  customAnalyses: (params: { conversation_urn?: string; limit?: number } = {}) =>
+    apiRequest<{ items: CustomAnalysisRecord[] }>(`/api/v1/analyses/custom${qs(params)}`),
+  runCustomAnalysis: (input: RunCustomAnalysisInput) =>
+    apiRequest<CustomAnalysisRecord>("/api/v1/analyses/custom", { method: "POST", body: input }),
+  deleteCustomAnalysis: (id: string) =>
+    apiRequest<{ id: string; removed: boolean }>(`/api/v1/analyses/custom/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // ---- Webhooks -------------------------------------------------------
   webhooks: () => apiRequest<{ items: WebhookSubscription[] }>("/api/v1/webhooks"),

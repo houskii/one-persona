@@ -717,3 +717,30 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
 .wb-card-code code { font-family: var(--mono); }
 .wb-card-hr { border: 0; border-top: 1px solid var(--hairline); margin: 2px 0; }
 .wb-card-placeholder { color: var(--ink-3); font-size: 12px; }
+
+/* ---- Phase 6B: Historical Backfill & Custom Analysis panel ---- */
+.wb-analysis-panel {
+  display: flex; flex-direction: column; gap: 10px; padding: 0 0 4px;
+  border-radius: 18px; background: var(--glass-elev); border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-card); overflow: hidden;
+}
+.wb-analysis-form { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--hairline); }
+.wb-analysis-subhead { font-size: 12.5px; font-weight: 760; color: var(--ink); }
+.wb-analysis-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.wb-analysis-field { display: flex; flex-direction: column; gap: 3px; flex: 1 1 160px; min-width: 140px; font-size: 11px; color: var(--ink-3); }
+.wb-analysis-field .wb-select, .wb-analysis-field .wb-textarea { height: 32px; font-size: 12px; }
+.wb-analysis-field .wb-textarea { height: auto; min-height: 66px; padding: 8px 10px; resize: vertical; }
+.wb-analysis-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
+.wb-analysis-actions { display: flex; align-items: center; gap: 6px; }
+.wb-analysis-progress { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 14px; background: var(--glass-soft); border: 1px solid var(--hairline); }
+.wb-analysis-progress-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ink-2); }
+.wb-analysis-count { font-variant-numeric: tabular-nums; }
+.wb-analysis-bar { height: 6px; border-radius: 999px; background: var(--hairline); overflow: hidden; }
+.wb-analysis-bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--signal), var(--signal-2)); transition: width 0.2s ease; }
+.wb-analysis-error { font-size: 11.5px; color: var(--unread); }
+.wb-analysis-saved { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; overflow-y: auto; max-height: 520px; }
+.wb-analysis-card { padding: 11px 12px; border-radius: 16px; background: var(--glass-elev); border: 1px solid var(--glass-border); box-shadow: var(--shadow-card); display: flex; flex-direction: column; gap: 5px; }
+.wb-analysis-card .wb-memory-head .wb-btn { margin-left: auto; }
+.wb-analysis-draft { display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; border-radius: 12px; background: var(--glass-soft); border: 1px dashed var(--hairline-strong); }
+.wb-analysis-draft-head { display: flex; align-items: center; gap: 6px; }
+.wb-analysis-draft-head .wb-btn { margin-left: auto; }

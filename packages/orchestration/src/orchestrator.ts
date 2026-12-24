@@ -3,7 +3,8 @@
  *
  * Wires together:
  *   ContextGatewayClient + OrchestrationEventBus + AgentPool + EventPump +
- *   CuratorScenario + SchedulerScenario + WebhookDispatcher + AutoReplyEngine
+ *   CuratorScenario + SchedulerScenario + WebhookDispatcher + AutoReplyEngine +
+ *   BackfillScenario + CustomAnalysisScenario
  *
  * Phase 4 (`op-server`) mounts this facade directly: `start()`, `stop()`, and
  * typed accessors for each scenario + the event bus (for `/api/v1/stream`).
@@ -19,6 +20,8 @@ import { CuratorScenario, type CuratorOptions } from "./scenarios/curator.js";
 import { SchedulerScenario, type SchedulerOptions } from "./scenarios/scheduler.js";
 import { WebhookDispatcher, type WebhookDispatcherOptions } from "./scenarios/webhooks.js";
 import { AutoReplyEngine, type AutoReplyRule } from "./scenarios/auto-reply.js";
+import { BackfillScenario, type BackfillSummarizer } from "./scenarios/backfill.js";
+import { CustomAnalysisScenario, type CustomAnalyzer } from "./scenarios/custom-analysis.js";
 import type { LlmApiConfig } from "./agents/llm-api.js";
 
 export interface OrchestratorOptions {
@@ -40,6 +43,19 @@ export interface OrchestratorOptions {
   webhooks?: Partial<Omit<WebhookDispatcherOptions, "stateDir" | "bus">>;
   /** Auto-reply options + rules. */
   autoReply?: { rules?: AutoReplyRule[]; defaultAgentId?: string };
+  /** Historical backfill options (explicit summarizer, analyzer agent id, page caps). */
+  backfill?: {
+    summarizer?: BackfillSummarizer;
+    analyzerAgentId?: string;
+    maxPages?: number;
+    pageSize?: number;
+  };
+  /** Custom analysis options (explicit analyzer, analyzer agent id, page cap). */
+  customAnalysis?: {
+    analyzer?: CustomAnalyzer;
+    analyzerAgentId?: string;
+    pageSize?: number;
+  };
   /** Optional additional EventPump subscribers. */
   subscribers?: EventPumpSubscriber[];
   /** Start the scheduler automatically on `start()` (default true). */
@@ -60,6 +76,8 @@ export class Orchestrator {
   readonly scheduler: SchedulerScenario;
   readonly webhooks: WebhookDispatcher;
   readonly autoReply: AutoReplyEngine;
+  readonly backfill: BackfillScenario;
+  readonly customAnalysis: CustomAnalysisScenario;
 
   private readonly autoStartScheduler: boolean;
   private readonly extraSubscribers: EventPumpSubscriber[];
@@ -127,6 +145,29 @@ export class Orchestrator {
       ...(options.now ? { now: options.now } : {}),
     });
 
+    this.backfill = new BackfillScenario({
+      gateway: options.gateway,
+      stateDir: options.stateDir,
+      bus: this.bus,
+      agentPool: this.agentPool,
+      ...(options.backfill?.summarizer ? { summarizer: options.backfill.summarizer } : {}),
+      ...(options.backfill?.analyzerAgentId ? { analyzerAgentId: options.backfill.analyzerAgentId } : {}),
+      ...(options.backfill?.maxPages !== undefined ? { maxPages: options.backfill.maxPages } : {}),
+      ...(options.backfill?.pageSize !== undefined ? { pageSize: options.backfill.pageSize } : {}),
+      ...(options.now ? { now: options.now } : {}),
+    });
+
+    this.customAnalysis = new CustomAnalysisScenario({
+      gateway: options.gateway,
+      stateDir: options.stateDir,
+      bus: this.bus,
+      agentPool: this.agentPool,
+      ...(options.customAnalysis?.analyzer ? { analyzer: options.customAnalysis.analyzer } : {}),
+      ...(options.customAnalysis?.analyzerAgentId ? { analyzerAgentId: options.customAnalysis.analyzerAgentId } : {}),
+      ...(options.customAnalysis?.pageSize !== undefined ? { pageSize: options.customAnalysis.pageSize } : {}),
+      ...(options.now ? { now: options.now } : {}),
+    });
+
     this.eventPump = new EventPump({
       gateway: options.gateway,
       stateDir: options.stateDir,
@@ -151,7 +192,7 @@ export class Orchestrator {
     this.eventPump.start();
   }
 
-  /** Stop everything cleanly: pump, scheduler, curator, auto-reply, webhooks, agent pool. Idempotent. */
+  /** Stop everything cleanly: pump, scheduler, curator, auto-reply, webhooks, backfill, agent pool. Idempotent. */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -162,6 +203,8 @@ export class Orchestrator {
     await this.curator.stop();
     await this.autoReply.stop();
     await this.webhooks.stop();
+    // Cancel & await active historical backfill jobs before the agent pool goes away.
+    await this.backfill.stop();
     await this.agentPool.shutdown();
   }
 

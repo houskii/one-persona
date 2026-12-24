@@ -20,7 +20,12 @@ import {
   type ContextItem,
   type TokenScope,
 } from "@one-persona/protocol";
-import type { Orchestrator } from "@one-persona/orchestration";
+import {
+  BackfillConflictError,
+  BackfillValidationError,
+  CustomAnalysisValidationError,
+  type Orchestrator,
+} from "@one-persona/orchestration";
 import type { ContextdClient } from "@one-persona/plugin-sdk";
 
 import { Authenticator, requireScopes, type Principal } from "./auth/authenticator.js";
@@ -369,6 +374,21 @@ export class InteractionGatewayServer {
     this.route("POST", "/api/v1/approvals/:id/reject", (ctx, p) => this.handleReject(ctx, p));
     this.route("GET", "/api/v1/actions", (ctx, p) => this.handleListActions(ctx, p));
     this.route("POST", "/api/v1/actions/request", (ctx, p) => this.handleActionRequest(ctx, p));
+
+    // ---- Analyses (backfill / custom / merge / list / detail) ------------
+    // NOTE: ALL static/prefix routes MUST precede `/api/v1/analyses/:id`
+    // (which would otherwise shadow `/analyses/backfill`, `/analyses/custom`
+    // and `/analyses/merge`).
+    this.route("GET", "/api/v1/analyses/backfill", (ctx, p) => this.handleBackfillStatus(ctx, p));
+    this.route("POST", "/api/v1/analyses/backfill", (ctx, p) => this.handleStartBackfill(ctx, p));
+    this.route("POST", "/api/v1/analyses/backfill/:jobId/cancel", (ctx, p) => this.handleCancelBackfill(ctx, p));
+    this.route("GET", "/api/v1/analyses/custom", (ctx, p) => this.handleListCustomAnalyses(ctx, p));
+    this.route("POST", "/api/v1/analyses/custom", (ctx, p) => this.handleRunCustomAnalysis(ctx, p));
+    this.route("DELETE", "/api/v1/analyses/custom/:id", (ctx, p) => this.handleDeleteCustomAnalysis(ctx, p));
+    this.route("POST", "/api/v1/analyses/merge", (ctx, p) => this.handleMergeAnalyses(ctx, p));
+    this.route("GET", "/api/v1/analyses", (ctx, p) => this.handleListAnalyses(ctx, p));
+    this.route("GET", "/api/v1/analyses/:id", (ctx, p) => this.handleGetAnalysis(ctx, p));
+    this.route("DELETE", "/api/v1/analyses/:id", (ctx, p) => this.handleDeleteAnalysis(ctx, p));
 
     // ---- Scheduler -------------------------------------------------------
     this.route("GET", "/api/v1/scheduler/jobs", (ctx, p) => this.handleListJobs(ctx, p));
@@ -1173,6 +1193,170 @@ export class InteractionGatewayServer {
     const orch = this.requireOrchestrator();
     const summary = await orch.flushCurator();
     sendSuccess(ctx.res, { summary });
+  }
+
+  // =========================================================================
+  // Analyses (historical backfill + custom analysis)
+  // =========================================================================
+
+  private handleBackfillStatus(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const conversationUrn = qs(ctx.query, "conversation_urn");
+    const job = orch.backfill.getStatus(conversationUrn ?? undefined);
+    // `job` is the latest job for the conversation (or globally); also return
+    // every known job for the conversation so a client can pick an active one.
+    const jobs = orch.backfill
+      .listJobs()
+      .filter((j) => (conversationUrn ? j.conversation_urn === conversationUrn : true));
+    sendSuccess(ctx.res, { job: job ?? null, jobs });
+  }
+
+  private async handleStartBackfill(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const conversationUrn =
+      typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
+    if (!conversationUrn) throw ApiError.invalidRequest("conversation_urn is required");
+    const startMs = typeof body.start_ms === "number" ? body.start_ms : undefined;
+    if (startMs === undefined || !Number.isFinite(startMs)) {
+      throw ApiError.invalidRequest("start_ms is required and must be a finite number");
+    }
+    const endMs = typeof body.end_ms === "number" ? body.end_ms : undefined;
+    if (endMs !== undefined && !Number.isFinite(endMs)) {
+      throw ApiError.invalidRequest("end_ms must be a finite number");
+    }
+    try {
+      const job = orch.backfill.startBackfill({
+        conversation_urn: conversationUrn,
+        ...(typeof body.source_id === "string" && body.source_id ? { source_id: body.source_id } : {}),
+        start_ms: startMs,
+        ...(endMs !== undefined ? { end_ms: endMs } : {}),
+        ...(typeof body.skip_analyzed === "boolean" ? { skip_analyzed: body.skip_analyzed } : {}),
+        ...(typeof body.batch_size === "number" ? { batch_size: body.batch_size } : {}),
+        ...(typeof body.max_messages === "number" ? { max_messages: body.max_messages } : {}),
+      });
+      sendSuccess(ctx.res, job, { status: 202 });
+    } catch (err) {
+      if (err instanceof BackfillConflictError) {
+        throw ApiError.conflict(err.message);
+      }
+      if (err instanceof BackfillValidationError) {
+        throw ApiError.invalidRequest(err.message);
+      }
+      throw err;
+    }
+  }
+
+  private handleCancelBackfill(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const jobId = ctx.params.jobId!;
+    const job = orch.backfill.getJob(jobId);
+    if (!job) throw ApiError.notFound("backfill job not found");
+    const cancelled = orch.backfill.cancelJob(jobId);
+    sendSuccess(ctx.res, { id: jobId, cancelled, job: orch.backfill.getJob(jobId) ?? job });
+  }
+
+  private handleListCustomAnalyses(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const conversationUrn = qs(ctx.query, "conversation_urn");
+    const limit = qsInt(ctx.query, "limit", { min: 1, max: 50 }) ?? 20;
+    const items = orch.customAnalysis.list(conversationUrn ?? undefined, limit);
+    sendSuccess(ctx.res, { items });
+  }
+
+  private async handleRunCustomAnalysis(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const conversationUrn = typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
+    if (!conversationUrn) throw ApiError.invalidRequest("conversation_urn is required");
+    const instruction = typeof body.instruction === "string" ? body.instruction : "";
+    if (instruction.trim() === "") throw ApiError.invalidRequest("instruction is required");
+    const messageIds = Array.isArray(body.message_ids)
+      ? body.message_ids.filter((m): m is string => typeof m === "string" && m.trim() !== "")
+      : undefined;
+    try {
+      const record = await orch.customAnalysis.analyze({
+        conversation_urn: conversationUrn,
+        ...(typeof body.source_id === "string" && body.source_id ? { source_id: body.source_id } : {}),
+        instruction,
+        ...(typeof body.count === "number" ? { count: body.count } : {}),
+        ...(messageIds && messageIds.length > 0 ? { message_ids: messageIds } : {}),
+        ...(typeof body.want_reply === "boolean" ? { want_reply: body.want_reply } : {}),
+      });
+      sendSuccess(ctx.res, record, { status: 200 });
+    } catch (err) {
+      if (err instanceof CustomAnalysisValidationError) {
+        throw ApiError.invalidRequest(err.message);
+      }
+      throw err;
+    }
+  }
+
+  private handleDeleteCustomAnalysis(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const id = ctx.params.id!;
+    const removed = orch.customAnalysis.delete(id);
+    if (!removed) throw ApiError.notFound("custom analysis not found");
+    sendSuccess(ctx.res, { id, removed: true });
+  }
+
+  private async handleMergeAnalyses(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const conversationUrn = typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
+    if (!conversationUrn) throw ApiError.invalidRequest("conversation_urn is required");
+    const analysisIds = Array.isArray(body.analysis_ids)
+      ? body.analysis_ids.filter((m): m is string => typeof m === "string" && m.trim() !== "")
+      : undefined;
+    const day = typeof body.day === "string" && body.day.trim() !== "" ? body.day.trim() : undefined;
+    try {
+      const record = await orch.backfill.mergeAnalyses({
+        conversation_urn: conversationUrn,
+        ...(analysisIds && analysisIds.length > 0 ? { analysis_ids: analysisIds } : {}),
+        ...(day ? { day } : {}),
+      });
+      sendSuccess(ctx.res, record, { status: 200 });
+    } catch (err) {
+      if (err instanceof BackfillValidationError) throw ApiError.invalidRequest(err.message);
+      throw err;
+    }
+  }
+
+  private handleListAnalyses(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const conversationUrn = qs(ctx.query, "conversation_urn");
+    const limit = qsInt(ctx.query, "limit", { min: 1, max: 500 }) ?? 100;
+    const items = orch.backfill.listAnalyses({
+      ...(conversationUrn ? { conversation_urn: conversationUrn } : {}),
+      limit,
+    });
+    sendSuccess(ctx.res, { items });
+  }
+
+  private handleGetAnalysis(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const id = ctx.params.id!;
+    const record = orch.backfill.getAnalysis(id);
+    if (!record) throw ApiError.notFound("analysis not found");
+    sendSuccess(ctx.res, record);
+  }
+
+  private handleDeleteAnalysis(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const id = ctx.params.id!;
+    const removed = orch.backfill.deleteAnalysis(id);
+    if (!removed) throw ApiError.notFound("analysis not found");
+    sendSuccess(ctx.res, { id, removed: true });
   }
 
   // =========================================================================

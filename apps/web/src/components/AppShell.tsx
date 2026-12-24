@@ -18,6 +18,7 @@ import { ApprovalsView } from "./ApprovalsView";
 import { CommandPalette, type CommandItem } from "./CommandPalette";
 import { ControlCenterView } from "./ControlCenterView";
 import { GraphView } from "./GraphView";
+import type { BackfillFrameEvent } from "./AnalysisPanel";
 import {
   ApproveIcon,
   BrainIcon,
@@ -101,6 +102,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
   const [refreshTick, setRefreshTick] = useState(0);
   const [unreadTotal, setUnreadTotal] = useState(0);
   const [focusTopic, setFocusTopic] = useState<string | null>(null);
+  const [backfillFrames, setBackfillFrames] = useState<BackfillFrameEvent[]>([]);
 
   const streamRef = useRef<StreamClient | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -213,6 +215,12 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
         } else if (topic === "health") {
           void loadHealth();
         } else if (topic === "analysis") {
+          const eventType = typeof payload.event_type === "string" ? payload.event_type : "";
+          if (eventType.startsWith("backfill.")) {
+            // Keep the last 50 backfill frames for the Historical Backfill panel.
+            const data = (payload.data ?? {}) as Record<string, unknown>;
+            setBackfillFrames((prev) => [...prev.slice(-49), { event_type: eventType, data } as BackfillFrameEvent]);
+          }
           bumpRefresh();
         } else if (topic === "agent") {
           bumpRefresh();
@@ -564,7 +572,13 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
           ) : null}
           {tab === "graph" ? (
             <div className="wb-space-enter" style={{ height: "100%" }}>
-              <GraphView onToast={showToast} refreshTick={refreshTick} focusTopic={focusTopic} onSelectNode={() => setFocusTopic(null)} />
+              <GraphView
+                onToast={showToast}
+                refreshTick={refreshTick}
+                focusTopic={focusTopic}
+                onSelectNode={() => setFocusTopic(null)}
+                backfillFrames={backfillFrames}
+              />
             </div>
           ) : null}
           {tab === "approvals" ? (

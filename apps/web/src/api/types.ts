@@ -377,3 +377,83 @@ export interface HealthResponse {
   plugin_items?: Array<{ id: string; running?: boolean; health?: { status?: string } | null }>;
   active_streams?: number;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 6B: historical backfill + custom analyses
+// ---------------------------------------------------------------------------
+
+export type BackfillJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | string;
+
+export interface BackfillJob {
+  id: string;
+  conversation_urn: string;
+  source_id: string;
+  start_ms: number;
+  end_ms: number;
+  skip_analyzed: boolean;
+  batch_size: number;
+  max_messages: number;
+  status: BackfillJobStatus;
+  fetched: number;
+  skipped: number;
+  total_messages: number;
+  total_batches: number;
+  completed_batches: number;
+  created_ids: string[];
+  truncated: boolean;
+  error?: string;
+  started_at_ms: number;
+  updated_at_ms: number;
+  finished_at_ms?: number;
+}
+
+export interface BackfillStatusResponse {
+  job: BackfillJob | null;
+  jobs: BackfillJob[];
+}
+
+export type AnalysisKind = "backfill" | "merged" | string;
+
+export interface AnalysisRecord {
+  id: string;
+  kind: AnalysisKind;
+  conversation_urn: string;
+  source_id: string;
+  day: string;
+  message_ids: string[];
+  message_count: number;
+  summary: string;
+  topics: string[];
+  created_at_ms: number;
+}
+
+export interface CustomAnalysisRecord {
+  id: string;
+  conversation_urn: string;
+  source_id: string;
+  instruction: string;
+  message_ids: string[];
+  message_count: number;
+  summary: string;
+  suggested_reply?: string;
+  created_at_ms: number;
+}
+
+export interface StartBackfillInput {
+  conversation_urn: string;
+  source_id?: string;
+  start_ms: number;
+  end_ms?: number;
+  skip_analyzed?: boolean;
+  batch_size?: number;
+  max_messages?: number;
+}
+
+export interface RunCustomAnalysisInput {
+  conversation_urn: string;
+  source_id?: string;
+  instruction: string;
+  count?: number;
+  message_ids?: string[];
+  want_reply?: boolean;
+}

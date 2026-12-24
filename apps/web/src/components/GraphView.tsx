@@ -11,7 +11,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
 import { relativeTime } from "../lib/copy";
-import type { ContextItem, GraphNode, TopicGraph } from "../api/types";
+import type { ContextItem, Conversation, GraphNode, TopicGraph } from "../api/types";
+import { AnalysisPanel, type BackfillFrameEvent } from "./AnalysisPanel";
 import { BoltIcon, RefreshIcon } from "./Icons";
 import { SafeLinkifiedText } from "./SafeText";
 import { TopicGraphView } from "./TopicGraph";
@@ -21,6 +22,8 @@ export interface GraphViewProps {
   refreshTick: number;
   onSelectNode?: (node: GraphNode | null) => void;
   focusTopic?: string | null;
+  /** Live `backfill.*` frames forwarded from the stream client (Phase 6B). */
+  backfillFrames?: BackfillFrameEvent[];
 }
 
 type MemoryKind = "all" | "summary" | "decision" | "todo";
@@ -33,10 +36,11 @@ function memoryKind(item: ContextItem): MemoryKind {
   return "all";
 }
 
-export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic }: GraphViewProps) {
+export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, backfillFrames }: GraphViewProps) {
   const [graph, setGraph] = useState<TopicGraph>({ nodes: [], edges: [], updatedAtMs: 0 });
   const [graphLoading, setGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
 
   const [memories, setMemories] = useState<ContextItem[]>([]);
   const [memLoading, setMemLoading] = useState(false);
@@ -88,6 +92,22 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic }: Gr
   useEffect(() => {
     if (focusTopic) setSearch(focusTopic);
   }, [focusTopic]);
+
+  // Conversations for the Historical Backfill & Custom Analysis conversation selector.
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .conversations({ limit: 200 })
+      .then((page) => {
+        if (!cancelled) setConversations(page.items ?? []);
+      })
+      .catch(() => {
+        /* non-fatal */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick]);
 
   const flushCurator = async () => {
     setFlushing(true);
@@ -231,6 +251,13 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic }: Gr
           </div>
         </div>
       </div>
+
+      <AnalysisPanel
+        conversations={conversations}
+        onToast={onToast}
+        {...(backfillFrames ? { backfillFrames } : {})}
+        refreshTick={refreshTick}
+      />
     </div>
   );
 }
