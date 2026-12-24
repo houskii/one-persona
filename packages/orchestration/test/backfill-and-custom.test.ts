@@ -11,7 +11,7 @@
  *  - `custom_analysis` with `want_reply` propose-only guarantee (0 requestAction),
  *  - `Orchestrator.stop()` teardown awaits active backfill jobs.
  */
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,6 +25,8 @@ import {
   BackfillValidationError,
   CustomAnalysisScenario,
   CustomAnalysisValidationError,
+  MAX_RETAINED_JOBS,
+  MAX_SUMMARY_CHARS,
   OrchestrationEventBus,
   Orchestrator,
   splitBackfillBatches,
@@ -48,6 +50,13 @@ afterEach(() => {
     }
   }
 });
+
+
+/** Replace a file path with a directory so the next atomic rename onto it fails. */
+function replaceFileWithDirectory(path: string): void {
+  rmSync(path, { recursive: true, force: true });
+  mkdirSync(path, { recursive: true });
+}
 
 const CONV = "op://source-a/conversation/c1";
 const DAY = 86_400_000;
@@ -608,5 +617,345 @@ describe("Orchestrator wiring + stop teardown", () => {
     // Custom analysis is also usable via the orchestrator.
     const rec = await orchestrator.customAnalysis.analyze({ conversation_urn: CONV, instruction: "summarize", want_reply: true });
     expect(rec.id).toBeTruthy();
+  });
+});
+describe("P0-1: job.error sanitization (never leak raw upstream exception text)", () => {
+  it("maps a throwing summarizer to a bounded error code and never stores/emits raw text", async () => {
+    const dir = tempDir("orch-bf-err-sanitize-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 20, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base), msg(2, base + 1000)]);
+    const SECRET =
+      "ECONNREFUSED /Users/very-secret/path/token=sk-live-abcd1234 at Object.<anonymous> (/internal/stack.ts:42:7)";
+    const bus = new OrchestrationEventBus();
+    const failedPayloads: unknown[] = [];
+    bus.onAny((e) => {
+      if (e.type === "backfill.failed") failedPayloads.push(e);
+    });
+    const scenario = new BackfillScenario({
+      gateway: gw,
+      stateDir: dir,
+      bus,
+      summarizer: () => {
+        throw new Error(SECRET);
+      },
+    });
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + DAY });
+    await waitFor(() => scenario.getJob(job.id)?.status === "failed");
+    const done = scenario.getJob(job.id)!;
+    expect(done.error).toBe("summarization failed");
+    expect(JSON.stringify(done)).not.toContain("sk-live");
+    expect(JSON.stringify(done)).not.toContain("/Users/very-secret");
+    expect(JSON.stringify(done)).not.toContain("stack.ts");
+    // The SSE/bus `backfill.failed` payload must not carry raw exception text.
+    expect(failedPayloads.length).toBe(1);
+    const payloadJson = JSON.stringify(failedPayloads[0]);
+    expect(payloadJson).not.toContain(SECRET);
+    expect(payloadJson).not.toContain("sk-live");
+    expect(payloadJson).not.toContain("stack.ts");
+    expect(payloadJson).toContain("summarizer_error");
+    // Nothing leaked into persisted analyses either.
+    expect(scenario.listAnalyses({ conversation_urn: CONV })).toHaveLength(0);
+    await scenario.stop();
+  });
+
+  it("maps a throwing gateway listMessages to a safe category (no raw token/path)", async () => {
+    const dir = tempDir("orch-bf-err-gw-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 21, 12, 0, 0).getTime();
+    const SECRET = "gateway exploded at /root/.one-persona/state with Authorization: Bearer tok_xyz";
+    gw.listMessages = async () => {
+      throw new Error(SECRET);
+    };
+    const scenario = new BackfillScenario({
+      gateway: gw,
+      stateDir: dir,
+      bus: new OrchestrationEventBus(),
+      summarizer: () => {
+        // Simulates an upstream gateway/summarizer error carrying a token.
+        throw new Error(SECRET);
+      },
+    });
+    gw.messages.set(CONV, [msg(1, base)]);
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + DAY });
+    await waitFor(() => scenario.getJob(job.id)?.status === "failed");
+    const done = scenario.getJob(job.id)!;
+    expect(done.error).toBe("backfill failed");
+    expect(JSON.stringify(done)).not.toContain("tok_xyz");
+    expect(JSON.stringify(done)).not.toContain("/root/.one-persona");
+    await scenario.stop();
+  });
+});
+
+describe("P0-2: cancellation is atomic with respect to persistence & dedup", () => {
+  it("cancellation while upsertSummaryMemory is in-flight leaves no uncounted record and retry processes messages", async () => {
+    const dir = tempDir("orch-bf-cancel-inflight-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 22, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base), msg(2, base + 1000), msg(3, base + 2000)]);
+    // Hold the FIRST memory upsert until after the job is cancelled; it then
+    // still resolves, which must NOT commit the record.
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let blocked = false;
+    const originalUpsert = gw.upsertMemory.bind(gw);
+    const upsertCalls: string[] = [];
+    gw.upsertMemory = async (item) => {
+      upsertCalls.push(item.urn);
+      if (!blocked) {
+        blocked = true;
+        await gate;
+      }
+      return originalUpsert(item);
+    };
+    const scenario = new BackfillScenario({ gateway: gw, stateDir: dir, bus: new OrchestrationEventBus() });
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + DAY, batch_size: 10 });
+    // Wait until the upsert is actually in-flight.
+    await waitFor(() => blocked);
+    // Release the in-flight upsert, then cancel before the resumed microtask
+    // observes `signal.aborted` (the resume runs after this synchronous turn).
+    release!();
+    expect(scenario.cancelJob(job.id)).toBe(true);
+    await waitFor(() => scenario.getJob(job.id)?.status === "cancelled");
+    const done = scenario.getJob(job.id)!;
+    expect(done.status).toBe("cancelled");
+    expect(done.completed_batches).toBe(0);
+    expect(done.created_ids).toHaveLength(0);
+    // No uncounted persisted record: in-memory state is empty and analyses.json
+    // either does not exist yet or holds an empty array (never the aborted record).
+    expect(scenario.listAnalyses({ conversation_urn: CONV })).toHaveLength(0);
+    const analysesPath = join(dir, "analyses.json");
+    if (existsSync(analysesPath)) {
+      expect(JSON.parse(readFileSync(analysesPath, "utf8")).analyses).toHaveLength(0);
+    }
+    expect(upsertCalls.length).toBe(1);
+
+    // A subsequent skip_analyzed: true backfill processes all 3 messages cleanly.
+    const retry = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + DAY, batch_size: 10, skip_analyzed: true });
+    await waitFor(() => scenario.getJob(retry.id)?.status === "completed");
+    const retryDone = scenario.getJob(retry.id)!;
+    expect(retryDone.skipped).toBe(0);
+    expect(retryDone.total_messages).toBe(3);
+    expect(retryDone.completed_batches).toBe(1);
+    const analyses = scenario.listAnalyses({ conversation_urn: CONV });
+    expect(analyses).toHaveLength(1);
+    expect(new Set(analyses[0]!.message_ids)).toEqual(new Set(["m1", "m2", "m3"]));
+    await scenario.stop();
+  });
+
+  it("cancellation between-batches accounts for the committed batch instead of reporting 0", async () => {
+    const dir = tempDir("orch-bf-cancel-between-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 23, 12, 0, 0).getTime();
+    // Two days -> two batches of 1 each.
+    gw.messages.set(CONV, [msg(1, base), msg(2, base + DAY)]);
+    const scenario = new BackfillScenario({
+      gateway: gw,
+      stateDir: dir,
+      bus: new OrchestrationEventBus(),
+      summarizer: async () => ({ summary: "sum", topics: [] }),
+    });
+    interface AnalyzeBatchFn {
+      (job: { id: string }, ...rest: unknown[]): Promise<unknown>;
+    }
+    const originalAnalyze = (scenario as unknown as { analyzeBatch: AnalyzeBatchFn }).analyzeBatch.bind(scenario);
+    let count = 0;
+    (scenario as unknown as { analyzeBatch: AnalyzeBatchFn }).analyzeBatch = async (job: { id: string }, ...rest: unknown[]) => {
+      count += 1;
+      if (count === 2) {
+        // Batch 1 is fully committed + accounted; cancel now so the second
+        // batch is skipped and the job reports the accounted batch.
+        scenario.cancelJob(job.id);
+        throw new Error("cancelled before analyze");
+      }
+      return originalAnalyze(job, ...rest);
+    };
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + 2 * DAY });
+    await waitFor(() => scenario.getJob(job.id)?.status === "cancelled");
+    const done = scenario.getJob(job.id)!;
+    // Batch 1 committed before the cancel; the job accounting must NOT claim 0
+    // completed batches while a record exists, nor count the aborted batch.
+    expect(done.completed_batches).toBe(scenario.listAnalyses({ conversation_urn: CONV }).length);
+    expect(done.completed_batches).toBe(1);
+    expect(done.total_batches).toBe(2);
+    await scenario.stop();
+  });
+});
+
+describe("P0-3: staged disk writes before in-memory mutation (rollback safety)", () => {
+  it("BackfillScenario.deleteAnalysis leaves in-memory state untouched on write failure", async () => {
+    const dir = tempDir("orch-bf-rollback-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 24, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base), msg(2, base + 1000)]);
+    const scenario = new BackfillScenario({ gateway: gw, stateDir: dir, bus: new OrchestrationEventBus() });
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + DAY });
+    await waitFor(() => scenario.getJob(job.id)?.status === "completed");
+    const original = scenario.listAnalyses({ conversation_urn: CONV });
+    expect(original).toHaveLength(1);
+    const id = original[0]!.id;
+
+    // Force the next disk write to fail.
+    const analysesPath = join(dir, "analyses.json");
+    // Make the destination path a directory so writeJsonAtomic's rename fails.
+    replaceFileWithDirectory(analysesPath);
+    expect(() => scenario.deleteAnalysis(id)).toThrow();
+    // In-memory state is UNTOUCHED.
+    expect(scenario.getAnalysis(id)).toBeDefined();
+    expect(scenario.listAnalyses({ conversation_urn: CONV })).toHaveLength(1);
+
+    // Restore a writable destination and delete again: the original record must
+    // NOT be lost (i.e. the failed delete did not also remove it from disk).
+    rmSync(analysesPath, { recursive: true, force: true });
+    writeFileSync(analysesPath, JSON.stringify({ version: 1, analyses: original }), "utf8");
+    expect(scenario.deleteAnalysis(id)).toBe(true);
+    const persisted = JSON.parse(readFileSync(analysesPath, "utf8"));
+    expect(persisted.analyses).toHaveLength(0);
+    await scenario.stop();
+  });
+
+  it("CustomAnalysisScenario.analyze + delete leave in-memory state untouched on write failure", async () => {
+    const dir = tempDir("orch-custom-rollback-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 25, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base, "hello there")]);
+    const scenario = new CustomAnalysisScenario({ gateway: gw, stateDir: dir, bus: new OrchestrationEventBus() });
+    const first = await scenario.analyze({ conversation_urn: CONV, instruction: "summarize", count: 5 });
+    expect(scenario.get(first.id)?.id).toBe(first.id);
+
+    // Force the next disk write to fail by replacing the file with a directory.
+    const customPath = join(dir, "custom-analyses.json");
+    const originalRaw = readFileSync(customPath, "utf8");
+    rmSync(customPath, { force: true });
+    replaceFileWithDirectory(customPath);
+
+    // analyze() fails -> the new record is NOT added to memory.
+    await expect(scenario.analyze({ conversation_urn: CONV, instruction: "another", count: 5 })).rejects.toThrow();
+    expect(scenario.list(CONV)).toHaveLength(1);
+    expect(scenario.get(first.id)?.id).toBe(first.id);
+
+    // delete() fails -> in-memory state untouched.
+    expect(() => scenario.delete(first.id)).toThrow();
+    expect(scenario.get(first.id)?.id).toBe(first.id);
+    expect(scenario.list(CONV)).toHaveLength(1);
+
+    // Restore the destination and delete again: the original record is intact.
+    rmSync(customPath, { recursive: true, force: true });
+    writeFileSync(customPath, originalRaw, "utf8");
+    expect(scenario.delete(first.id)).toBe(true);
+    const persisted = JSON.parse(readFileSync(customPath, "utf8"));
+    expect(persisted.analyses).toHaveLength(0);
+  });
+});
+
+describe("P0-4: mergeAnalyses bounds", () => {
+  it("rejects duplicate analysis_ids that yield fewer than 2 distinct members", async () => {
+    const dir = tempDir("orch-bf-merge-dup-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 26, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base, "first"), msg(2, base + DAY, "second")]);
+    const scenario = new BackfillScenario({ gateway: gw, stateDir: dir, bus: new OrchestrationEventBus() });
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + 2 * DAY, batch_size: 10 });
+    await waitFor(() => scenario.getJob(job.id)?.status === "completed");
+    const analyses = scenario.listAnalyses({ conversation_urn: CONV });
+    expect(analyses).toHaveLength(2);
+
+    // Duplicated id dedups to a single member -> rejected.
+    await expect(
+      scenario.mergeAnalyses({ conversation_urn: CONV, analysis_ids: [analyses[0]!.id, analyses[0]!.id] }),
+    ).rejects.toThrow(BackfillValidationError);
+    // Duplicates + the other id dedup to 2 distinct members -> accepted.
+    const ok = await scenario.mergeAnalyses({
+      conversation_urn: CONV,
+      analysis_ids: [analyses[0]!.id, analyses[1]!.id, analyses[0]!.id],
+    });
+    expect(ok.kind).toBe("merged");
+    const mergedIds = ok.message_ids;
+    expect(new Set(mergedIds)).toEqual(new Set(["m1", "m2"]));
+
+    // Merging an already-merged record is rejected (no recursive inflation).
+    await expect(
+      scenario.mergeAnalyses({ conversation_urn: CONV, analysis_ids: [ok.id, analyses[0]!.id] }),
+    ).rejects.toThrow(BackfillValidationError);
+    await expect(scenario.mergeAnalyses({ conversation_urn: CONV, analysis_ids: [ok.id, analyses[1]!.id] })).rejects.toThrow(
+      /cannot merge already-merged analyses/,
+    );
+
+    // An analysis id belonging to another conversation is rejected.
+    const OTHER = "op://source-a/conversation/other";
+    gw.messages.set(OTHER, [msg(20, base, "other conv")]);
+    const otherJob = scenario.startBackfill({ conversation_urn: OTHER, start_ms: base - 1, end_ms: base + DAY, batch_size: 10 });
+    await waitFor(() => scenario.getJob(otherJob.id)?.status === "completed");
+    const otherAnalyses = scenario.listAnalyses({ conversation_urn: OTHER });
+    expect(otherAnalyses).toHaveLength(1);
+    await expect(
+      scenario.mergeAnalyses({ conversation_urn: CONV, analysis_ids: [analyses[0]!.id, otherAnalyses[0]!.id] }),
+    ).rejects.toThrow(BackfillValidationError);
+    await scenario.stop();
+  });
+
+  it("caps the joined mergedSummary input and the resulting summary at MAX_SUMMARY_CHARS", async () => {
+    const dir = tempDir("orch-bf-merge-cap-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 27, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base, "first"), msg(2, base + DAY, "second")]);
+    const big = "x".repeat(MAX_SUMMARY_CHARS * 2);
+    const capturedInputs: Array<{ mergedSummary?: string }> = [];
+    const scenario = new BackfillScenario({
+      gateway: gw,
+      stateDir: dir,
+      bus: new OrchestrationEventBus(),
+      summarizer: (input) => {
+        capturedInputs.push({ ...(input.mergedSummary !== undefined ? { mergedSummary: input.mergedSummary } : {}) });
+        // Per-batch summaries are oversized too (the persist path caps them);
+        // the merge path must cap both the joined input and its own result.
+        return { summary: input.kind === "merged" ? big : big, topics: [] };
+      },
+    });
+    const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + 2 * DAY, batch_size: 10 });
+    await waitFor(() => scenario.getJob(job.id)?.status === "completed");
+    const analyses = scenario.listAnalyses({ conversation_urn: CONV });
+    expect(analyses).toHaveLength(2);
+    for (const a of analyses) expect(a.summary.length).toBe(MAX_SUMMARY_CHARS);
+    const merged = await scenario.mergeAnalyses({ conversation_urn: CONV, analysis_ids: analyses.map((a) => a.id) });
+    const mergeInput = capturedInputs.find((i) => i.mergedSummary !== undefined);
+    expect(mergeInput).toBeDefined();
+    expect(mergeInput!.mergedSummary!.length).toBeLessThanOrEqual(MAX_SUMMARY_CHARS);
+    expect(merged.summary.length).toBeLessThanOrEqual(MAX_SUMMARY_CHARS);
+    expect(merged.summary.length).toBe(MAX_SUMMARY_CHARS);
+    await scenario.stop();
+  });
+});
+
+describe("P0-5: bounded job retention", () => {
+  it("retains at most MAX_RETAINED_JOBS terminal jobs and prunes completedEmitted", async () => {
+    const dir = tempDir("orch-bf-retain-");
+    const gw = new InMemoryGateway();
+    const base = new Date(2024, 11, 28, 12, 0, 0).getTime();
+    gw.messages.set(CONV, [msg(1, base)]);
+    const scenario = new BackfillScenario({ gateway: gw, stateDir: dir, bus: new OrchestrationEventBus() });
+    const total = MAX_RETAINED_JOBS + 25;
+    const startedIds: string[] = [];
+    for (let i = 0; i < total; i += 1) {
+      const job = scenario.startBackfill({ conversation_urn: CONV, start_ms: base - 1, end_ms: base + DAY });
+      startedIds.push(job.id);
+      await waitFor(() => scenario.getJob(job.id)?.status === "completed");
+    }
+    expect(scenario.listJobs().length).toBeLessThanOrEqual(MAX_RETAINED_JOBS);
+    expect(scenario.listJobs().length).toBe(MAX_RETAINED_JOBS);
+    // Oldest finished jobs were evicted; the newest ones remain.
+    expect(scenario.getJob(startedIds[0]!)).toBeUndefined();
+    expect(scenario.getJob(startedIds[startedIds.length - 1]!)).toBeDefined();
+    // completedEmitted does not leak ids for evicted jobs.
+    const emitted = (scenario as unknown as { completedEmitted: Set<string> }).completedEmitted;
+    expect(emitted.size).toBeLessThanOrEqual(MAX_RETAINED_JOBS);
+    for (const id of emitted) expect(scenario.getJob(id)).toBeDefined();
+    // getStatus limit is honoured and clamped.
+    expect(scenario.getStatus(CONV, 1)?.id).toBe(startedIds[startedIds.length - 1]);
+    expect(scenario.getStatus(CONV, 50)).toBeDefined();
+    expect(scenario.getStatus(CONV, 10_000)).toBeDefined();
+    await scenario.stop();
   });
 });

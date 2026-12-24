@@ -164,11 +164,68 @@ export class BackfillConflictError extends Error {
 const ANALYSES_FILE = "analyses.json";
 export const BACKFILL_BATCH_SIZE = 100;
 export const BACKFILL_MAX_MESSAGES = 2000;
+/** Hard cap for a persisted analysis summary (characters). */
+export const MAX_SUMMARY_CHARS = 16_000;
+/** Maximum number of finished (`completed`/`failed`/`cancelled`) jobs retained in memory. */
+export const MAX_RETAINED_JOBS = 100;
+/** Default and hard cap for the `limit` parameter of `getStatus(conversationUrn, limit)`. */
+export const BACKFILL_STATUS_DEFAULT_LIMIT = 50;
+export const BACKFILL_STATUS_MAX_LIMIT = 100;
 const MAX_BATCH_SIZE = 500;
 const DEFAULT_PAGE_SIZE = 200;
 const DEFAULT_MAX_PAGES = 50;
 /** Guard against a misbehaving gateway returning the same cursor forever. */
 const MAX_PAGES_HARD = 1000;
+
+/**
+ * Safe, bounded error categories surfaced on `job.error` and in the
+ * `backfill.failed` event payload. Raw upstream exception text is NEVER stored
+ * or emitted because it may contain file paths, credentials or stack details.
+ */
+export type BackfillErrorCode =
+  | "backfill_failed"
+  | "gateway_error"
+  | "summarizer_error"
+  | "persist_error"
+  | "validation_error"
+  | "conflict";
+
+const ERROR_MESSAGE_BY_CODE: Record<BackfillErrorCode, string> = {
+  backfill_failed: "backfill failed",
+  gateway_error: "gateway request failed",
+  summarizer_error: "summarization failed",
+  persist_error: "failed to persist analysis state",
+  validation_error: "invalid backfill parameters",
+  conflict: "backfill conflict",
+};
+
+/** Build a safe error string for `job.error` from a bounded category code. */
+export function sanitizeBackfillError(code: BackfillErrorCode): string {
+  return ERROR_MESSAGE_BY_CODE[code] ?? ERROR_MESSAGE_BY_CODE.backfill_failed;
+}
+
+/** Map an arbitrary thrown value to a bounded, non-leaking error category. */
+export function classifyBackfillError(err: unknown): BackfillErrorCode {
+  if (err instanceof BackfillValidationError) return "validation_error";
+  if (err instanceof BackfillConflictError) return "conflict";
+  if (err instanceof BackfillCancelledError) return "backfill_failed";
+  const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+  if (typeof code === "string") {
+    if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "ETIMEDOUT" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "EPIPE") {
+      return "gateway_error";
+    }
+    if (code === "ENOSPC" || code === "EACCES" || code === "EPERM" || code === "EROFS" || code === "EMFILE" || code === "ENFILE") {
+      return "persist_error";
+    }
+  }
+  return "backfill_failed";
+}
+
+/** Truncate a summary to a hard character limit (never mutates the input). */
+function capSummary(text: string, max: number = MAX_SUMMARY_CHARS): string {
+  if (text.length <= max) return text;
+  return text.slice(0, max);
+}
 
 /** Format local calendar day `YYYY-MM-DD` for a ms timestamp. */
 export function localDay(ms: number): string {
@@ -250,7 +307,7 @@ function isSystemMessage(message: Message): boolean {
 /** Deterministic structured digest used when no explicit analyzer is configured/available. */
 export function buildDeterministicSummary(input: BackfillSummaryInput): BackfillSummary {
   if (input.kind === "merged") {
-    const text = (input.mergedSummary ?? "").trim() || "No content to merge.";
+    const text = capSummary((input.mergedSummary ?? "").trim() || "No content to merge.");
     return {
       summary: text,
       topics: extractTopicsFromTexts([text], 8),
@@ -273,7 +330,7 @@ export function buildDeterministicSummary(input: BackfillSummaryInput): Backfill
   } else {
     lines.push(`Day ${input.day} (no textual content).`);
   }
-  return { summary: lines.join("\n"), topics, method: "extractive" };
+  return { summary: capSummary(lines.join("\n")), topics, method: "extractive" };
 }
 
 /**
@@ -390,8 +447,19 @@ export class BackfillScenario {
     }
   }
 
-  private persistAnalyses(): void {
-    writeJsonAtomic(this.analysesPath, { version: 1, analyses: this.analyses } satisfies PersistedAnalysesFile);
+  /**
+   * Atomically write a candidate analyses array to disk. Callers MUST stage
+   * the disk write BEFORE mutating in-memory state so a write failure leaves
+   * memory untouched (rollback safety).
+   */
+  private writeAnalyses(next: AnalysisRecord[]): void {
+    writeJsonAtomic(this.analysesPath, { version: 1, analyses: next } satisfies PersistedAnalysesFile);
+  }
+
+  /** Apply a committed candidate array to in-memory state (after disk write). */
+  private commitAnalyses(next: AnalysisRecord[]): void {
+    this.analyses = next;
+    this.rebuildAnalyzedIndex();
   }
 
   // -------------------------------------------------------------------------
@@ -451,6 +519,7 @@ export class BackfillScenario {
       updated_at_ms: nowMs,
     };
     this.jobs.set(jobId, job);
+    this.pruneRetainedJobs();
     const controller = new AbortController();
     this.controllers.set(jobId, controller);
 
@@ -460,7 +529,7 @@ export class BackfillScenario {
     });
     const run = this.runJob(job, controller.signal).catch((err) => {
       // Defensive: runJob handles its own errors; never throw unhandled.
-      this.finishFailed(job, err instanceof Error ? err.message : String(err));
+      this.finishFailed(job, err);
     });
     this.running.set(jobId, run);
     void run.finally(() => {
@@ -526,7 +595,14 @@ export class BackfillScenario {
         const batch = batches[index]!;
         let record: AnalysisRecord;
         try {
-          record = await this.analyzeBatch(job, batch, index, signal);
+          record = await this.analyzeBatch(job, batch, index, signal, (committed) => {
+            // Commit the batch to job accounting the instant `persistRecord`
+            // commits it. From then on the record IS counted and persisted, so
+            // a later abort (e.g. between two batches) must still report it.
+            job.created_ids.push(committed.id);
+            job.completed_batches = job.created_ids.length;
+            job.updated_at_ms = this.now();
+          });
         } catch (err) {
           if (err instanceof BackfillCancelledError || signal.aborted) {
             this.finishCancelled(job);
@@ -534,13 +610,6 @@ export class BackfillScenario {
           }
           throw err;
         }
-        if (signal.aborted) {
-          this.finishCancelled(job);
-          return;
-        }
-        job.created_ids.push(record.id);
-        job.completed_batches = job.created_ids.length;
-        job.updated_at_ms = this.now();
         this.emitProgress(job, "analyzed", { analysis_id: record.id, batch_index: index });
       }
 
@@ -548,6 +617,7 @@ export class BackfillScenario {
       job.finished_at_ms = this.now();
       job.updated_at_ms = job.finished_at_ms;
       this.completedEmitted.add(job.id);
+      this.pruneRetainedJobs();
       const { id, conversation_urn, source_id, ...rest } = job;
       this.bus.emit("backfill.completed", "analysis", {
         job_id: id,
@@ -560,7 +630,7 @@ export class BackfillScenario {
         this.finishCancelled(job);
         return;
       }
-      this.finishFailed(job, err instanceof Error ? err.message : String(err));
+      this.finishFailed(job, err);
     }
   }
 
@@ -576,18 +646,23 @@ export class BackfillScenario {
     });
   }
 
-  private finishFailed(job: BackfillJob, error: string): void {
+  private finishFailed(job: BackfillJob, error: unknown): void {
     if (job.status === "failed" || job.status === "cancelled" || job.status === "completed") return;
     job.status = "failed";
-    job.error = error.slice(0, 300);
+    // NEVER store or emit raw upstream exception text (paths/tokens/stacks).
+    // Map to a safe, bounded category captured BEFORE any state mutation.
+    const code = error instanceof BackfillJobError ? error.code : classifyBackfillError(error);
+    job.error = sanitizeBackfillError(code);
     job.finished_at_ms = this.now();
     job.updated_at_ms = job.finished_at_ms;
+    this.pruneRetainedJobs();
     const { id, conversation_urn, source_id, ...rest } = job;
     this.bus.emit("backfill.failed", "analysis", {
       job_id: id,
       conversation_urn,
       source_id,
       ...rest,
+      error_code: code,
     });
   }
 
@@ -596,6 +671,7 @@ export class BackfillScenario {
     job.status = "cancelled";
     job.finished_at_ms = this.now();
     job.updated_at_ms = job.finished_at_ms;
+    this.pruneRetainedJobs();
     const { id, conversation_urn, source_id, ...rest } = job;
     this.bus.emit("backfill.cancelled", "analysis", {
       job_id: id,
@@ -603,6 +679,23 @@ export class BackfillScenario {
       source_id,
       ...rest,
     });
+  }
+
+  /**
+   * Bound in-memory job retention: keep at most `MAX_RETAINED_JOBS` terminal
+   * jobs, evicting the oldest finished ones (and pruning their ids from
+   * `completedEmitted`). Active (`queued`/`running`) jobs are never evicted.
+   */
+  private pruneRetainedJobs(): void {
+    const terminal = new Set<BackfillJobStatus>(["completed", "failed", "cancelled"]);
+    const finished = [...this.jobs.values()].filter((j) => terminal.has(j.status));
+    if (finished.length <= MAX_RETAINED_JOBS) return;
+    finished.sort((a, b) => (a.finished_at_ms ?? a.updated_at_ms ?? 0) - (b.finished_at_ms ?? b.updated_at_ms ?? 0) || a.started_at_ms - b.started_at_ms);
+    const excess = finished.length - MAX_RETAINED_JOBS;
+    for (const job of finished.slice(0, excess)) {
+      this.jobs.delete(job.id);
+      this.completedEmitted.delete(job.id);
+    }
   }
 
   private isAnalyzed(message: Message): boolean {
@@ -727,13 +820,24 @@ export class BackfillScenario {
     return buildDeterministicSummary(input);
   }
 
-  private async analyzeBatch(job: BackfillJob, batch: Message[], index: number, signal: AbortSignal): Promise<AnalysisRecord> {
+  private async analyzeBatch(
+    job: BackfillJob,
+    batch: Message[],
+    index: number,
+    signal: AbortSignal,
+    onCommitted?: (record: AnalysisRecord) => void,
+  ): Promise<AnalysisRecord> {
     const formatted: BackfillMessageLike[] = batch.map(normalizeMessage);
     const day = localDay(batch[0]?.timestamp_ms ?? this.now());
-    const summary = await this.summarize(
-      { kind: "backfill", conversationUrn: job.conversation_urn, day, messages: formatted },
-      job,
-    );
+    let summary: BackfillSummary;
+    try {
+      summary = await this.summarize(
+        { kind: "backfill", conversationUrn: job.conversation_urn, day, messages: formatted },
+        job,
+      );
+    } catch (err) {
+      throw new BackfillJobError("summarizer_error", err);
+    }
     if (signal.aborted) {
       // The batch finished after cancellation; do not persist or emit.
       throw new BackfillCancelledError();
@@ -747,23 +851,55 @@ export class BackfillScenario {
       day,
       message_ids: batch.map((m) => m.native_id),
       message_count: batch.length,
-      summary: summary.summary,
+      summary: capSummary(summary.summary),
       topics: summary.topics,
       created_at_ms: nowMs,
     };
-    await this.persistRecord(record, batch, index);
+    await this.persistRecord(record, batch, index, signal, onCommitted);
     return record;
   }
 
-  private async persistRecord(record: AnalysisRecord, batch: Message[], batchIndex: number): Promise<void> {
-    await this.upsertSummaryMemory(record, batch, batchIndex);
-    this.analyses.push(record);
+  /**
+   * Persist one batch analysis atomically with respect to cancellation and
+   * rollback safety:
+   *  1. abort check immediately BEFORE the memory upsert;
+   *  2. memory upsert (no in-memory state touched yet);
+   *  3. abort check immediately AFTER the upsert -> throw `BackfillCancelledError`
+   *     WITHOUT pushing `this.analyses`, WITHOUT touching `analyzedMessageIds`
+   *     and WITHOUT writing `analyses.json`, so a cancelled job reporting
+   *     `completed_batches = 0` never leaves an uncounted persisted record or
+   *     skips those messages on retry;
+   *  4. stage the disk write of the candidate array FIRST;
+   *  5. only then commit `this.analyses` + `analyzedMessageIds` in memory and
+   *     invoke `onCommitted` (job accounting).
+   */
+  private async persistRecord(
+    record: AnalysisRecord,
+    batch: Message[],
+    batchIndex: number,
+    signal?: AbortSignal,
+    onCommitted?: (record: AnalysisRecord) => void,
+  ): Promise<void> {
+    if (signal?.aborted) throw new BackfillCancelledError();
+    try {
+      await this.upsertSummaryMemory(record, batch, batchIndex);
+    } catch (err) {
+      throw new BackfillJobError("gateway_error", err);
+    }
+    if (signal?.aborted) throw new BackfillCancelledError();
+    const next = [...this.analyses, record];
+    try {
+      this.writeAnalyses(next);
+    } catch (err) {
+      throw new BackfillJobError("persist_error", err);
+    }
+    this.analyses = next;
     for (const id of record.message_ids) this.analyzedMessageIds.add(id);
     for (const m of batch) {
       this.analyzedMessageIds.add(m.native_id);
       this.analyzedMessageIds.add(m.urn);
     }
-    this.persistAnalyses();
+    onCommitted?.(record);
   }
 
   private async upsertSummaryMemory(record: AnalysisRecord, batch: Message[], batchIndex: number): Promise<void> {
@@ -817,11 +953,21 @@ export class BackfillScenario {
   // Queries
   // -------------------------------------------------------------------------
 
-  /** Current (or most recent) job for the given conversation, or all jobs. */
-  getStatus(conversationUrn?: string): BackfillJob | undefined {
+  /**
+   * Current (or most recent) job for the given conversation, or all jobs.
+   * The returned map is bounded by `MAX_RETAINED_JOBS`; `limit` (clamped to
+   * `[1, 100]`, default 50) additionally bounds how many jobs are inspected,
+   * newest first.
+   */
+  getStatus(conversationUrn?: string, limit: number = BACKFILL_STATUS_DEFAULT_LIMIT): BackfillJob | undefined {
+    const capped = Math.max(1, Math.min(BACKFILL_STATUS_MAX_LIMIT, Math.floor(Number.isFinite(limit) ? limit : BACKFILL_STATUS_DEFAULT_LIMIT)));
+    const ordered = [...this.jobs.values()].sort((a, b) => b.started_at_ms - a.started_at_ms);
     let latest: BackfillJob | undefined;
-    for (const job of this.jobs.values()) {
+    let inspected = 0;
+    for (const job of ordered) {
       if (conversationUrn !== undefined && job.conversation_urn !== conversationUrn) continue;
+      if (inspected >= capped) break;
+      inspected += 1;
       if (!latest || job.started_at_ms >= latest.started_at_ms) latest = job;
     }
     return latest ? this.snapshot(latest) : undefined;
@@ -832,8 +978,11 @@ export class BackfillScenario {
     return job ? this.snapshot(job) : undefined;
   }
 
-  listJobs(): BackfillJob[] {
-    return [...this.jobs.values()].map((j) => this.snapshot(j)).sort((a, b) => b.started_at_ms - a.started_at_ms);
+  listJobs(limit?: number): BackfillJob[] {
+    const ordered = [...this.jobs.values()].map((j) => this.snapshot(j)).sort((a, b) => b.started_at_ms - a.started_at_ms);
+    if (limit === undefined) return ordered;
+    const capped = Math.max(1, Math.min(BACKFILL_STATUS_MAX_LIMIT, Math.floor(Number.isFinite(limit) ? limit : BACKFILL_STATUS_DEFAULT_LIMIT)));
+    return ordered.slice(0, capped);
   }
 
   /** Cancel a queued/running job. Returns true when the job was cancelled. */
@@ -864,18 +1013,29 @@ export class BackfillScenario {
   /**
    * Merge multiple persisted analyses (or all analyses of a day) for a
    * conversation into one `merged` record. The member analyses remain on disk.
+   *
+   * Bounds:
+   *  - `analysis_ids` are deduplicated; every requested id must exist and belong
+   *    to `conversation_urn` (otherwise a `BackfillValidationError` is thrown);
+   *  - at least 2 distinct member records are required;
+   *  - already-merged records (`kind === "merged"`) are rejected to prevent
+   *    recursive merge inflation;
+   *  - the joined input and the resulting summary are capped at
+   *    `MAX_SUMMARY_CHARS`.
    */
   async mergeAnalyses(params: BackfillMergeParams): Promise<AnalysisRecord> {
     const conversationUrn = typeof params.conversation_urn === "string" ? params.conversation_urn.trim() : "";
     if (conversationUrn === "") throw new BackfillValidationError("conversation_urn must be non-empty");
     const conversationAnalyses = this.analyses.filter((a) => a.conversation_urn === conversationUrn);
+    const byId = new Map(conversationAnalyses.map((a) => [a.id, a]));
     let members: AnalysisRecord[];
     if (params.analysis_ids && params.analysis_ids.length > 0) {
-      const byId = new Map(conversationAnalyses.map((a) => [a.id, a]));
-      members = params.analysis_ids.map((id) => byId.get(id)).filter((a): a is AnalysisRecord => a !== undefined);
-      if (members.length !== params.analysis_ids.length) {
+      const requested = [...new Set(params.analysis_ids)];
+      const missing = requested.filter((id) => !byId.has(id));
+      if (missing.length > 0) {
         throw new BackfillValidationError("one or more analysis_ids were not found for this conversation");
       }
+      members = requested.map((id) => byId.get(id)!);
     } else if (params.day) {
       members = conversationAnalyses.filter((a) => a.day === params.day);
     } else {
@@ -883,6 +1043,9 @@ export class BackfillScenario {
     }
     if (members.length < 2) {
       throw new BackfillValidationError("merge requires at least two analyses");
+    }
+    if (members.some((m) => m.kind === "merged")) {
+      throw new BackfillValidationError("cannot merge already-merged analyses");
     }
     members.sort((a, b) => a.created_at_ms - b.created_at_ms);
 
@@ -897,9 +1060,11 @@ export class BackfillScenario {
     }
     const days = [...new Set(members.map((m) => m.day).filter(Boolean))].sort();
     const day = days.length === 1 ? days[0]! : "";
-    const mergedSummary = members
-      .map((m) => `[${m.day || "analysis"}] ${m.summary}`)
-      .join("\n");
+    const mergedSummary = capSummary(
+      members
+        .map((m) => `[${m.day || "analysis"}] ${m.summary}`)
+        .join("\n"),
+    );
     const summary = await this.summarize(
       {
         kind: "merged",
@@ -919,14 +1084,14 @@ export class BackfillScenario {
       day,
       message_ids: messageIds,
       message_count: messageIds.length,
-      summary: summary.summary,
+      summary: capSummary(summary.summary),
       topics: summary.topics,
       created_at_ms: nowMs,
     };
     await this.upsertSummaryMemory(record, [], 0);
-    this.analyses.push(record);
-    for (const id of record.message_ids) this.analyzedMessageIds.add(id);
-    this.persistAnalyses();
+    const next = [...this.analyses, record];
+    this.writeAnalyses(next);
+    this.commitAnalyses(next);
     this.bus.emit("analysis.merged", "analysis", {
       analysis_id: record.id,
       conversation_urn: conversationUrn,
@@ -939,9 +1104,10 @@ export class BackfillScenario {
   deleteAnalysis(id: string): boolean {
     const idx = this.analyses.findIndex((a) => a.id === id);
     if (idx === -1) return false;
-    this.analyses.splice(idx, 1);
-    this.rebuildAnalyzedIndex();
-    this.persistAnalyses();
+    const next = this.analyses.filter((_, i) => i !== idx);
+    // Stage the disk write BEFORE mutating in-memory state (rollback safety).
+    this.writeAnalyses(next);
+    this.commitAnalyses(next);
     this.bus.emit("analysis.deleted", "analysis", { analysis_id: id });
     return true;
   }
@@ -965,6 +1131,23 @@ class BackfillCancelledError extends Error {
   constructor() {
     super("backfill cancelled");
     this.name = "BackfillCancelledError";
+  }
+}
+
+/**
+ * Internal wrapper that carries a safe, bounded error category. The raw
+ * underlying error is kept only for the cause chain and is NEVER copied into
+ * `job.error` or event payloads.
+ */
+class BackfillJobError extends Error {
+  readonly code: BackfillErrorCode;
+  constructor(code: BackfillErrorCode, cause: unknown) {
+    super(sanitizeBackfillError(code));
+    this.name = "BackfillJobError";
+    this.code = code;
+    if (cause !== undefined) {
+      Object.defineProperty(this, "cause", { value: cause, enumerable: false, configurable: true, writable: true });
+    }
   }
 }
 

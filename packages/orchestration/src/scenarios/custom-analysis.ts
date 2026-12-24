@@ -210,8 +210,13 @@ export class CustomAnalysisScenario {
         : [];
   }
 
-  private persist(): void {
-    writeJsonAtomic(this.path, { version: 1, analyses: this.records } satisfies PersistedCustomFile);
+  /**
+   * Atomically write a candidate records array to disk. Callers MUST stage the
+   * disk write BEFORE mutating `this.records` so a write failure leaves
+   * in-memory state untouched.
+   */
+  private writeRecords(next: CustomAnalysisRecord[]): void {
+    writeJsonAtomic(this.path, { version: 1, analyses: next } satisfies PersistedCustomFile);
   }
 
   /**
@@ -256,8 +261,11 @@ export class CustomAnalysisScenario {
       ...(input.wantReply && output.suggested_reply !== undefined ? { suggested_reply: output.suggested_reply } : {}),
       created_at_ms: nowMs,
     };
-    this.records.push(record);
-    this.persist();
+    // Stage the disk write BEFORE mutating in-memory state (rollback safety):
+    // if the write fails, the record is NOT added to `this.records`.
+    const next = [...this.records, record];
+    this.writeRecords(next);
+    this.records = next;
     this.bus.emit("analysis.custom.completed", "analysis", {
       analysis_id: record.id,
       conversation_urn: record.conversation_urn,
@@ -368,8 +376,11 @@ export class CustomAnalysisScenario {
   delete(id: string): boolean {
     const idx = this.records.findIndex((r) => r.id === id);
     if (idx === -1) return false;
-    const [removed] = this.records.splice(idx, 1);
-    this.persist();
+    const removed = this.records[idx];
+    const next = this.records.filter((_, i) => i !== idx);
+    // Stage the disk write BEFORE mutating in-memory state (rollback safety).
+    this.writeRecords(next);
+    this.records = next;
     if (removed) this.bus.emit("analysis.custom.deleted", "analysis", { analysis_id: id, conversation_urn: removed.conversation_urn });
     return true;
   }

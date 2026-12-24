@@ -173,6 +173,75 @@ describe("Analyses routes: auth + scope enforcement", () => {
       await closeAll(ctx);
     }
   });
+
+  it("enforces DUAL scopes (context:read + memory:write) on POST /analyses/backfill, /custom, /merge and /backfill/:jobId/cancel", async () => {
+    const ctx = await setup();
+    try {
+      // A key holding ONLY memory:write is denied on every write route.
+      const mwOnly = await createApiKeyViaWeb(ctx.env.url, ctx.web.cookie, ctx.web.csrf, "mw-only-dual", ["memory:write"]);
+      const mwH = { Authorization: `Bearer ${mwOnly.key}` };
+      const start = await apiFetch(ctx.env.url, "/api/v1/analyses/backfill", {
+        method: "POST",
+        headers: mwH,
+        body: { conversation_urn: CONV, start_ms: baseMs, end_ms: baseMs + DAY },
+      });
+      expect(start.status).toBe(403);
+      const custom = await apiFetch(ctx.env.url, "/api/v1/analyses/custom", {
+        method: "POST",
+        headers: mwH,
+        body: { conversation_urn: CONV, instruction: "summarize" },
+      });
+      expect(custom.status).toBe(403);
+      const merge = await apiFetch(ctx.env.url, "/api/v1/analyses/merge", {
+        method: "POST",
+        headers: mwH,
+        body: { conversation_urn: CONV },
+      });
+      expect(merge.status).toBe(403);
+      const cancel = await apiFetch(ctx.env.url, "/api/v1/analyses/backfill/bf_any/cancel", {
+        method: "POST",
+        headers: mwH,
+        body: {},
+      });
+      expect(cancel.status).toBe(403);
+
+      // A key with BOTH scopes succeeds on the same routes.
+      const bothH = { Authorization: `Bearer ${ctx.writeKey}` };
+      const startOk = await apiFetch(ctx.env.url, "/api/v1/analyses/backfill", {
+        method: "POST",
+        headers: bothH,
+        body: { conversation_urn: CONV, start_ms: baseMs - DAY, end_ms: baseMs + 2 * DAY, batch_size: 2 },
+      });
+      expect(startOk.status).toBe(202);
+      const customOk = await apiFetch(ctx.env.url, "/api/v1/analyses/custom", {
+        method: "POST",
+        headers: bothH,
+        body: { conversation_urn: CONV, instruction: "summarize", count: 5 },
+      });
+      expect(customOk.status).toBe(200);
+      // Wait for the backfill to complete so there are >= 2 analyses to merge.
+      const jobId = (startOk.body as { data: { id: string } }).data.id;
+      const { waitFor } = await import("./analyses-helpers.js");
+      await waitFor(() => ctx.orchestrator.backfill.getJob(jobId)?.status === "completed");
+      const items = ctx.orchestrator.backfill.listAnalyses({ conversation_urn: CONV });
+      expect(items.length).toBeGreaterThanOrEqual(2);
+      const mergeOk = await apiFetch(ctx.env.url, "/api/v1/analyses/merge", {
+        method: "POST",
+        headers: bothH,
+        body: { conversation_urn: CONV, analysis_ids: items.map((i) => i.id) },
+      });
+      expect(mergeOk.status).toBe(200);
+      // Cancel route with both scopes (unknown job -> 404, not 403).
+      const cancelOk = await apiFetch(ctx.env.url, "/api/v1/analyses/backfill/bf_unknown/cancel", {
+        method: "POST",
+        headers: bothH,
+        body: {},
+      });
+      expect(cancelOk.status).toBe(404);
+    } finally {
+      await closeAll(ctx);
+    }
+  });
 });
 
 describe("Analyses route ordering (static/prefix routes before /analyses/:id)", () => {
@@ -297,6 +366,14 @@ describe("Backfill start, conflict, cancellation, merge, delete", () => {
       expect(statusRes.status).toBe(200);
       const statusData = (statusRes.body as { data: { job: { status: string } } }).data;
       expect(statusData.job.status).toBe("completed");
+      // `limit` is validated (1..100) and forwarded to backfill.getStatus/listJobs.
+      const limited = await apiFetch(ctx.env.url, `/api/v1/analyses/backfill?conversation_urn=${encodeURIComponent(CONV)}&limit=1`, { headers: rh });
+      expect(limited.status).toBe(200);
+      expect((limited.body as { data: { jobs: unknown[] } }).data.jobs.length).toBeLessThanOrEqual(1);
+      const badLimit = await apiFetch(ctx.env.url, `/api/v1/analyses/backfill?limit=0`, { headers: rh });
+      expect(badLimit.status).toBe(400);
+      const badLimitUpper = await apiFetch(ctx.env.url, `/api/v1/analyses/backfill?limit=101`, { headers: rh });
+      expect(badLimitUpper.status).toBe(400);
 
       // List analyses.
       const list = await apiFetch(ctx.env.url, `/api/v1/analyses?conversation_urn=${encodeURIComponent(CONV)}&limit=50`, { headers: rh });

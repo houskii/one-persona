@@ -1203,17 +1203,20 @@ export class InteractionGatewayServer {
     requireScopes(principal, [["context:read"]]);
     const orch = this.requireOrchestrator();
     const conversationUrn = qs(ctx.query, "conversation_urn");
-    const job = orch.backfill.getStatus(conversationUrn ?? undefined);
+    const limit = qsInt(ctx.query, "limit", { min: 1, max: 100 }) ?? 50;
+    const job = orch.backfill.getStatus(conversationUrn ?? undefined, limit);
     // `job` is the latest job for the conversation (or globally); also return
     // every known job for the conversation so a client can pick an active one.
     const jobs = orch.backfill
-      .listJobs()
+      .listJobs(limit)
       .filter((j) => (conversationUrn ? j.conversation_urn === conversationUrn : true));
     sendSuccess(ctx.res, { job: job ?? null, jobs });
   }
 
   private async handleStartBackfill(ctx: HttpContext, principal: Principal | null): Promise<void> {
-    requireScopes(principal, [["memory:write"]]);
+    // Starting a backfill reads conversation messages (`context:read`) AND
+    // writes analyses + summary memory (`memory:write`): BOTH are required.
+    requireScopes(principal, [["context:read", "memory:write"]]);
     const orch = this.requireOrchestrator();
     const body = await readJsonObject(ctx.req);
     const conversationUrn =
@@ -1250,7 +1253,8 @@ export class InteractionGatewayServer {
   }
 
   private handleCancelBackfill(ctx: HttpContext, principal: Principal | null): void {
-    requireScopes(principal, [["memory:write"]]);
+    // Cancelling reads the job record and writes analysis state: BOTH scopes.
+    requireScopes(principal, [["context:read", "memory:write"]]);
     const orch = this.requireOrchestrator();
     const jobId = ctx.params.jobId!;
     const job = orch.backfill.getJob(jobId);
@@ -1269,7 +1273,9 @@ export class InteractionGatewayServer {
   }
 
   private async handleRunCustomAnalysis(ctx: HttpContext, principal: Principal | null): Promise<void> {
-    requireScopes(principal, [["memory:write"]]);
+    // Custom analysis reads the conversation (`context:read`) and persists an
+    // analysis record (`memory:write`): BOTH are required.
+    requireScopes(principal, [["context:read", "memory:write"]]);
     const orch = this.requireOrchestrator();
     const body = await readJsonObject(ctx.req);
     const conversationUrn = typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
@@ -1307,7 +1313,9 @@ export class InteractionGatewayServer {
   }
 
   private async handleMergeAnalyses(ctx: HttpContext, principal: Principal | null): Promise<void> {
-    requireScopes(principal, [["memory:write"]]);
+    // Merging reads existing analyses (`context:read`) and writes a merged
+    // record + memory item (`memory:write`): BOTH are required.
+    requireScopes(principal, [["context:read", "memory:write"]]);
     const orch = this.requireOrchestrator();
     const body = await readJsonObject(ctx.req);
     const conversationUrn = typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
