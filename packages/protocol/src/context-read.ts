@@ -317,6 +317,8 @@ export const ReadMediaFetchResponseSchema = z
     mime_type: z.string().min(1),
     data_base64: z.string().optional(),
     local_path: z.string().optional(),
+    /** Decoded size of the returned media payload in bytes (when known). */
+    size_bytes: z.number().int().nonnegative().optional(),
   })
   .refine(
     (value) => value.data_base64 !== undefined || value.local_path !== undefined,

@@ -27,6 +27,11 @@ pub const DEPTH_LIMIT: usize = 8;
 pub const TABLE_ROWS: usize = 30;
 pub const TABLE_COLUMNS: usize = 8;
 pub const COLUMNS: usize = 6;
+/// Maximum number of buttons emitted in a single action block (and therefore
+/// in the whole rendered card). P0-2: a malicious card with thousands of
+/// buttons must never be able to push the JSON-RPC response over the 4 MiB
+/// NDJSON frame limit.
+pub const MAX_BUTTONS_PER_BLOCK: usize = 24;
 
 fn is_color(c: Option<&str>) -> bool {
     matches!(c, Some(c) if COLORS.contains(&c))
@@ -376,6 +381,11 @@ impl CardReader {
     }
 
     fn button(&mut self, prop: &Value) -> Option<Value> {
+        // Every button consumes text budget (text + url length) so a card can
+        // never exceed TEXT_BUDGET characters of rendered button content.
+        if self.budget == 0 {
+            return None;
+        }
         let text = {
             let t = self.plain(prop.get("text").unwrap_or(&Value::Null));
             if !t.is_empty() {
@@ -415,6 +425,16 @@ impl CardReader {
         if text.is_empty() {
             return None;
         }
+        // Charge budget for the button text + url length. The text is capped
+        // at 200 chars AND at the remaining budget; if nothing is left, the
+        // button is dropped (stops once `budget == 0`).
+        let text_len = text.chars().count();
+        let url_len = url.chars().count();
+        if self.budget <= text_len + url_len {
+            self.budget = 0;
+            return None;
+        }
+        self.budget = self.budget.saturating_sub(text_len + url_len);
         let truncated: String = text.chars().take(200).collect();
         Some(json!({"text": truncated, "url": url}))
     }
@@ -552,6 +572,9 @@ impl CardReader {
                     let mut buttons: Vec<Value> = Vec::new();
                     if tag == "action" {
                         for entry in items_limited(prop.get("actions"), None) {
+                            if buttons.len() >= MAX_BUTTONS_PER_BLOCK || self.budget == 0 {
+                                break;
+                            }
                             if let Some(b) = self.button(properties(entry)) {
                                 buttons.push(b);
                             }
@@ -567,7 +590,10 @@ impl CardReader {
                         if merge_into_last {
                             if let Some(last) = result.last_mut() {
                                 if let Some(Value::Array(existing)) = last.get_mut("buttons") {
-                                    existing.extend(buttons);
+                                    // Cap merged buttons too: never exceed
+                                    // MAX_BUTTONS_PER_BLOCK per action block.
+                                    let remaining = MAX_BUTTONS_PER_BLOCK.saturating_sub(existing.len());
+                                    existing.extend(buttons.into_iter().take(remaining));
                                 }
                             }
                         } else {
@@ -1063,5 +1089,68 @@ mod tests {
         let body = json!({"body": {"elements": [{"tag": "column_set", "property": {"columns": cols}}]}});
         let view = card_view(&card_of(&body)).unwrap();
         assert_eq!(view["blocks"][0]["columns"].as_array().unwrap().len(), COLUMNS);
+    }
+
+    #[test]
+    fn action_block_buttons_are_clamped_tightly_under_budget() {
+        // 10,000 buttons in a single action block — a malicious card must not
+        // be able to blow the 4 MiB NDJSON frame limit.
+        let actions: Vec<Value> = (0..10_000)
+            .map(|i| {
+                json!({
+                    "tag": "button",
+                    "property": {
+                        "text": {"tag": "plain_text", "property": {"content": format!("Button {i}")}},
+                        "url": "https://example.com/action"
+                    }
+                })
+            })
+            .collect();
+        let body = json!({"body": {"elements": [{"tag": "action", "property": {"actions": actions}}]}});
+        let view = card_view(&card_of(&body)).unwrap();
+        let blocks = view["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "one merged actions block");
+        assert_eq!(blocks[0]["type"], "actions");
+        let buttons = blocks[0]["buttons"].as_array().unwrap();
+        assert!(
+            buttons.len() <= MAX_BUTTONS_PER_BLOCK,
+            "buttons must be capped at {MAX_BUTTONS_PER_BLOCK}, got {}",
+            buttons.len()
+        );
+        assert!(buttons.len() >= 1);
+        // The whole serialized card view stays tiny (well under 4 MiB).
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(serialized.len() < 4 * 1024 * 1024, "card view too large: {}", serialized.len());
+        assert!(serialized.len() < 64 * 1024, "card view should be small: {}", serialized.len());
+    }
+
+    #[test]
+    fn action_block_button_text_is_charged_against_budget() {
+        // Each button carries ~500 chars of text; the TOTAL rendered button
+        // text must never exceed TEXT_BUDGET.
+        let actions: Vec<Value> = (0..200)
+            .map(|i| {
+                json!({
+                    "tag": "button",
+                    "property": {
+                        "text": {"tag": "plain_text", "property": {"content": format!("{}", "x".repeat(500)) + &i.to_string()}},
+                        "url": "https://example.com/action"
+                    }
+                })
+            })
+            .collect();
+        let body = json!({"body": {"elements": [{"tag": "action", "property": {"actions": actions}}]}});
+        let view = card_view(&card_of(&body)).unwrap();
+        let total_text: usize = view["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b["buttons"].as_array().cloned().unwrap_or_default())
+            .map(|b| b["text"].as_str().unwrap_or("").chars().count())
+            .sum();
+        assert!(total_text <= TEXT_BUDGET, "button text {total_text} exceeds TEXT_BUDGET");
+        // No buttons once the budget is exhausted.
+        let blocks = view["blocks"].as_array().unwrap();
+        assert!(blocks.len() <= 1);
     }
 }

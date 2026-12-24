@@ -18,8 +18,17 @@ use std::process::Command;
 
 /// Largest image returned by `read.media.fetch` (bytes).
 pub const IMAGE_LIMIT: usize = 10 * 1024 * 1024;
+/// Largest inline image payload (`ResolvedMedia.data`) returned by
+/// `read.media.fetch`. Base64 expands `n` bytes to `4 * ceil(n / 3)`, so
+/// 2,500,000 bytes → 3,333,336 base64 chars; with the JSON-RPC envelope the
+/// whole NDJSON frame stays well under `op-contextd`'s 4 MiB
+/// `MAX_PLUGIN_FRAME_BYTES` (4,194,304). Images larger than this must fall
+/// back to a smaller variant or fail with `MediaError::TooLarge`.
+pub const INLINE_IMAGE_LIMIT: usize = 2_500_000;
 /// Largest cropped emoji PNG (bytes) — Python `read_image(path, 262144)`.
 pub const EMOJI_LIMIT: usize = 262_144;
+/// Wall-clock budget for a single `sips` emoji crop (milliseconds).
+pub const SIPS_TIMEOUT_MS: u64 = 5_000;
 
 /// Variants tried in order after the bare key (legacy `LocalMedia.image`).
 const VARIANTS: &[&str] = &["", "_MIDDLE_WEBP", "_MIDDLE", "_THUMB_WEBP", "_THUMB"];
@@ -125,8 +134,14 @@ pub enum MediaError {
 
 /// Read a regular (non-symlink) file, rejecting anything over `limit` and
 /// requiring valid image magic bytes. Mirrors `local_media.read_image`.
+///
+/// P0-1: the leaf is opened with `O_NOFOLLOW` on Unix so the `open()` itself
+/// cannot be raced into following a symlink; all size/type checks are done on
+/// the opened file handle (`File::metadata`), then at most `limit + 1` bytes
+/// are read and the magic bytes are verified.
 pub fn read_image(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    // Reject symlinks at the leaf without following them.
+    // Reject symlinks at the leaf without following them (also catches the
+    // pre-open `symlink_metadata` gate so a symlink never reaches `open`).
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
@@ -134,14 +149,54 @@ pub fn read_image(path: &Path, limit: usize) -> Option<Vec<u8>> {
     if meta.len() as usize > limit {
         return None;
     }
-    let mut file = fs::File::open(path).ok()?;
-    let mut data = Vec::with_capacity(meta.len() as usize);
+    let mut file = open_no_follow(path).ok()?;
+    // Validate the opened handle, not the pre-open path: a racing swap between
+    // `symlink_metadata` and `open` must not let a symlink or a huge file in.
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() || handle_meta.len() > limit as u64 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(handle_meta.len() as usize);
     // Read at most `limit + 1` bytes so a racing grow cannot bypass the cap.
     file.by_ref().take(limit as u64 + 1).read_to_end(&mut data).ok()?;
     if data.len() > limit || image_mime(&data).is_none() {
         return None;
     }
     Some(data)
+}
+
+/// Open a file without following a symlink at the leaf. On Unix this uses
+/// `O_NOFOLLOW` via `OpenOptionsExt::custom_flags`; platforms without it fall
+/// back to the plain `fs::File::open` (the `symlink_metadata` gate above still
+/// applies).
+fn open_no_follow(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(o_nofollow());
+    }
+    options.open(path)
+}
+
+/// `O_NOFOLLOW` for the target platform. Kept as a small const rather than a
+/// `libc` dependency so the read driver stays dependency-light.
+#[cfg(target_os = "macos")]
+const fn o_nofollow() -> i32 {
+    0x0100
+}
+#[cfg(target_os = "linux")]
+const fn o_nofollow() -> i32 {
+    0x20000
+}
+#[cfg(target_os = "freebsd")]
+const fn o_nofollow() -> i32 {
+    0x0100
+}
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))))]
+const fn o_nofollow() -> i32 {
+    0x0100
 }
 
 /// The resource roots for an account (or a test override).
@@ -163,44 +218,95 @@ impl MediaRoots {
         self.resources_dir.join("stickers")
     }
 
+    /// Validate that `resources_dir` and its `images`/`stickers` subdirectory
+    /// are real directories (not symlinks) and that the canonicalized
+    /// subdirectory still lives inside the canonicalized `resources_dir`.
+    /// Rejects symlinked roots / subdirectories and escape attempts.
+    fn checked_directory(&self, sticker: bool) -> Result<PathBuf, MediaError> {
+        // 1. `resources_dir` itself must be a real directory, not a symlink.
+        let root_meta = fs::symlink_metadata(&self.resources_dir).map_err(|_| MediaError::PathRejected)?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(MediaError::PathRejected);
+        }
+        let canonical_root = fs::canonicalize(&self.resources_dir).map_err(|_| MediaError::PathRejected)?;
+        // 2. The `images` / `stickers` subdirectory must itself be a real
+        //    directory, not a symlink.
+        let directory = if sticker { self.stickers_dir() } else { self.images_dir() };
+        let dir_meta = fs::symlink_metadata(&directory).map_err(|_| MediaError::PathRejected)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(MediaError::PathRejected);
+        }
+        // 3. The canonicalized subdirectory must stay inside the canonicalized
+        //    non-symlink `resources_dir` (defends against parent-component
+        //    tricks and bind-mount style escapes).
+        let canonical_dir = fs::canonicalize(&directory).map_err(|_| MediaError::PathRejected)?;
+        if !canonical_dir.starts_with(&canonical_root) || canonical_dir == canonical_root {
+            return Err(MediaError::PathRejected);
+        }
+        Ok(canonical_dir)
+    }
+
     /// Resolve a cached image/sticker by `(key, sticker, thumbnail)`.
     ///
-    /// The directory must not be a symlink; the key must match the strict media
-    /// key pattern; variants are probed in legacy order and the inline
-    /// thumbnail is used as the last-resort fallback.
-    pub fn resolve(&self, key: &str, sticker: bool, thumbnail: &[u8], preview_only: bool) -> Result<ResolvedMedia, MediaError> {
+    /// The key must match the strict media key pattern; the resource root and
+    /// the `images`/`stickers` subdirectory must not be symlinks; variants are
+    /// probed in order and the inline thumbnail is the last-resort fallback.
+    ///
+    /// `max_bytes` bounds the inline payload returned (`<= INLINE_IMAGE_LIMIT`).
+    /// Variants larger than the effective limit are skipped so the response
+    /// frame can never exceed `op-contextd`'s 4 MiB NDJSON frame limit; if at
+    /// least one valid image existed but all candidates exceed the limit,
+    /// `MediaError::TooLarge` is returned.
+    pub fn resolve(
+        &self,
+        key: &str,
+        sticker: bool,
+        thumbnail: &[u8],
+        preview_only: bool,
+        max_bytes: Option<usize>,
+    ) -> Result<ResolvedMedia, MediaError> {
         if !is_media_key(key) {
             return Err(MediaError::InvalidKey);
         }
-        let directory = if sticker { self.stickers_dir() } else { self.images_dir() };
-        // Reject a symlinked resource directory (e.g. `images -> /etc`).
-        if let Ok(meta) = fs::symlink_metadata(&directory) {
-            if meta.file_type().is_symlink() {
-                return Err(MediaError::PathRejected);
-            }
+        let directory = self.checked_directory(sticker)?;
+        let effective_limit = max_bytes
+            .map(|n| n.max(1))
+            .unwrap_or(INLINE_IMAGE_LIMIT)
+            .min(INLINE_IMAGE_LIMIT);
+        // Legacy: a sticker or a full (non-preview) fetch tries the bare key
+        // first, then the size variants; a preview-only image skips the bare
+        // key. Every candidate is read at `IMAGE_LIMIT` (the on-disk safety
+        // cap) so an oversized full-resolution variant is detected and skipped
+        // in favour of a smaller variant instead of failing the whole fetch.
+        let mut variants: Vec<&str> = Vec::new();
+        if sticker || !preview_only {
+            variants.push(VARIANTS[0]);
         }
-        if directory.is_dir() {
-            // Legacy: a sticker or a full (non-preview) fetch tries the bare
-            // key first, then the size variants; a preview-only image skips the
-            // bare key.
-            let mut variants: Vec<&str> = Vec::new();
-            if sticker || !preview_only {
-                variants.push(VARIANTS[0]);
-            }
-            variants.extend_from_slice(&VARIANTS[1..]);
-            for variant in variants {
-                for ext in EXTENSIONS {
-                    if let Some(data) = read_image(&directory.join(format!("{key}{variant}{ext}")), IMAGE_LIMIT) {
-                        let mime = image_mime(&data).expect("read_image guarantees a magic type");
-                        return Ok(ResolvedMedia { mime_type: mime.to_string(), data });
+        variants.extend_from_slice(&VARIANTS[1..]);
+        let mut saw_valid_image = false;
+        for variant in variants {
+            for ext in EXTENSIONS {
+                if let Some(data) = read_image(&directory.join(format!("{key}{variant}{ext}")), IMAGE_LIMIT) {
+                    saw_valid_image = true;
+                    // Oversized for the inline frame: skip to the next
+                    // (smaller) variant instead of emitting an illegal frame.
+                    if data.len() > effective_limit {
+                        continue;
                     }
+                    let mime = image_mime(&data).expect("read_image guarantees a magic type");
+                    return Ok(ResolvedMedia { mime_type: mime.to_string(), data });
                 }
             }
         }
-        if thumbnail.len() <= IMAGE_LIMIT {
+        if !thumbnail.is_empty() && thumbnail.len() <= effective_limit {
             if let Some(mime) = image_mime(thumbnail) {
                 return Ok(ResolvedMedia { mime_type: mime.to_string(), data: thumbnail.to_vec() });
             }
+        }
+        if saw_valid_image {
+            // At least one valid image existed on disk but every candidate
+            // exceeds the effective inline limit: clean error, never a frame.
+            return Err(MediaError::TooLarge);
         }
         Err(MediaError::NotCached)
     }
@@ -345,7 +451,8 @@ pub fn crop_emoji_image(sprite: &EmojiSprite, key: &str) -> Result<ResolvedMedia
     ));
     fs::create_dir_all(&tmp_dir).map_err(MediaError::Io)?;
     let out_path = tmp_dir.join("emoji.png");
-    let status = Command::new(sips)
+    let mut command = Command::new(sips);
+    command
         .arg("--cropOffset")
         .arg(y.to_string())
         .arg(x.to_string())
@@ -354,10 +461,17 @@ pub fn crop_emoji_image(sprite: &EmojiSprite, key: &str) -> Result<ResolvedMedia
         .arg(width.to_string())
         .arg(&sprite.sprite_png)
         .arg("--out")
-        .arg(&out_path)
-        .output()
-        .map_err(|_| MediaError::EmojiImageUnavailable)?;
-    let data = if status.status.success() {
+        .arg(&out_path);
+    // Bound the external `sips` process: a wedged crop must never pin a worker
+    // thread (or the driver lock) forever.
+    let status = match run_with_timeout(&mut command, SIPS_TIMEOUT_MS) {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(MediaError::EmojiImageUnavailable);
+        }
+    };
+    let data = if status.success() {
         read_image(&out_path, EMOJI_LIMIT)
     } else {
         None
@@ -369,6 +483,41 @@ pub fn crop_emoji_image(sprite: &EmojiSprite, key: &str) -> Result<ResolvedMedia
             Ok(ResolvedMedia { mime_type: mime.to_string(), data })
         }
         None => Err(MediaError::EmojiImageUnavailable),
+    }
+}
+
+/// Spawn `command` (stdio to `null`) and wait up to `timeout_ms` for it to
+/// exit. On timeout the child is killed and reaped; the caller gets
+/// `Err(TimedOut)`. Used to bound `sips` so a hung crop cannot stall a worker.
+pub fn run_with_timeout(command: &mut Command, timeout_ms: u64) -> Result<std::process::ExitStatus, std::io::Error> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "process timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
     }
 }
 
@@ -483,5 +632,178 @@ mod tests {
         assert_eq!(image_mime(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
         assert_eq!(image_mime(b"<svg xmlns"), None);
         assert_eq!(image_mime(b""), None);
+    }
+
+    /// Build a synthetic valid PNG payload of exactly `len` bytes (magic bytes
+    /// followed by filler).
+    fn png_of_len(len: usize) -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(len, 0x41);
+        data
+    }
+
+    fn unique_tmp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lark-media-test-{name}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_resources_dir_is_rejected() {
+        let base = unique_tmp_dir("symlink-root");
+        let real = base.join("real");
+        let real_images = real.join("images");
+        std::fs::create_dir_all(&real_images).unwrap();
+        std::fs::write(real_images.join("GoodKey123.png"), png_of_len(64)).unwrap();
+        #[cfg(unix)]
+        {
+            // `resources -> real` (symlinked resources_dir root).
+            let linked = base.join("resources-link");
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            let roots = MediaRoots { resources_dir: linked };
+            let err = roots.resolve("GoodKey123", false, &[], false, None).unwrap_err();
+            assert!(
+                matches!(err, MediaError::PathRejected),
+                "symlinked resources_dir must be rejected, got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_subdir_and_leaf_are_rejected() {
+        let base = unique_tmp_dir("symlink-sub");
+        let resources = base.join("resources");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("real.png"), png_of_len(64)).unwrap();
+        std::fs::write(outside.join("real.txt"), png_of_len(64)).unwrap();
+        #[cfg(unix)]
+        {
+            // Symlinked `images` subdirectory -> outside.
+            std::os::unix::fs::symlink(&outside, resources.join("images")).unwrap();
+            let roots = MediaRoots { resources_dir: resources.clone() };
+            let err = roots.resolve("GoodKey123", false, &[], false, None).unwrap_err();
+            assert!(
+                matches!(err, MediaError::PathRejected),
+                "symlinked images/ must be rejected, got {err:?}"
+            );
+            // Symlinked leaf file inside a genuine images dir.
+            std::fs::remove_file(resources.join("images")).unwrap();
+            std::fs::create_dir_all(resources.join("images")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("real.png"),
+                resources.join("images/LeafKey123.png"),
+            )
+            .unwrap();
+            let err = roots.resolve("LeafKey123", false, &[], false, None).unwrap_err();
+            assert!(
+                matches!(err, MediaError::NotCached),
+                "symlinked leaf must be rejected, got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_full_variant_falls_back_to_thumb() {
+        let base = unique_tmp_dir("fallback");
+        let resources = base.join("resources");
+        let images = resources.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        // 3.5 MiB full-resolution PNG (valid magic, filler) — too large to
+        // inline; a small `_THUMB` variant exists and must be chosen.
+        std::fs::write(images.join("BigKey123.png"), png_of_len(3_500_000)).unwrap();
+        std::fs::write(images.join("BigKey123_THUMB.png"), png_of_len(128)).unwrap();
+        let roots = MediaRoots { resources_dir: resources };
+        let resolved = roots.resolve("BigKey123", false, &[], false, None).unwrap();
+        assert_eq!(resolved.mime_type, "image/png");
+        assert_eq!(resolved.data.len(), 128, "must fall back to the smaller _THUMB variant");
+        // The serialized JSON-RPC response frame stays strictly under 4 MiB.
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "mime_type": resolved.mime_type,
+                "data_base64": resolved.data_base64(),
+                "size_bytes": resolved.data.len(),
+            }
+        });
+        let frame = response.to_string();
+        assert!(
+            frame.len() < 4 * 1024 * 1024,
+            "frame must stay under 4 MiB: {}",
+            frame.len()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_full_variant_without_smaller_returns_too_large() {
+        let base = unique_tmp_dir("toolarge");
+        let resources = base.join("resources");
+        let images = resources.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        // 3.5 MiB full PNG and no smaller variants.
+        std::fs::write(images.join("SoloKey123.png"), png_of_len(3_500_000)).unwrap();
+        let roots = MediaRoots { resources_dir: resources };
+        let err = roots.resolve("SoloKey123", false, &[], false, None).unwrap_err();
+        assert!(
+            matches!(err, MediaError::TooLarge),
+            "all candidates oversized must return TooLarge, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inline_limit_keeps_base64_frame_under_4_mib() {
+        // Worst case: a payload exactly at INLINE_IMAGE_LIMIT; base64 + JSON
+        // envelope must remain well under op-contextd's 4 MiB frame cap.
+        let data = png_of_len(INLINE_IMAGE_LIMIT);
+        let resolved = ResolvedMedia { mime_type: "image/png".into(), data };
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "mime_type": resolved.mime_type,
+                "data_base64": resolved.data_base64(),
+                "size_bytes": resolved.data.len(),
+            }
+        })
+        .to_string();
+        assert!(
+            frame.len() < 4 * 1024 * 1024,
+            "frame at INLINE_IMAGE_LIMIT must stay under 4 MiB: {}",
+            frame.len()
+        );
+    }
+
+    #[test]
+    fn run_with_timeout_kills_hanging_child_and_returns_error() {
+        // A child that sleeps far longer than the timeout; the helper must kill
+        // it within the timeout and return a TimedOut error.
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        let start = std::time::Instant::now();
+        let err = run_with_timeout(&mut command, 200).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "hanging child must be killed promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn run_with_timeout_returns_exit_status_for_quick_child() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("exit 0");
+        let status = run_with_timeout(&mut command, SIPS_TIMEOUT_MS).unwrap();
+        assert!(status.success(), "quick child status: {status:?}");
     }
 }

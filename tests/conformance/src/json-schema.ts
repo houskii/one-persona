@@ -89,6 +89,10 @@ export const SCHEMA_TARGETS: Record<string, SchemaTarget> = {
     target: { property: "JsonRpcErrorResponse" },
   },
   // Request/response shapes directly targetable by the schema invariant tests.
+  ReadMediaFetchRequest: {
+    file: "context-read.schema.json",
+    target: { property: "ReadMediaFetchRequest" },
+  },
   ReadMediaFetchResponse: {
     file: "context-read.schema.json",
     target: { property: "ReadMediaFetchResponse" },
@@ -115,32 +119,49 @@ export function buildAjvValidator(schemaName: string): {
     readFileSync(resolve(SCHEMA_DIR, target.file), "utf8"),
   ) as Record<string, unknown>;
 
-  let subSchema: unknown;
+  // The exported schema now uses `$ref` into root `$defs` (zod `reused: "ref"`),
+  // so sub-schemas must be compiled as JSON pointers into the *whole* registered
+  // document — compiling a detached sub-schema loses access to `$defs`.
+  const rootId = `urn:one-persona:conformance:${target.file}:${schemaName}`;
+  const docWithId: Record<string, unknown> = { ...doc, $id: rootId };
+  // The document-level `properties` map is the named-schema registry; a named
+  // schema is the pointer `<rootId>#/properties/<Name>`.
+  let pointer: string;
   if (target.target === "root") {
-    subSchema = doc;
+    pointer = rootId;
   } else if ("property" in target.target) {
     const props = doc.properties as Record<string, unknown> | undefined;
-    subSchema = props?.[target.target.property];
-    if (!subSchema) {
+    if (!props?.[target.target.property]) {
       throw new Error(
         `${target.file} has no properties.${target.target.property} for ${schemaName}`,
       );
     }
+    pointer = `${rootId}#/properties/${target.target.property}`;
   } else {
     const props = doc.properties as Record<string, unknown> | undefined;
-    const item = props?.[target.target.arrayOf];
-    if (!item) {
+    if (!props?.[target.target.arrayOf]) {
       throw new Error(
         `${target.file} has no properties.${target.target.arrayOf} for ${schemaName}`,
       );
     }
-    subSchema = { type: "array", items: item };
+    // `arrayOf:<Name>` means "a JSON array whose items match properties.<Name>".
+    // Register a synthetic array schema on the document (so its `$ref`s into
+    // `$defs` still resolve) and point at it.
+    const defs = { ...(docWithId.$defs as Record<string, unknown> | undefined) };
+    const key = `__arrayOf_${target.target.arrayOf}`;
+    defs[key] = { type: "array", items: { $ref: `#/properties/${target.target.arrayOf}` } };
+    docWithId.$defs = defs;
+    pointer = `${rootId}#/$defs/${key}`;
   }
 
   const ajv = new Ajv2020({ strict: false, allErrors: true });
-  const validate = ajv.compile(subSchema as object);
+  ajv.addSchema(docWithId);
+  const validate = ajv.getSchema(pointer);
+  if (!validate) {
+    throw new Error(`Ajv could not compile ${pointer} for ${schemaName}`);
+  }
   return {
-    validate,
+    validate: (value: unknown) => validate(value) === true,
     errors: () => (validate.errors ?? null) as unknown[] | null,
     target,
   };

@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use driver::{health_json, DriverConfig, DriverError, LarkDriver};
+use driver::{health_json, media_error_to_driver, DriverConfig, DriverError, LarkDriver};
 
 /// Max accepted NDJSON frame size (bytes, excluding newline).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -251,8 +251,87 @@ where
     }
 }
 
+/// A snapshot of everything `read.media.fetch` needs, extracted while holding
+/// the driver lock so the (potentially slow: filesystem I/O, `sips` crop)
+/// media resolution can run on a blocking thread with the lock released.
+struct MediaFetchContext {
+    account_dir: PathBuf,
+    resources_dir: Option<PathBuf>,
+    emoji_assets_dir: Option<PathBuf>,
+}
+
+impl MediaFetchContext {
+    /// Run `Driver::fetch_media` against the snapshot without touching the
+    /// driver lock. Uses a temporary driver-less path identical to
+    /// `Driver::fetch_media`'s media portion.
+    fn fetch_media(&self, params: &Value) -> Result<Value, DriverError> {
+        let media_urn = params
+            .get("media_urn")
+            .or_else(|| params.get("media_ref"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DriverError::InvalidParams("media_urn is required".into()))?;
+        let max_bytes = params
+            .get("max_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).max(1).min(media::INLINE_IMAGE_LIMIT));
+        let target = media::parse_media_urn(media_urn)
+            .ok_or_else(|| DriverError::InvalidParams(format!("unsupported media_urn: {media_urn}")))?;
+        let resolved = match target {
+            media::MediaTarget::Images(key) => {
+                let roots = self.roots();
+                roots.resolve(&key, false, &[], false, max_bytes)
+            }
+            media::MediaTarget::Stickers(key) => {
+                let roots = self.roots();
+                roots.resolve(&key, true, &[], false, max_bytes)
+            }
+            media::MediaTarget::Emoji(key) => {
+                let assets = self
+                    .emoji_assets_dir
+                    .clone()
+                    .or_else(media::default_emoji_assets_dir);
+                match assets.and_then(|dir| media::load_emoji_sprite(&dir)) {
+                    Some(sprite) => media::crop_emoji_image(&sprite, &key),
+                    None => Err(media::MediaError::EmojiImageUnavailable),
+                }
+            }
+        };
+        let resolved = match resolved {
+            Ok(media) => media,
+            Err(err) => return Err(media_error_to_driver(err)),
+        };
+        if let Some(limit) = max_bytes {
+            if resolved.data.len() > limit {
+                return Err(DriverError::InvalidParams("media exceeds max_bytes".into()));
+            }
+        }
+        let response = protocol_wire::ReadMediaFetchResponse {
+            mime_type: resolved.mime_type.clone(),
+            data_base64: Some(resolved.data_base64()),
+            local_path: None,
+            size_bytes: Some(resolved.size_bytes() as u64),
+        };
+        serde_json::to_value(&response)
+            .map_err(|e| DriverError::InvalidParams(format!("serialize media response: {e}")))
+    }
+
+    fn roots(&self) -> media::MediaRoots {
+        match &self.resources_dir {
+            Some(dir) => media::MediaRoots { resources_dir: PathBuf::from(dir) },
+            None => media::MediaRoots::for_account(&self.account_dir),
+        }
+    }
+}
+
 /// `read.media.fetch` does not need the SQLite mirrors refreshed: it serves
 /// local image/sticker files and emoji sprite crops from the account resources.
+///
+/// P0-3: the driver lock is held only long enough to copy the paths needed
+/// (`account_dir`, `resources_dir`, `emoji_assets_dir`). The actual filesystem
+/// reads and the `sips` emoji crop run on a blocking thread so a slow external
+/// process can never stall the single-threaded Tokio RPC loop or other reads.
 async fn run_media_fetch(shared: &Arc<SharedState>, id: Value, params: &Value) -> Value {
     let Some(driver) = shared.driver.lock().await.clone() else {
         let msg = shared
@@ -267,10 +346,24 @@ async fn run_media_fetch(shared: &Arc<SharedState>, id: Value, params: &Value) -
             format!("read.media.fetch: {msg}"),
         );
     };
-    let guard = driver.lock().await;
-    match guard.fetch_media(params) {
-        Ok(value) => rpc_result(id, value),
-        Err(err) => rpc_error(id, err.rpc_code(), format!("read.media.fetch: {err}")),
+    let context = {
+        let guard = driver.lock().await;
+        MediaFetchContext {
+            account_dir: guard.account_dir.clone(),
+            resources_dir: guard.config.resources_dir.as_ref().map(PathBuf::from),
+            emoji_assets_dir: guard.config.emoji_assets_dir.as_ref().map(PathBuf::from),
+        }
+    };
+    let params = params.clone();
+    let outcome = tokio::task::spawn_blocking(move || context.fetch_media(&params)).await;
+    match outcome {
+        Ok(Ok(value)) => rpc_result(id, value),
+        Ok(Err(err)) => rpc_error(id, err.rpc_code(), format!("read.media.fetch: {err}")),
+        Err(join_err) => rpc_error(
+            id,
+            json_rpc_error_codes::INTERNAL_ERROR,
+            format!("read.media.fetch: blocking task failed: {join_err}"),
+        ),
     }
 }
 

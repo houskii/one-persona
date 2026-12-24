@@ -5,11 +5,372 @@
   "type": "object",
   "properties": {
     "Conversation": {
+      "$ref": "#/$defs/__schema0"
+    },
+    "Message": {
+      "$ref": "#/$defs/__schema4"
+    },
+    "ContextItem": {
+      "$ref": "#/$defs/__schema7"
+    },
+    "ContextEvent": {
+      "$ref": "#/$defs/__schema9"
+    },
+    "ActorRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "alias": {
+          "type": "string"
+        },
+        "avatar_ref": {
+          "type": "string"
+        },
+        "is_bot": {
+          "type": "boolean"
+        },
+        "ext": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "AttachmentRef": {
+      "$ref": "#/$defs/__schema6"
+    },
+    "PageOfConversation": {
+      "$ref": "#/$defs/__schema10"
+    },
+    "PageOfMessage": {
+      "$ref": "#/$defs/__schema12"
+    },
+    "PageOfContextItem": {
+      "$ref": "#/$defs/__schema13"
+    },
+    "ReadConversationsListRequest": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/__schema11"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "default": 50,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "ReadConversationsListResponse": {
+      "$ref": "#/$defs/__schema10"
+    },
+    "ReadMessagesListRequest": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "$ref": "#/$defs/__schema14"
+        },
+        "before_cursor": {
+          "$ref": "#/$defs/__schema15"
+        },
+        "after_cursor": {
+          "$ref": "#/$defs/__schema16"
+        },
+        "limit": {
+          "$ref": "#/$defs/__schema17"
+        }
+      },
+      "required": [
+        "conversation_id",
+        "limit"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "before_cursor": {
+                "type": "string"
+              },
+              "after_cursor": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "before_cursor",
+              "after_cursor"
+            ]
+          }
+        }
+      ]
+    },
+    "ReadMessagesListResponse": {
+      "$ref": "#/$defs/__schema12"
+    },
+    "ReadMessagesGetRequest": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "conversation_id",
+        "message_id"
+      ],
+      "additionalProperties": false
+    },
+    "ReadMessagesGetResponse": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/__schema4"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "ReadActorsSearchRequest": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "limit": {
+          "default": 20,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "query",
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "ReadActorsSearchResponse": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema5"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "ReadMediaFetchRequest": {
+      "type": "object",
+      "properties": {
+        "media_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "media_ref"
+      ],
+      "additionalProperties": false
+    },
+    "ReadMediaFetchResponse": {
+      "type": "object",
+      "properties": {
+        "mime_type": {
+          "$ref": "#/$defs/__schema18"
+        },
+        "data_base64": {
+          "$ref": "#/$defs/__schema19"
+        },
+        "local_path": {
+          "$ref": "#/$defs/__schema20"
+        },
+        "size_bytes": {
+          "$ref": "#/$defs/__schema21"
+        }
+      },
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "data_base64"
+              ]
+            },
+            {
+              "required": [
+                "local_path"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "ReadItemsQueryRequest": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "default": "",
+          "type": "string"
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema8"
+          }
+        },
+        "since_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/__schema11"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "default": 50,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        }
+      },
+      "required": [
+        "query",
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "ReadItemsQueryResponse": {
+      "$ref": "#/$defs/__schema13"
+    },
+    "ReadEventsPullRequest": {
+      "type": "object",
+      "properties": {
+        "after_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/__schema11"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "default": 100,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "ReadEventsPullResponse": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/__schema9"
+      }
+    }
+  },
+  "required": [
+    "Conversation",
+    "Message",
+    "ContextItem",
+    "ContextEvent",
+    "ActorRef",
+    "AttachmentRef",
+    "PageOfConversation",
+    "PageOfMessage",
+    "PageOfContextItem",
+    "ReadConversationsListRequest",
+    "ReadConversationsListResponse",
+    "ReadMessagesListRequest",
+    "ReadMessagesListResponse",
+    "ReadMessagesGetRequest",
+    "ReadMessagesGetResponse",
+    "ReadActorsSearchRequest",
+    "ReadActorsSearchResponse",
+    "ReadMediaFetchRequest",
+    "ReadMediaFetchResponse",
+    "ReadItemsQueryRequest",
+    "ReadItemsQueryResponse",
+    "ReadEventsPullRequest",
+    "ReadEventsPullResponse"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "__schema0": {
       "type": "object",
       "properties": {
         "urn": {
-          "type": "string",
-          "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+          "$ref": "#/$defs/__schema1"
         },
         "source_id": {
           "type": "string",
@@ -23,14 +384,7 @@
           "type": "string"
         },
         "kind": {
-          "type": "string",
-          "enum": [
-            "dm",
-            "group",
-            "channel",
-            "bot",
-            "thread"
-          ]
+          "$ref": "#/$defs/__schema2"
         },
         "updated_at_ms": {
           "type": "integer",
@@ -77,17 +431,7 @@
           "additionalProperties": false
         },
         "ext": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "type": "object",
-            "propertyNames": {
-              "type": "string"
-            },
-            "additionalProperties": {}
-          }
+          "$ref": "#/$defs/__schema3"
         }
       },
       "required": [
@@ -104,16 +448,41 @@
       ],
       "additionalProperties": false
     },
-    "Message": {
+    "__schema1": {
+      "type": "string",
+      "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+    },
+    "__schema2": {
+      "type": "string",
+      "enum": [
+        "dm",
+        "group",
+        "channel",
+        "bot",
+        "thread"
+      ]
+    },
+    "__schema3": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "propertyNames": {
+          "type": "string"
+        },
+        "additionalProperties": {}
+      }
+    },
+    "__schema4": {
       "type": "object",
       "properties": {
         "urn": {
-          "type": "string",
-          "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+          "$ref": "#/$defs/__schema1"
         },
         "conversation_urn": {
-          "type": "string",
-          "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+          "$ref": "#/$defs/__schema1"
         },
         "source_id": {
           "type": "string",
@@ -124,43 +493,7 @@
           "minLength": 1
         },
         "sender": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string",
-              "minLength": 1
-            },
-            "name": {
-              "type": "string"
-            },
-            "alias": {
-              "type": "string"
-            },
-            "avatar_ref": {
-              "type": "string"
-            },
-            "is_bot": {
-              "type": "boolean"
-            },
-            "ext": {
-              "type": "object",
-              "propertyNames": {
-                "type": "string"
-              },
-              "additionalProperties": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {}
-              }
-            }
-          },
-          "required": [
-            "id",
-            "name"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/__schema5"
         },
         "is_mine": {
           "type": "boolean"
@@ -190,8 +523,7 @@
         "reply_to_urn": {
           "anyOf": [
             {
-              "type": "string",
-              "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+              "$ref": "#/$defs/__schema1"
             },
             {
               "type": "null"
@@ -201,8 +533,7 @@
         "thread_urn": {
           "anyOf": [
             {
-              "type": "string",
-              "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+              "$ref": "#/$defs/__schema1"
             },
             {
               "type": "null"
@@ -212,54 +543,7 @@
         "attachments": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "image",
-                  "file",
-                  "audio",
-                  "video",
-                  "sticker",
-                  "other"
-                ]
-              },
-              "name": {
-                "type": "string"
-              },
-              "mime_type": {
-                "type": "string"
-              },
-              "size_bytes": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "width": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "height": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "fetchable": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "id",
-              "kind",
-              "fetchable"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/__schema6"
           }
         },
         "status": {
@@ -272,17 +556,7 @@
           ]
         },
         "ext": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "type": "object",
-            "propertyNames": {
-              "type": "string"
-            },
-            "additionalProperties": {}
-          }
+          "$ref": "#/$defs/__schema3"
         }
       },
       "required": [
@@ -299,28 +573,101 @@
       ],
       "additionalProperties": false
     },
-    "ContextItem": {
+    "__schema5": {
       "type": "object",
       "properties": {
-        "urn": {
+        "id": {
           "type": "string",
-          "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+          "minLength": 1
         },
-        "source_id": {
+        "name": {
+          "type": "string"
+        },
+        "alias": {
+          "type": "string"
+        },
+        "avatar_ref": {
+          "type": "string"
+        },
+        "is_bot": {
+          "type": "boolean"
+        },
+        "ext": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "__schema6": {
+      "type": "object",
+      "properties": {
+        "id": {
           "type": "string",
           "minLength": 1
         },
         "kind": {
           "type": "string",
           "enum": [
-            "message",
-            "conversation",
-            "document",
-            "event",
-            "issue",
-            "memory",
+            "image",
+            "file",
+            "audio",
+            "video",
+            "sticker",
             "other"
           ]
+        },
+        "urn": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "fetchable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "fetchable"
+      ],
+      "additionalProperties": false
+    },
+    "__schema7": {
+      "type": "object",
+      "properties": {
+        "urn": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "$ref": "#/$defs/__schema8"
         },
         "title": {
           "type": "string"
@@ -336,50 +683,13 @@
         "actors": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "name": {
-                "type": "string"
-              },
-              "alias": {
-                "type": "string"
-              },
-              "avatar_ref": {
-                "type": "string"
-              },
-              "is_bot": {
-                "type": "boolean"
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "id",
-              "name"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/__schema5"
           }
         },
         "parent_urn": {
           "anyOf": [
             {
-              "type": "string",
-              "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
+              "$ref": "#/$defs/__schema1"
             },
             {
               "type": "null"
@@ -393,17 +703,7 @@
           }
         },
         "ext": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "type": "object",
-            "propertyNames": {
-              "type": "string"
-            },
-            "additionalProperties": {}
-          }
+          "$ref": "#/$defs/__schema3"
         }
       },
       "required": [
@@ -416,7 +716,19 @@
       ],
       "additionalProperties": false
     },
-    "ContextEvent": {
+    "__schema8": {
+      "type": "string",
+      "enum": [
+        "message",
+        "conversation",
+        "document",
+        "event",
+        "issue",
+        "memory",
+        "other"
+      ]
+    },
+    "__schema9": {
       "type": "object",
       "properties": {
         "seq": {
@@ -471,210 +783,19 @@
       ],
       "additionalProperties": false
     },
-    "ActorRef": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "name": {
-          "type": "string"
-        },
-        "alias": {
-          "type": "string"
-        },
-        "avatar_ref": {
-          "type": "string"
-        },
-        "is_bot": {
-          "type": "boolean"
-        },
-        "ext": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "type": "object",
-            "propertyNames": {
-              "type": "string"
-            },
-            "additionalProperties": {}
-          }
-        }
-      },
-      "required": [
-        "id",
-        "name"
-      ],
-      "additionalProperties": false
-    },
-    "AttachmentRef": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "kind": {
-          "type": "string",
-          "enum": [
-            "image",
-            "file",
-            "audio",
-            "video",
-            "sticker",
-            "other"
-          ]
-        },
-        "urn": {
-          "type": "string",
-          "minLength": 1
-        },
-        "name": {
-          "type": "string"
-        },
-        "mime_type": {
-          "type": "string"
-        },
-        "size_bytes": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "width": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "height": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "fetchable": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id",
-        "kind",
-        "fetchable"
-      ],
-      "additionalProperties": false
-    },
-    "PageOfConversation": {
+    "__schema10": {
       "type": "object",
       "properties": {
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "source_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "native_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "title": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "dm",
-                  "group",
-                  "channel",
-                  "bot",
-                  "thread"
-                ]
-              },
-              "updated_at_ms": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "unread_count": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "muted": {
-                "type": "boolean"
-              },
-              "pinned": {
-                "type": "boolean"
-              },
-              "last_message_preview": {
-                "type": "string"
-              },
-              "capabilities": {
-                "type": "object",
-                "properties": {
-                  "can_read": {
-                    "type": "boolean"
-                  },
-                  "can_write": {
-                    "type": "boolean"
-                  },
-                  "write_mode": {
-                    "type": "string",
-                    "enum": [
-                      "none",
-                      "confirm",
-                      "whitelist"
-                    ]
-                  }
-                },
-                "required": [
-                  "can_read",
-                  "can_write",
-                  "write_mode"
-                ],
-                "additionalProperties": false
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "urn",
-              "source_id",
-              "native_id",
-              "title",
-              "kind",
-              "updated_at_ms",
-              "unread_count",
-              "muted",
-              "pinned",
-              "capabilities"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/__schema0"
           }
         },
         "next_cursor": {
           "anyOf": [
             {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/$defs/__schema11"
             },
             {
               "type": "null"
@@ -692,212 +813,23 @@
       ],
       "additionalProperties": false
     },
-    "PageOfMessage": {
+    "__schema11": {
+      "type": "string",
+      "minLength": 1
+    },
+    "__schema12": {
       "type": "object",
       "properties": {
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "conversation_urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "source_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "native_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "sender": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "alias": {
-                    "type": "string"
-                  },
-                  "avatar_ref": {
-                    "type": "string"
-                  },
-                  "is_bot": {
-                    "type": "boolean"
-                  },
-                  "ext": {
-                    "type": "object",
-                    "propertyNames": {
-                      "type": "string"
-                    },
-                    "additionalProperties": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {}
-                    }
-                  }
-                },
-                "required": [
-                  "id",
-                  "name"
-                ],
-                "additionalProperties": false
-              },
-              "is_mine": {
-                "type": "boolean"
-              },
-              "timestamp_ms": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "content_type": {
-                "type": "string",
-                "enum": [
-                  "text",
-                  "rich_text",
-                  "image",
-                  "file",
-                  "audio",
-                  "video",
-                  "card",
-                  "system",
-                  "other"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "reply_to_urn": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "thread_urn": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "attachments": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "image",
-                        "file",
-                        "audio",
-                        "video",
-                        "sticker",
-                        "other"
-                      ]
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "mime_type": {
-                      "type": "string"
-                    },
-                    "size_bytes": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "width": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "height": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "fetchable": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "kind",
-                    "fetchable"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "status": {
-                "type": "string",
-                "enum": [
-                  "normal",
-                  "edited",
-                  "recalled",
-                  "deleted"
-                ]
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "urn",
-              "conversation_urn",
-              "source_id",
-              "native_id",
-              "sender",
-              "is_mine",
-              "timestamp_ms",
-              "content_type",
-              "text",
-              "status"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/__schema4"
           }
         },
         "next_cursor": {
           "anyOf": [
             {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/$defs/__schema11"
             },
             {
               "type": "null"
@@ -915,134 +847,19 @@
       ],
       "additionalProperties": false
     },
-    "PageOfContextItem": {
+    "__schema13": {
       "type": "object",
       "properties": {
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "source_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "message",
-                  "conversation",
-                  "document",
-                  "event",
-                  "issue",
-                  "memory",
-                  "other"
-                ]
-              },
-              "title": {
-                "type": "string"
-              },
-              "text": {
-                "type": "string"
-              },
-              "timestamp_ms": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "actors": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "alias": {
-                      "type": "string"
-                    },
-                    "avatar_ref": {
-                      "type": "string"
-                    },
-                    "is_bot": {
-                      "type": "boolean"
-                    },
-                    "ext": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {}
-                      }
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "name"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "parent_urn": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "tags": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "urn",
-              "source_id",
-              "kind",
-              "text",
-              "timestamp_ms",
-              "actors"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/__schema7"
           }
         },
         "next_cursor": {
           "anyOf": [
             {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/$defs/__schema11"
             },
             {
               "type": "null"
@@ -1060,1106 +877,50 @@
       ],
       "additionalProperties": false
     },
-    "ReadConversationsListRequest": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string",
-          "enum": [
-            "dm",
-            "group",
-            "channel",
-            "bot",
-            "thread"
-          ]
-        },
-        "cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "limit": {
-          "default": 50,
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 500
-        }
-      },
-      "required": [
-        "limit"
-      ],
-      "additionalProperties": false
+    "__schema14": {
+      "type": "string",
+      "minLength": 1
     },
-    "ReadConversationsListResponse": {
-      "type": "object",
-      "properties": {
-        "items": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "source_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "native_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "title": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "dm",
-                  "group",
-                  "channel",
-                  "bot",
-                  "thread"
-                ]
-              },
-              "updated_at_ms": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "unread_count": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "muted": {
-                "type": "boolean"
-              },
-              "pinned": {
-                "type": "boolean"
-              },
-              "last_message_preview": {
-                "type": "string"
-              },
-              "capabilities": {
-                "type": "object",
-                "properties": {
-                  "can_read": {
-                    "type": "boolean"
-                  },
-                  "can_write": {
-                    "type": "boolean"
-                  },
-                  "write_mode": {
-                    "type": "string",
-                    "enum": [
-                      "none",
-                      "confirm",
-                      "whitelist"
-                    ]
-                  }
-                },
-                "required": [
-                  "can_read",
-                  "can_write",
-                  "write_mode"
-                ],
-                "additionalProperties": false
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "urn",
-              "source_id",
-              "native_id",
-              "title",
-              "kind",
-              "updated_at_ms",
-              "unread_count",
-              "muted",
-              "pinned",
-              "capabilities"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "next_cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "has_more": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "items",
-        "next_cursor",
-        "has_more"
-      ],
-      "additionalProperties": false
-    },
-    "ReadMessagesListRequest": {
-      "type": "object",
-      "properties": {
-        "conversation_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "before_cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "after_cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "limit": {
-          "default": 50,
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 500
-        }
-      },
-      "required": [
-        "conversation_id",
-        "limit"
-      ],
-      "additionalProperties": false,
-      "allOf": [
+    "__schema15": {
+      "anyOf": [
         {
-          "not": {
-            "properties": {
-              "before_cursor": {
-                "type": "string"
-              },
-              "after_cursor": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "before_cursor",
-              "after_cursor"
-            ]
-          }
+          "$ref": "#/$defs/__schema11"
+        },
+        {
+          "type": "null"
         }
       ]
     },
-    "ReadMessagesListResponse": {
-      "type": "object",
-      "properties": {
-        "items": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "conversation_urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "source_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "native_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "sender": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "alias": {
-                    "type": "string"
-                  },
-                  "avatar_ref": {
-                    "type": "string"
-                  },
-                  "is_bot": {
-                    "type": "boolean"
-                  },
-                  "ext": {
-                    "type": "object",
-                    "propertyNames": {
-                      "type": "string"
-                    },
-                    "additionalProperties": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {}
-                    }
-                  }
-                },
-                "required": [
-                  "id",
-                  "name"
-                ],
-                "additionalProperties": false
-              },
-              "is_mine": {
-                "type": "boolean"
-              },
-              "timestamp_ms": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "content_type": {
-                "type": "string",
-                "enum": [
-                  "text",
-                  "rich_text",
-                  "image",
-                  "file",
-                  "audio",
-                  "video",
-                  "card",
-                  "system",
-                  "other"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "reply_to_urn": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "thread_urn": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "attachments": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "image",
-                        "file",
-                        "audio",
-                        "video",
-                        "sticker",
-                        "other"
-                      ]
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "mime_type": {
-                      "type": "string"
-                    },
-                    "size_bytes": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "width": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "height": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "fetchable": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "kind",
-                    "fetchable"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "status": {
-                "type": "string",
-                "enum": [
-                  "normal",
-                  "edited",
-                  "recalled",
-                  "deleted"
-                ]
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "urn",
-              "conversation_urn",
-              "source_id",
-              "native_id",
-              "sender",
-              "is_mine",
-              "timestamp_ms",
-              "content_type",
-              "text",
-              "status"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "next_cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "has_more": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "items",
-        "next_cursor",
-        "has_more"
-      ],
-      "additionalProperties": false
-    },
-    "ReadMessagesGetRequest": {
-      "type": "object",
-      "properties": {
-        "conversation_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "message_id": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "conversation_id",
-        "message_id"
-      ],
-      "additionalProperties": false
-    },
-    "ReadMessagesGetResponse": {
-      "type": "object",
-      "properties": {
-        "message": {
-          "type": "object",
-          "properties": {
-            "urn": {
-              "type": "string",
-              "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-            },
-            "conversation_urn": {
-              "type": "string",
-              "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-            },
-            "source_id": {
-              "type": "string",
-              "minLength": 1
-            },
-            "native_id": {
-              "type": "string",
-              "minLength": 1
-            },
-            "sender": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "name": {
-                  "type": "string"
-                },
-                "alias": {
-                  "type": "string"
-                },
-                "avatar_ref": {
-                  "type": "string"
-                },
-                "is_bot": {
-                  "type": "boolean"
-                },
-                "ext": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {
-                    "type": "object",
-                    "propertyNames": {
-                      "type": "string"
-                    },
-                    "additionalProperties": {}
-                  }
-                }
-              },
-              "required": [
-                "id",
-                "name"
-              ],
-              "additionalProperties": false
-            },
-            "is_mine": {
-              "type": "boolean"
-            },
-            "timestamp_ms": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 9007199254740991
-            },
-            "content_type": {
-              "type": "string",
-              "enum": [
-                "text",
-                "rich_text",
-                "image",
-                "file",
-                "audio",
-                "video",
-                "card",
-                "system",
-                "other"
-              ]
-            },
-            "text": {
-              "type": "string"
-            },
-            "reply_to_urn": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "thread_urn": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "attachments": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "image",
-                      "file",
-                      "audio",
-                      "video",
-                      "sticker",
-                      "other"
-                    ]
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime_type": {
-                    "type": "string"
-                  },
-                  "size_bytes": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "width": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "height": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "fetchable": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "id",
-                  "kind",
-                  "fetchable"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "status": {
-              "type": "string",
-              "enum": [
-                "normal",
-                "edited",
-                "recalled",
-                "deleted"
-              ]
-            },
-            "ext": {
-              "type": "object",
-              "propertyNames": {
-                "type": "string"
-              },
-              "additionalProperties": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {}
-              }
-            }
-          },
-          "required": [
-            "urn",
-            "conversation_urn",
-            "source_id",
-            "native_id",
-            "sender",
-            "is_mine",
-            "timestamp_ms",
-            "content_type",
-            "text",
-            "status"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "required": [
-        "message"
-      ],
-      "additionalProperties": false
-    },
-    "ReadActorsSearchRequest": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string"
-        },
-        "limit": {
-          "default": 20,
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 100
-        }
-      },
-      "required": [
-        "query",
-        "limit"
-      ],
-      "additionalProperties": false
-    },
-    "ReadActorsSearchResponse": {
-      "type": "object",
-      "properties": {
-        "items": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "name": {
-                "type": "string"
-              },
-              "alias": {
-                "type": "string"
-              },
-              "avatar_ref": {
-                "type": "string"
-              },
-              "is_bot": {
-                "type": "boolean"
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "id",
-              "name"
-            ],
-            "additionalProperties": false
-          }
-        }
-      },
-      "required": [
-        "items"
-      ],
-      "additionalProperties": false
-    },
-    "ReadMediaFetchRequest": {
-      "type": "object",
-      "properties": {
-        "media_ref": {
-          "type": "string",
-          "minLength": 1
-        },
-        "max_bytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991
-        }
-      },
-      "required": [
-        "media_ref"
-      ],
-      "additionalProperties": false
-    },
-    "ReadMediaFetchResponse": {
-      "type": "object",
-      "properties": {
-        "mime_type": {
-          "type": "string",
-          "minLength": 1
-        },
-        "data_base64": {
-          "type": "string"
-        },
-        "local_path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "mime_type"
-      ],
-      "additionalProperties": false,
-      "allOf": [
+    "__schema16": {
+      "anyOf": [
         {
-          "anyOf": [
-            {
-              "required": [
-                "data_base64"
-              ]
-            },
-            {
-              "required": [
-                "local_path"
-              ]
-            }
-          ]
+          "$ref": "#/$defs/__schema11"
+        },
+        {
+          "type": "null"
         }
       ]
     },
-    "ReadItemsQueryRequest": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "default": "",
-          "type": "string"
-        },
-        "kinds": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "message",
-              "conversation",
-              "document",
-              "event",
-              "issue",
-              "memory",
-              "other"
-            ]
-          }
-        },
-        "since_ms": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "limit": {
-          "default": 50,
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 500
-        }
-      },
-      "required": [
-        "query",
-        "limit"
-      ],
-      "additionalProperties": false
+    "__schema17": {
+      "default": 50,
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500
     },
-    "ReadItemsQueryResponse": {
-      "type": "object",
-      "properties": {
-        "items": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "urn": {
-                "type": "string",
-                "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-              },
-              "source_id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "message",
-                  "conversation",
-                  "document",
-                  "event",
-                  "issue",
-                  "memory",
-                  "other"
-                ]
-              },
-              "title": {
-                "type": "string"
-              },
-              "text": {
-                "type": "string"
-              },
-              "timestamp_ms": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "actors": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "alias": {
-                      "type": "string"
-                    },
-                    "avatar_ref": {
-                      "type": "string"
-                    },
-                    "is_bot": {
-                      "type": "boolean"
-                    },
-                    "ext": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {}
-                      }
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "name"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "parent_urn": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^op:\\/\\/(?<source_id>[a-z0-9][a-z0-9._-]{0,63})\\/(?<entity>[a-z][a-z0-9_]{0,31})\\/(?<native_id>[^\\s/%?#]+)$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "tags": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "ext": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {}
-                }
-              }
-            },
-            "required": [
-              "urn",
-              "source_id",
-              "kind",
-              "text",
-              "timestamp_ms",
-              "actors"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "next_cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "has_more": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "items",
-        "next_cursor",
-        "has_more"
-      ],
-      "additionalProperties": false
+    "__schema18": {
+      "type": "string",
+      "minLength": 1
     },
-    "ReadEventsPullRequest": {
-      "type": "object",
-      "properties": {
-        "after_cursor": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "limit": {
-          "default": 100,
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1000
-        }
-      },
-      "required": [
-        "limit"
-      ],
-      "additionalProperties": false
+    "__schema19": {
+      "type": "string"
     },
-    "ReadEventsPullResponse": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "event_id": {
-            "type": "string",
-            "minLength": 1
-          },
-          "source_id": {
-            "type": "string",
-            "minLength": 1
-          },
-          "driver_id": {
-            "type": "string",
-            "minLength": 1
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "message.created",
-              "message.updated",
-              "conversation.updated",
-              "item.upserted",
-              "driver.health",
-              "action.state_changed"
-            ]
-          },
-          "timestamp_ms": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "payload": {
-            "type": "object",
-            "propertyNames": {
-              "type": "string"
-            },
-            "additionalProperties": {}
-          }
-        },
-        "required": [
-          "seq",
-          "event_id",
-          "source_id",
-          "driver_id",
-          "type",
-          "timestamp_ms",
-          "payload"
-        ],
-        "additionalProperties": false
-      }
+    "__schema20": {
+      "type": "string"
+    },
+    "__schema21": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
     }
-  },
-  "required": [
-    "Conversation",
-    "Message",
-    "ContextItem",
-    "ContextEvent",
-    "ActorRef",
-    "AttachmentRef",
-    "PageOfConversation",
-    "PageOfMessage",
-    "PageOfContextItem",
-    "ReadConversationsListRequest",
-    "ReadConversationsListResponse",
-    "ReadMessagesListRequest",
-    "ReadMessagesListResponse",
-    "ReadMessagesGetRequest",
-    "ReadMessagesGetResponse",
-    "ReadActorsSearchRequest",
-    "ReadActorsSearchResponse",
-    "ReadMediaFetchRequest",
-    "ReadMediaFetchResponse",
-    "ReadItemsQueryRequest",
-    "ReadItemsQueryResponse",
-    "ReadEventsPullRequest",
-    "ReadEventsPullResponse"
-  ],
-  "additionalProperties": false
+  }
 }

@@ -557,6 +557,8 @@ pub struct ReadMediaFetchResponse {
     pub data_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 impl ReadMediaFetchResponse {
@@ -842,6 +844,7 @@ mod tests {
             mime_type: "image/png".into(),
             data_base64: None,
             local_path: None,
+            size_bytes: Some(123),
         };
         assert!(resp.validate().is_err());
         resp.local_path = Some("/tmp/x".into());

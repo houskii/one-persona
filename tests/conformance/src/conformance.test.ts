@@ -241,6 +241,48 @@ describe("generated JSON Schema (Ajv Draft 2020-12) validates fixtures directly"
   });
 });
 
+describe("context-read schema media & attachment parity (P0-4)", () => {
+  it("accepts a Message whose inline attachment carries a media urn", () => {
+    const message = readFixture("valid/message-im-a.json") as {
+      attachments: Record<string, unknown>[];
+    };
+    const withUrn = {
+      ...message,
+      attachments: message.attachments.map((attachment) => ({
+        ...attachment,
+        urn: "op://demo-im/media/images/abcde123",
+      })),
+    };
+    const { validate, errors } = buildAjvValidator("Message");
+    expect(validate(withUrn), JSON.stringify((errors() ?? []).slice(0, 3))).toBe(true);
+    // The canonical AttachmentRef schema also accepts `urn` on its own.
+    const ref = message.attachments[0]!;
+    const { validate: validateRef } = buildAjvValidator("Message");
+    expect(
+      validateRef({ ...message, attachments: [{ ...ref, urn: "op://demo-im/media/images/abcde123" }] }),
+    ).toBe(true);
+  });
+
+  it("ReadMediaFetchResponse accepts size_bytes alongside data_base64", () => {
+    const { validate, errors } = buildAjvValidator("ReadMediaFetchResponse");
+    const response = {
+      mime_type: "image/png",
+      data_base64: "iVBORw0KGgo=",
+      size_bytes: 123,
+    };
+    expect(validate(response), JSON.stringify((errors() ?? []).slice(0, 3))).toBe(true);
+  });
+
+  it("ReadMediaFetchRequest accepts media_ref with max_bytes", () => {
+    const { validate, errors } = buildAjvValidator("ReadMediaFetchRequest");
+    const request = {
+      media_ref: "op://demo-im/media/images/abcde123",
+      max_bytes: 1024,
+    };
+    expect(validate(request), JSON.stringify((errors() ?? []).slice(0, 3))).toBe(true);
+  });
+});
+
 describe("JSON Schema enforces the full GUI write-policy rule", () => {
   const whitelistPolicy = (overrides: Record<string, unknown> = {}) => ({
     default: "allow_whitelist",

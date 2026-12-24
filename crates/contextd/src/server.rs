@@ -610,15 +610,26 @@ async fn read_media_fetch(
     state: &Arc<ContextdState>,
     params: Value,
 ) -> Result<Value, RequestError> {
-    let request: ReadMediaFetchRequest = serde_json::from_value(params.clone())
+    // P0-4: `source_id` is a contextd routing hint, not a wire field of
+    // `ReadMediaFetchRequest`; strip it before deserializing/validating and
+    // forward only the validated request (same pattern as
+    // `read_conversations_list`).
+    let source_id = params.get("source_id").and_then(|v| v.as_str()).map(String::from);
+    let request_value = {
+        let mut obj = params.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.remove("source_id");
+        }
+        obj
+    };
+    let request: ReadMediaFetchRequest = serde_json::from_value(request_value.clone())
         .map_err(|e| RequestError::invalid_params(e.to_string()))?;
     request.validate().map_err(RequestError::invalid_params)?;
-    let source_id = params.get("source_id").and_then(|v| v.as_str()).map(String::from);
     let plugin_ids = target_read_plugins(state, source_id.as_deref()).await?;
     let host = state.host.read().await;
     for id in plugin_ids {
         let Some(instance) = host.get(&id) else { continue };
-        if let Ok(result) = instance.call("read.media.fetch", params.clone()).await {
+        if let Ok(result) = instance.call("read.media.fetch", request_value.clone()).await {
             return Ok(result);
         }
     }

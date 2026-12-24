@@ -1471,6 +1471,12 @@ impl LarkDriver {
     /// `read.media.fetch` — serve cached images/stickers or an emoji sprite
     /// crop for the active account. Returns a `ReadMediaFetchResponse`
     /// (`mime_type`, `size_bytes`, `data_base64`).
+    ///
+    /// P0-2: the inline payload is capped at [`crate::media::INLINE_IMAGE_LIMIT`]
+    /// (2,500,000 bytes) — base64 + JSON-RPC envelope stays well under
+    /// `op-contextd`'s 4 MiB NDJSON frame limit. An optional `max_bytes` is
+    /// clamped to that ceiling; oversized full-resolution variants fall back
+    /// to a smaller variant or fail with a clean `TooLarge` JSON-RPC error.
     pub fn fetch_media(&self, params: &Value) -> Result<Value, DriverError> {
         let media_urn = params
             .get("media_urn")
@@ -1482,17 +1488,17 @@ impl LarkDriver {
         let max_bytes = params
             .get("max_bytes")
             .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).max(1));
+            .map(|n| (n as usize).max(1).min(crate::media::INLINE_IMAGE_LIMIT));
         let target = crate::media::parse_media_urn(media_urn)
             .ok_or_else(|| DriverError::InvalidParams(format!("unsupported media_urn: {media_urn}")))?;
         let resolved = match target {
             crate::media::MediaTarget::Images(key) => {
                 let roots = self.media_roots();
-                roots.resolve(&key, false, &[], false)
+                roots.resolve(&key, false, &[], false, max_bytes)
             }
             crate::media::MediaTarget::Stickers(key) => {
                 let roots = self.media_roots();
-                roots.resolve(&key, true, &[], false)
+                roots.resolve(&key, true, &[], false, max_bytes)
             }
             crate::media::MediaTarget::Emoji(key) => {
                 let assets = self
@@ -1514,6 +1520,9 @@ impl LarkDriver {
                 return Err(code);
             }
         };
+        // The resolver already enforces `max_bytes` and INLINE_IMAGE_LIMIT; the
+        // emoji crop is small, but a caller-supplied `max_bytes` must still be
+        // honored as a hard upper bound.
         if let Some(limit) = max_bytes {
             if resolved.data.len() > limit {
                 return Err(DriverError::InvalidParams("media exceeds max_bytes".into()));
@@ -1523,12 +1532,10 @@ impl LarkDriver {
             mime_type: resolved.mime_type.clone(),
             data_base64: Some(resolved.data_base64()),
             local_path: None,
+            size_bytes: Some(resolved.size_bytes() as u64),
         };
         let mut value = serde_json::to_value(&response)
             .map_err(|e| DriverError::InvalidParams(format!("serialize media response: {e}")))?;
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("size_bytes".into(), json!(resolved.size_bytes()));
-        }
         Ok(value)
     }
 
@@ -1636,7 +1643,7 @@ impl LarkDriver {
     }
 }
 
-fn media_error_to_driver(err: crate::media::MediaError) -> DriverError {
+pub(crate) fn media_error_to_driver(err: crate::media::MediaError) -> DriverError {
     match err {
         crate::media::MediaError::InvalidKey => DriverError::InvalidParams("invalid media key".into()),
         crate::media::MediaError::PathRejected => DriverError::InvalidParams("media path rejected".into()),
@@ -2328,6 +2335,74 @@ mod tests {
             .fetch_media(&json!({"media_urn": "op://lark/conversation/c1"}))
             .unwrap_err();
         assert!(matches!(err, DriverError::InvalidParams(_)));
+    }
+
+    #[test]
+    fn media_fetch_rejects_symlinked_resources_dir_root() {
+        let fx = fixture_account("media-symlink-root");
+        let real = fx.account_dir.join("real-resources");
+        let real_images = real.join("images");
+        std::fs::create_dir_all(&real_images).unwrap();
+        std::fs::write(real_images.join("RootKey123.png"), b"\x89PNG\r\n\x1a\nREAL").unwrap();
+        #[cfg(unix)]
+        {
+            let linked = fx.account_dir.join("resources-link");
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            let cfg = DriverConfig {
+                source_dir: Some(fx.account_dir.display().to_string()),
+                keys_path: Some(fx.keys_path.display().to_string()),
+                poll_interval_ms: Some(50),
+                my_user_id: Some("u-me".into()),
+                resources_dir: Some(linked.display().to_string()),
+                emoji_assets_dir: None,
+            };
+            let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+            let err = driver
+                .fetch_media(&json!({"media_urn": "op://lark/media/images/RootKey123"}))
+                .unwrap_err();
+            assert!(
+                matches!(err, DriverError::InvalidParams(_)),
+                "symlinked resources_dir root must be rejected: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_fetch_oversized_full_variant_falls_back_to_thumb_under_frame_limit() {
+        let fx = fixture_account("media-fallback");
+        let resources = fx.account_dir.join("resources");
+        let images = resources.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(3_500_000, 0x41);
+        std::fs::write(images.join("BigKey456.png"), &big).unwrap();
+        std::fs::write(images.join("BigKey456_THUMB.png"), b"\x89PNG\r\n\x1a\nTHUMB").unwrap();
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: Some(resources.display().to_string()),
+            emoji_assets_dir: None,
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let resp = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/images/BigKey456"}))
+            .unwrap();
+        // The response is the smaller _THUMB variant and the serialized JSON-RPC
+        // response frame stays strictly under 4 MiB.
+        let parsed: protocol_wire::ReadMediaFetchResponse = serde_json::from_value(resp.clone()).unwrap();
+        assert_eq!(parsed.mime_type, "image/png");
+        assert_eq!(parsed.size_bytes, Some(13), "must fall back to the smaller _THUMB variant");
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "result": resp}).to_string();
+        assert!(frame.len() < 4 * 1024 * 1024, "frame must stay under 4 MiB: {}", frame.len());
+
+        // With the smaller variant removed, all candidates are oversized -> clean TooLarge error.
+        std::fs::remove_file(images.join("BigKey456_THUMB.png")).unwrap();
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/images/BigKey456"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::InvalidParams(_)), "all-oversized must be TooLarge: {err:?}");
     }
 
     #[test]

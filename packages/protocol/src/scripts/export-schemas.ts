@@ -106,7 +106,14 @@ const contextReadSchema = z.toJSONSchema(
     ReadEventsPullRequest: ReadEventsPullRequestSchema,
     ReadEventsPullResponse: ReadEventsPullResponseSchema,
   }),
-  { target: "draft-2020-12", unrepresentable: "any" },
+  // P0-4: reuse a single `$defs` entry for `AttachmentRef` (and any other
+  // schema reused across properties) so every occurrence — including the
+  // INLINE `Message.attachments` items inside `Message`, `PageOfMessage`,
+  // `ReadMessagesGetResponse` and `ReadMessagesListResponse` — references the
+  // same definition and therefore accepts `urn` (and the other fields). Without
+  // `reused: "ref"` zod inlines the earlier-seen copy, which can drift from the
+  // canonical `AttachmentRef` property.
+  { target: "draft-2020-12", unrepresentable: "any", reused: "ref" },
 );
 
 const writePermissionSchema = z.toJSONSchema(
