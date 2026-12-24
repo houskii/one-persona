@@ -1823,6 +1823,13 @@ async (request, attachmentHandler) => {
       }
     }
     function done(result) {
+      // Once a write (`send`/`reply`/`react`) has been dispatched and returned
+      // `unconfirmed`, preserve that ambiguous status instead of clobbering it
+      // with a post-write account-read error (`-32004` / `-32001`). Pre-write
+      // `verifyScope()` guards are still enforced before every dispatch.
+      if ((sending || request.method === "react") && result?.status === "unconfirmed") {
+        return pack({ok: true, result});
+      }
       verifyScope();
       return pack({ok: true, result});
     }

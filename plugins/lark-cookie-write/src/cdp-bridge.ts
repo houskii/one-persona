@@ -728,8 +728,11 @@ export class CdpBrowserBridge {
     }
     const timeoutMs = this.timeoutMs;
     return this.mutex.run(async () => {
+      this.throwIfShuttingDown();
       const socket = await this.ensureSocket();
+      this.throwIfShuttingDown();
       const pageUrl = await this.currentPageUrl(socket);
+      this.throwIfShuttingDown();
       if (!isMessengerPage(pageUrl, messenger.toString())) {
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.authRequired,
@@ -738,6 +741,7 @@ export class CdpBrowserBridge {
         );
       }
       const account = await this.evaluateBridge(socket, { method: "account" }, timeoutMs);
+      this.throwIfShuttingDown();
       if (!account.ok) {
         throw new PluginRpcError(
           JSON_RPC_ERROR_CODES.plugin.authRequired,
@@ -754,6 +758,7 @@ export class CdpBrowserBridge {
           { code: "target_mismatch", reasoning: "scope_mismatch" },
         );
       }
+      this.throwIfShuttingDown();
       const payload = this.toBridgeRequest(request, scope ?? undefined);
       let response: BridgeEvalResponse;
       try {
@@ -869,25 +874,23 @@ export class CdpBrowserBridge {
   }
 
   private async ensureSocket(): Promise<CdpSocket> {
-    if (this.shuttingDown) {
-      throw new PluginRpcError(
-        JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
-        "browser bridge is shutting down",
-      );
-    }
+    this.throwIfShuttingDown();
     if (this.socket?.isOpen && this.socketUrl) return this.socket;
     this.invalidateSocket();
     await this.ensureBrowserEndpoint();
+    this.throwIfShuttingDown();
     const base = this.socketBase();
     let targets: CdpTarget[];
     try {
-      targets = await listTargets(base, this.timeoutMs);
+      targets = await listTargets(base, this.timeoutMs, this.shutdownController.signal);
     } catch {
+      this.throwIfShuttingDown();
       throw new PluginRpcError(
         JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
         "the browser CDP endpoint is unreachable",
       );
     }
+    this.throwIfShuttingDown();
     const target = pickPageTarget(targets);
     if (!target) {
       throw new PluginRpcError(
@@ -897,13 +900,24 @@ export class CdpBrowserBridge {
     }
     const wsUrl = wsUrlFor(base, target);
     const socket = new CdpSocket(wsUrl);
+    const onShutdownAbort = (): void => socket.close();
+    this.shutdownController.signal.addEventListener("abort", onShutdownAbort, { once: true });
     try {
+      this.throwIfShuttingDown();
       await socket.connect(Math.min(this.timeoutMs, 10_000));
     } catch {
+      socket.close();
+      this.throwIfShuttingDown();
       throw new PluginRpcError(
         JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
         "unable to connect to the browser CDP WebSocket",
       );
+    } finally {
+      this.shutdownController.signal.removeEventListener("abort", onShutdownAbort);
+    }
+    if (this.shuttingDown) {
+      socket.close();
+      this.throwIfShuttingDown();
     }
     this.socket = socket;
     this.socketUrl = wsUrl;

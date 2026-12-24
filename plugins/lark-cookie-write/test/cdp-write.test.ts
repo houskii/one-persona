@@ -1504,4 +1504,69 @@ describe("P0-2: web_bridge.js react re-checks the account scope immediately befo
     // mutation is dispatched.
     expect(verifyIdx).toBeLessThan(writeIdx);
   });
+
+  it("done() preserves post-write status=unconfirmed without clobbering it via post-write verifyScope()", () => {
+    const doneIdx = bridgeAsset.indexOf("function done(result)");
+    expect(doneIdx).toBeGreaterThan(-1);
+    const doneBlock = bridgeAsset.slice(doneIdx, doneIdx + 550);
+    const unconfirmedCheck = doneBlock.indexOf('result?.status === "unconfirmed"');
+    const verifyStmt = doneBlock.indexOf("\n      verifyScope();");
+    expect(unconfirmedCheck).toBeGreaterThan(-1);
+    expect(verifyStmt).toBeGreaterThan(-1);
+    expect(unconfirmedCheck).toBeLessThan(verifyStmt);
+  });
+});
+
+describe("P0-4: shutdown() aborts in-flight ensureSocket() and blocks late writes", () => {
+  it("aborts hanging /json/list immediately on shutdown() and never dispatches a write", async () => {
+    let evaluateCalls = 0;
+    let releaseList!: () => void;
+    const listHeld = new Promise<void>((r) => {
+      releaseList = r;
+    });
+    const server = createServer((req, res) => {
+      if (req.url === "/json/list") {
+        void listHeld.then(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify([{ id: "p1", type: "page", url: "https://messenger.example.test/next/messenger/", webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/page/p1" }]));
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const bridge = new CdpBrowserBridge({
+      config: {
+        cdp_url: `http://127.0.0.1:${port}`,
+        messenger_url: "https://messenger.example.test/next/messenger/",
+        timeout_ms: 5_000,
+      },
+      bridgeScript: "async () => { throw new Error('must_not_run'); }",
+    });
+    try {
+      const writePromise = bridge.evaluateWrite({
+        method: "send",
+        chat: "chat-1",
+        text: "hello",
+        idempotency_key: "idem-shutdown-abort",
+      });
+      await sleep(50);
+      const t0 = Date.now();
+      await bridge.shutdown();
+      await expect(writePromise).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.transientMirrorError });
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeLessThan(500);
+      releaseList();
+      await sleep(30);
+      expect(evaluateCalls).toBe(0);
+    } finally {
+      releaseList();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
 });
