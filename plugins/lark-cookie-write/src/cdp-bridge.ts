@@ -346,8 +346,16 @@ interface CdpTarget {
   webSocketDebuggerUrl?: string;
 }
 
-async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
+async function fetchJson(url: string, timeoutMs: number, externalSignal?: AbortSignal): Promise<unknown> {
   const controller = new AbortController();
+  const onExternalAbort = (): void => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     // P0-1: never follow HTTP 3xx redirects. The CDP endpoint is loopback;
@@ -364,11 +372,12 @@ async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
     return (await response.json()) as unknown;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 }
 
-async function listTargets(cdpBase: string, timeoutMs: number): Promise<CdpTarget[]> {
-  const payload = await fetchJson(`${cdpBase}/json/list`, timeoutMs);
+async function listTargets(cdpBase: string, timeoutMs: number, signal?: AbortSignal): Promise<CdpTarget[]> {
+  const payload = await fetchJson(`${cdpBase}/json/list`, timeoutMs, signal);
   if (!Array.isArray(payload)) return [];
   return payload.filter((entry): entry is CdpTarget => entry !== null && typeof entry === "object");
 }
@@ -577,6 +586,7 @@ export class CdpBrowserBridge {
   private spawned: SpawnedBrowser | null = null;
   private launching: Promise<void> | null = null;
   private shuttingDown = false;
+  private readonly shutdownController = new AbortController();
 
   constructor(options: CdpBridgeOptions = {}) {
     this.config = { ...(options.config ?? {}) };
@@ -901,15 +911,12 @@ export class CdpBrowserBridge {
   }
 
   /**
-   * Resolve the URL of the page the write will actually run on.
+   * Resolve the URL of the exact page attached to `socket`.
    *
    * P0-1: `location.href` is evaluated on the **attached socket** and is the
-   * primary source of truth. `/json/list` is only consulted when the page
-   * cannot report its own location (e.g. a detached target), and its result is
-   * never allowed to authorize a write on a different attached tab: when the
-   * socket reports an explicit URL that differs from the listed target we
-   * trust the socket (and if the socket reports nothing, the listed target is
-   * only used to report `login_required`, not to grant access).
+   * sole source of truth. Never fall back to `/json/list` (another tab's URL
+   * must never authorize a write on the attached socket); if `location.href`
+   * cannot be read, fail closed with `""` (`auth_required`).
    */
   private async currentPageUrl(socket: CdpSocket): Promise<string> {
     try {
@@ -918,21 +925,10 @@ export class CdpBrowserBridge {
         { expression: "location.href", returnByValue: true, awaitPromise: false },
         Math.min(this.timeoutMs, 5_000),
       );
-      const evaluated = extractEvaluateString(result);
-      if (evaluated) return evaluated;
+      return extractEvaluateString(result) ?? "";
     } catch {
-      /* fall through: the target cannot report its location */
+      return "";
     }
-    try {
-      const base = this.socketBase();
-      const targets = await listTargets(base, Math.min(this.timeoutMs, 5_000));
-      const target = pickPageTarget(targets);
-      const listed = target && typeof target.url === "string" ? target.url : "";
-      if (listed) return listed;
-    } catch {
-      /* no fallback URL available */
-    }
-    return "";
   }
 
   private socketBase(): string {
@@ -1079,9 +1075,10 @@ export class CdpBrowserBridge {
         );
       }
       try {
-        await listTargets(cdpBase, 1_000);
+        await listTargets(cdpBase, 1_000, this.shutdownController.signal);
         return;
       } catch {
+        this.throwIfShuttingDown();
         /* not ready yet */
       }
       await this.sleepUnlessShutdown(delay);
@@ -1094,10 +1091,12 @@ export class CdpBrowserBridge {
   }
 
   private async openMessengerTab(): Promise<void> {
+    this.throwIfShuttingDown();
     const messenger = this.messengerUrl;
     if (!messenger) return;
     const base = this.socketBase();
-    const targets = await listTargets(base, this.timeoutMs).catch(() => [] as CdpTarget[]);
+    const targets = await listTargets(base, this.timeoutMs, this.shutdownController.signal).catch(() => [] as CdpTarget[]);
+    this.throwIfShuttingDown();
     const page = pickPageTarget(targets);
     if (page && typeof page.url === "string" && isMessengerPage(page.url, messenger.toString())) {
       return;
@@ -1109,12 +1108,15 @@ export class CdpBrowserBridge {
       return; // No target yet; the browser will create one once navigated.
     }
     const nav = new CdpSocket(wsUrl);
+    const onShutdownAbort = (): void => nav.close();
+    this.shutdownController.signal.addEventListener("abort", onShutdownAbort, { once: true });
     try {
       await nav.connect(Math.min(this.timeoutMs, 10_000));
       await nav.send("Page.navigate", { url: messenger.toString() }, Math.min(this.timeoutMs, 15_000));
     } catch {
       /* best effort: the caller will evaluate against the current page */
     } finally {
+      this.shutdownController.signal.removeEventListener("abort", onShutdownAbort);
       nav.close();
     }
   }
@@ -1167,11 +1169,13 @@ export class CdpBrowserBridge {
    */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    this.shutdownController.abort();
     this.invalidateSocket();
-    // P0-4: if a launch is in flight, wait for it to settle (it observes
-    // `shuttingDown` and tears down its own process group) and then kill
-    // anything it still managed to spawn. This closes the launch/shutdown
-    // race so no browser process group can be orphaned.
+    // P0-4: abort any in-flight `/json/list` or `Page.navigate` immediately,
+    // start tearing down any already-spawned browser right away (do NOT block
+    // behind a hanging 1s probe), then also await `launching` and tear down
+    // again in case a spawn completed concurrently.
+    await this.teardownSpawned();
     const launching = this.launching;
     if (launching) {
       await launching.catch(() => undefined);

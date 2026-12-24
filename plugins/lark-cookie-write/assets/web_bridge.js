@@ -1438,10 +1438,12 @@ async (request, attachmentHandler) => {
           ...(confirmedThread ? {thread_id: confirmedThread} : {}),
         };
       }
+      return {...result, status: "unconfirmed", message_id: messageId};
     } catch {
-      // The send has already been accepted. A failed readback does not change that.
+      // Readback failed or timed out after the send was dispatched; surface
+      // `unconfirmed` so the CDP bridge reports `-32007 ambiguous_write`.
+      return {...result, status: "unconfirmed", message_id: messageId};
     }
-    return {...result, status: "accepted", message_id: messageId};
   }
 
   function pushRichText(rich) {
@@ -1960,14 +1962,20 @@ async (request, attachmentHandler) => {
       // wrong account. `verifyScope()` throws `messenger_account_changed`,
       // which the bridge maps to `-32001 auth_required` before any write.
       verifyScope();
-      if (removing === already) {
-        await call(removing ? remove : create, {messageId: request.message, type: request.type});
+      try {
+        if (removing === already) {
+          await call(removing ? remove : create, {messageId: request.message, type: request.type});
+        }
+        // Read the message back: the web client reports a failed reaction only in its own interface.
+        const after = await read();
+        const present = reactionsOf(after).some(row => row.type === request.type && row.users.includes(me));
+        return done({...result, status: present === !removing ? "read_back_verified" : "unconfirmed",
+                     reactions: reactionsOf(after)});
+      } catch {
+        // Reaction write or read-back timed out/failed after dispatch; surface
+        // `unconfirmed` so the CDP bridge maps it to `-32007 ambiguous_write`.
+        return done({...result, status: "unconfirmed"});
       }
-      // Read the message back: the web client reports a failed reaction only in its own interface.
-      const after = await read();
-      const present = reactionsOf(after).some(row => row.type === request.type && row.users.includes(me));
-      return done({...result, status: present === !removing ? "read_back_verified" : "unconfirmed",
-                   reactions: reactionsOf(after)});
     }
 
     if (request.method === "emojis") {
