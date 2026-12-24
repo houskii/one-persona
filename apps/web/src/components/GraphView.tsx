@@ -1,16 +1,23 @@
 /**
- * Intelligence & Graph view: unified cross-source Topic/People cluster graph
- * (`GET /api/v1/graph`) + searchable memory digests (`GET /api/v1/memories`)
- * with summary / decision / todo filters, plus a "Flush Curator Now" action
- * (`POST /api/v1/curator/flush`).
+ * Intelligence & Graph view (`情报中心`) — legacy `.analysis-view` structure:
  *
- * Both `wechat` and every other IM source flow into the SAME graph — no
- * platform-specific island.
+ *   .analysis-top-island  → title + concise stats + MUTUALLY EXCLUSIVE
+ *                           segmented sub-tabs (聚类关系图 / 记忆与话题纪要 /
+ *                           历史回填与自定义分析) + refresh / curator actions
+ *   .analysis-body        → exactly ONE sub-view at a time, in normal flow
+ *                           (never overlapping, no negative margins):
+ *     1. `graph`    — `.cluster-stage` (canvas + inspector) with a slim
+ *                     memory strip below
+ *     2. `memories` — searchable memory digest grid with 全部 / 摘要 / 决策 / 待办
+ *                     filter chips
+ *     3. `analysis` — the full-width historical backfill & custom analysis
+ *                     panel
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
-import { copy, relativeTime } from "../lib/copy";
+import { copy, relativeTime, sourceShortLabel } from "../lib/copy";
+import { sourceTone } from "../lib/sourceTone";
 import type { ContextItem, Conversation, GraphNode, TopicGraph } from "../api/types";
 import { AnalysisPanel, type BackfillFrameEvent } from "./AnalysisPanel";
 import { BoltIcon, RefreshIcon } from "./Icons";
@@ -27,6 +34,7 @@ export interface GraphViewProps {
 }
 
 type MemoryKind = "all" | "summary" | "decision" | "todo";
+export type GraphSubView = "graph" | "memories" | "analysis";
 
 function memoryKind(item: ContextItem): MemoryKind {
   const k = (item.kind ?? "").toLowerCase();
@@ -36,7 +44,23 @@ function memoryKind(item: ContextItem): MemoryKind {
   return "all";
 }
 
+function memoryKindLabel(item: ContextItem): string {
+  const k = memoryKind(item);
+  if (k === "decision") return copy.graphMemoryTypeDecision;
+  if (k === "todo") return copy.graphMemoryTypeTodo;
+  if (k === "summary") return copy.graphMemoryTypeSummary;
+  return copy.graphMemoryKindAll;
+}
+
+const MEMORY_KIND_TONE: Record<string, string> = {
+  decision: "signal",
+  todo: "warn",
+  summary: "ok",
+  all: "muted",
+};
+
 export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, backfillFrames }: GraphViewProps) {
+  const [subView, setSubView] = useState<GraphSubView>("graph");
   const [graph, setGraph] = useState<TopicGraph>({ nodes: [], edges: [], updatedAtMs: 0 });
   const [graphLoading, setGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
@@ -89,8 +113,12 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
     void loadMemories();
   }, [loadMemories, refreshTick]);
 
+  // A topic focus request jumps to the memories sub-tab with that search.
   useEffect(() => {
-    if (focusTopic) setSearch(focusTopic);
+    if (focusTopic) {
+      setSearch(focusTopic);
+      setSubView("memories");
+    }
   }, [focusTopic]);
 
   // Conversations for the Historical Backfill & Custom Analysis conversation selector.
@@ -122,15 +150,20 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
     }
   };
 
+  const topicNodes = useMemo(() => graph.nodes.filter((n) => n.kind === "topic"), [graph.nodes]);
+  const personNodes = useMemo(() => graph.nodes.filter((n) => n.kind === "person"), [graph.nodes]);
   const crossSourceCount = useMemo(
-    () => graph.nodes.filter((n) => n.kind === "topic" && (n.sourceIds?.length ?? 0) > 1).length,
-    [graph.nodes],
+    () => topicNodes.filter((n) => (n.sourceIds?.length ?? 0) > 1).length,
+    [topicNodes],
   );
   const sourceCount = useMemo(() => {
     const s = new Set<string>();
     for (const n of graph.nodes) for (const id of n.sourceIds ?? []) s.add(id);
     return s.size;
   }, [graph.nodes]);
+  const statsLine = graphLoading
+    ? copy.graphRefreshing
+    : `${topicNodes.length} ${copy.graphSubtitleNodes} · ${personNodes.length} 位人物 · ${sourceCount} ${copy.graphSubtitleSources} · ${crossSourceCount} ${copy.graphSubtitleCrossSource}`;
 
   const filteredMemories = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -141,15 +174,44 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
     });
   }, [memories, kind, search]);
 
+  const kindCounts = useMemo(() => {
+    const counts: Record<MemoryKind, number> = { all: memories.length, summary: 0, decision: 0, todo: 0 };
+    for (const m of memories) {
+      const k = memoryKind(m);
+      if (k !== "all") counts[k] += 1;
+    }
+    return counts;
+  }, [memories]);
+
+  const subTabs: Array<{ id: GraphSubView; label: string }> = [
+    { id: "graph", label: copy.graphSubGraph },
+    { id: "memories", label: copy.graphSubMemories },
+    { id: "analysis", label: copy.graphSubAnalysis },
+  ];
+
   return (
     <div className="wb-graph-layout" data-testid="graph-view">
-      <div className="wb-graph-top">
-        <div>
-          <h1>{copy.graphTitle}</h1>
-          <div className="wb-graph-sub">
-            {graphLoading
-              ? copy.graphRefreshing
-              : `${graph.nodes.length} ${copy.graphSubtitleNodes} · ${graph.edges.length} ${copy.graphSubtitleEdges} · ${sourceCount} ${copy.graphSubtitleSources} · ${crossSourceCount} ${copy.graphSubtitleCrossSource}`}
+      <div className="wb-graph-top analysis-top-island">
+        <div className="intel-bar-left">
+          <div className="intel-title-block">
+            <h1>{copy.graphTitle}</h1>
+            <div className="wb-graph-sub" data-testid="graph-stats">
+              {statsLine}
+            </div>
+          </div>
+          <div className="analysis-segments" role="tablist" aria-label={copy.graphSubTabsAria} data-testid="graph-subtabs">
+            {subTabs.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={subView === t.id}
+                onClick={() => setSubView(t.id)}
+                data-testid={`graph-subtab-${t.id}`}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
         </div>
         <div className="wb-graph-toolbar">
@@ -162,104 +224,126 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
         </div>
       </div>
 
-      {graphError ? <div className="wb-login-error" role="alert">{graphError}</div> : null}
-      <div className="wb-graph-grid">
-        <div className="wb-graph-panel">
-          <TopicGraphView
-            graph={graph}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={(n) => {
-              setSelectedNodeId(n?.id ?? null);
-              onSelectNode?.(n);
-            }}
-            onFocusTopic={(t: string) => setSearch(t)}
-          />
-          <div className="wb-graph-legend">
-            <span className="wb-legend-item">
-              <span className="wb-legend-swatch" style={{ background: "#0ea5e9" }} /> {copy.graphLegendPerson}
-            </span>
-            <span className="wb-legend-item">
-              <span className="wb-legend-swatch" style={{ background: "#8b5cf6" }} /> {copy.graphLegendTopic}
-            </span>
-            <span className="wb-legend-item">
-              <span className="wb-legend-swatch" style={{ background: "#10b981" }} /> {copy.graphLegendConversation}
-            </span>
-            <span className="wb-legend-item">
-              <span
-                className="wb-legend-swatch"
-                style={{ border: "2px dashed #8b5cf6", background: "transparent", width: 12, height: 12 }}
-              />{" "}
-              {copy.graphLegendCrossSource}
-            </span>
-          </div>
+      {graphError ? (
+        <div className="wb-login-error" role="alert">
+          {graphError}
         </div>
+      ) : null}
 
-        <div className="wb-graph-panel" style={{ minHeight: 480 }}>
-          <div className="wb-side-head">
-            <h2>{copy.graphMemoryDigests}</h2>
-            <button type="button" className="wb-btn sm ghost" onClick={() => void loadMemories()} disabled={memLoading}>
-              {copy.graphRefresh}
-            </button>
-          </div>
-          <div className="wb-side-tools">
-            <input
-              className="wb-input"
-              type="search"
-              placeholder={copy.graphMemorySearchPlaceholder}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              aria-label={copy.graphMemorySearchAria}
-              data-testid="memory-search"
+      {subView === "graph" ? (
+        <section className="analysis-subview-panel" role="tabpanel" aria-label={copy.graphSubGraph} data-testid="graph-subview-graph">
+          <div className="wb-graph-panel">
+            <TopicGraphView
+              graph={graph}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={(n) => {
+                setSelectedNodeId(n?.id ?? null);
+                onSelectNode?.(n);
+              }}
+              onFocusTopic={(t: string) => {
+                setSearch(t);
+                setSubView("memories");
+              }}
             />
-            <select
-              className="wb-select"
-              style={{ width: 108 }}
-              value={kind}
-              onChange={(e) => setKind(e.target.value as MemoryKind)}
-              aria-label={copy.graphMemoryKindAria}
-              data-testid="memory-kind"
-            >
-              <option value="all">{copy.graphMemoryKindAll}</option>
-              <option value="summary">{copy.graphMemoryKindSummary}</option>
-              <option value="decision">{copy.graphMemoryKindDecision}</option>
-              <option value="todo">{copy.graphMemoryKindTodo}</option>
-            </select>
           </div>
-          {memError ? <div className="wb-login-error" role="alert">{memError}</div> : null}
-          <div className="wb-memory-list" data-testid="memory-list">
-            {!memLoading && filteredMemories.length === 0 ? (
-              <div className="wb-empty">{copy.graphMemoryEmpty}</div>
-            ) : null}
-            {filteredMemories.map((m) => (
-              <article className="wb-memory-card" key={m.urn} data-testid="memory-card">
-                <div className="wb-memory-head">
-                  <span className={`wb-tag ${memoryKind(m) === "todo" ? "warn" : memoryKind(m) === "decision" ? "signal" : "ok"}`}>
-                    {memoryKind(m)}
-                  </span>
-                  <strong>{m.title ?? m.urn}</strong>
-                </div>
-                <div className="wb-memory-text">
-                  <SafeLinkifiedText text={m.text} linkify={false} />
-                </div>
-                <div className="wb-memory-meta">
-                  <span>{m.source_id}</span>
-                  <span>{relativeTime(m.timestamp_ms)}</span>
-                  {(m.tags ?? []).slice(0, 4).map((t) => (
-                    <span key={t}>#{t}</span>
-                  ))}
-                </div>
-              </article>
-            ))}
-          </div>
-        </div>
-      </div>
+        </section>
+      ) : null}
 
-      <AnalysisPanel
-        conversations={conversations}
-        onToast={onToast}
-        {...(backfillFrames ? { backfillFrames } : {})}
-        refreshTick={refreshTick}
-      />
+      {subView === "memories" ? (
+        <section className="analysis-subview-panel" role="tabpanel" aria-label={copy.graphSubMemories} data-testid="graph-subview-memories">
+          <div className="wb-graph-panel wb-memory-panel">
+            <div className="wb-side-head">
+              <h2>
+                {copy.graphMemoryDigests}
+                <span className="wb-side-count num">
+                  {filteredMemories.length} {copy.graphMemoryCount}
+                </span>
+              </h2>
+              <button type="button" className="wb-btn sm ghost" onClick={() => void loadMemories()} disabled={memLoading}>
+                {copy.graphRefresh}
+              </button>
+            </div>
+            <div className="wb-memory-tools">
+              <input
+                className="wb-input"
+                type="search"
+                placeholder={copy.graphMemorySearchPlaceholder}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                aria-label={copy.graphMemorySearchAria}
+                data-testid="memory-search"
+              />
+              <div className="wb-kind-chips" role="group" aria-label={copy.graphMemoryKindAria}>
+                {(
+                  [
+                    ["all", copy.graphMemoryKindAll],
+                    ["summary", copy.graphMemoryKindSummary],
+                    ["decision", copy.graphMemoryKindDecision],
+                    ["todo", copy.graphMemoryKindTodo],
+                  ] as Array<[MemoryKind, string]>
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className="wb-chip"
+                    aria-pressed={kind === k}
+                    onClick={() => setKind(k)}
+                    data-testid={`memory-kind-${k}`}
+                  >
+                    {label}
+                    <span className="wb-chip-count num">{kindCounts[k]}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            {memError ? (
+              <div className="wb-login-error" role="alert">
+                {memError}
+              </div>
+            ) : null}
+            <div className="wb-memory-list wb-memory-grid" data-testid="memory-list">
+              {!memLoading && filteredMemories.length === 0 ? <div className="wb-empty">{copy.graphMemoryEmpty}</div> : null}
+              {filteredMemories.map((m) => {
+                const tone = sourceTone(m.source_id);
+                return (
+                  <article className="wb-memory-card" key={m.urn} data-testid="memory-card">
+                    <div className="wb-memory-head">
+                      <span className={`wb-tag ${MEMORY_KIND_TONE[memoryKind(m)] ?? "muted"}`}>{memoryKindLabel(m)}</span>
+                      <strong title={m.title ?? m.urn}>{m.title ?? m.urn}</strong>
+                    </div>
+                    <div className="wb-memory-text wb-memory-clamp">
+                      <SafeLinkifiedText text={m.text} linkify={false} />
+                    </div>
+                    <div className="wb-memory-meta">
+                      <span className="wb-source-inline">
+                        <span className="wb-source-dot" style={{ background: tone.dot }} aria-hidden="true" />
+                        {sourceShortLabel(m.source_id)}
+                      </span>
+                      <span>{relativeTime(m.timestamp_ms)}</span>
+                      {(m.tags ?? []).slice(0, 4).map((t) => (
+                        <span key={t} className="wb-memory-tag">
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {subView === "analysis" ? (
+        <section className="analysis-subview-panel" role="tabpanel" aria-label={copy.graphSubAnalysis} data-testid="graph-subview-analysis">
+          <AnalysisPanel
+            conversations={conversations}
+            onToast={onToast}
+            {...(backfillFrames ? { backfillFrames } : {})}
+            refreshTick={refreshTick}
+          />
+        </section>
+      ) : null}
     </div>
   );
 }

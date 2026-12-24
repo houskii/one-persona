@@ -30,21 +30,29 @@ export const copy = {
   loginFormLabel: "登录",
   loginPasscodeAria: "口令",
   loginPairingAria: "一次性配对码",
-  // Tabs
-  tabMessages: "消息",
-  tabGraph: "洞察与图谱",
+  // Tabs (single-row segmented pill, legacy labels)
+  tabMessages: "消息空间",
+  tabGraph: "情报中心",
   tabApprovals: "审批与自动化",
   tabControl: "插件与计划",
   // Channel selector
-  allChannels: "全部频道",
-  channelMenuTitle: "IM 频道",
-  channelSwitchTitle: "切换 IM 频道",
+  allChannels: "全渠道融合",
+  allChannelsShort: "全渠道",
+  channelMenuTitle: "IM 产品通道",
+  channelSwitchTitle: "切换接入的 IM 产品通道",
   channelRosterAria: "会话列表",
   channelCollapseRoster: "收起会话列表",
+  channelExpandRoster: "展开会话列表",
   channelKindFilterAria: "会话类型筛选",
   channelAll: "全部",
   channelDm: "私聊",
   channelGroup: "群聊",
+  channelUnread: "未读",
+  channelFallback: "IM 产品",
+  // Roster footer
+  rosterGuard: "本地镜像实时守护中",
+  rosterGuardSync: "正在同步…",
+  rosterRuntime: "运行态 ›",
   // Tabs aria
   spacesAria: "功能分区",
   spacesMenu: "空间",
@@ -66,7 +74,7 @@ export const copy = {
   commandEmpty: "没有匹配的命令。",
   commandCloseAria: "关闭命令面板",
   // Workbench
-  workbenchMessagesTitle: "消息",
+  workbenchMessagesTitle: "消息空间",
   workbenchRosterFoot: "个会话",
   workbenchSearchPlaceholder: "搜索会话…",
   workbenchSearchAria: "搜索会话",
@@ -81,22 +89,35 @@ export const copy = {
   workbenchComposerAria: "消息内容",
   workbenchComposerHintWritable: "⌘↵ 发送 · 将创建 L4 审批提案",
   workbenchComposerHintReadOnly: "已锁定 · write_mode: none",
-  workbenchSubmit: "提交审批",
+  workbenchSubmit: "发送",
   workbenchProposing: "提交中…",
   workbenchAgentChat: "AI 对话",
   workbenchAgentChatOpenTitle: "打开 AI 助手对话",
+  workbenchZen: "专注模式",
+  workbenchZenTitle: "一键收起左右双岛进入专注阅读模式",
+  workbenchZenExitTitle: "退出专注模式，恢复左右双岛",
+  workbenchRevealLeft: "⇥ 会话列表",
+  workbenchRevealRight: "✦ AI 脉络 ⇤",
   workbenchRefresh: "刷新",
-  workbenchToggleSidebar: "切换上下文侧栏",
-  workbenchCollapseSidebar: "收起上下文侧栏",
-  workbenchContextTitle: "上下文与洞察",
-  workbenchContextMeta: "会话信息",
-  workbenchContextSource: "来源",
-  workbenchContextWriteMode: "写入模式",
-  workbenchContextCapabilities: "能力",
-  workbenchContextRelatedMemories: "相关记忆",
+  workbenchToggleSidebar: "展开右侧 AI 脉络岛",
+  workbenchCollapseSidebar: "收起右侧 AI 脉络岛",
+  workbenchContextTitle: "本会话 AI 脉络",
+  workbenchContextMore: "查看更多 ›",
+  workbenchContextMoreTitle: "在情报中心查看完整脉络",
+  workbenchContextGroup: "群聊",
+  workbenchContextDm: "私聊",
+  workbenchContextReadOnly: "只读频道",
+  workbenchContextWritable: "可写需审批",
+  workbenchContextRelatedMemories: "相关记忆与洞察",
   workbenchContextNoMemories: "暂无记忆。",
   workbenchContextTopics: "话题",
-  workbenchContextAskAgent: "询问 AI",
+  workbenchContextAskAgent: "向 AI 提问",
+  workbenchContentImage: "图片",
+  workbenchContentFile: "文件",
+  workbenchContentAudio: "语音",
+  workbenchContentVideo: "视频",
+  workbenchContentCard: "卡片",
+  workbenchContentSticker: "表情",
   workbenchContextAskPlaceholder: "向 AI 提问此会话相关内容…",
   workbenchContextAskRunning: "运行中…",
   workbenchContextAskHide: "收起",
@@ -298,7 +319,27 @@ export const copy = {
   analysisDeleteFailed: "删除分析失败",
   analysisCustomDeleteFailed: "删除自定义分析失败",
   // Graph view
-  graphTitle: "洞察与图谱",
+  graphTitle: "情报中心",
+  graphSubTabsAria: "情报中心子视图",
+  graphSubGraph: "聚类关系图",
+  graphSubMemories: "记忆与话题纪要",
+  graphSubAnalysis: "历史回填与自定义分析",
+  graphOverviewTopics: "话题数",
+  graphOverviewPeople: "人物数",
+  graphOverviewCrossSource: "跨源话题",
+  graphOverviewLinks: "连线数",
+  graphInspectorTitle: "图谱详情",
+  graphInspectorOverview: "图谱概览",
+  graphInspectorActive: "活跃话题榜",
+  graphInspectorPeople: "发言活跃榜",
+  graphInspectorParticipants: "参与发言人",
+  graphInspectorTopicDist: "话题分布",
+  graphInspectorMessages: "条消息",
+  graphLegendCrossSourceHint: "虚线圆环 = 跨源话题",
+  graphMemoryCount: "条纪要",
+  graphMemoryTypeSummary: "摘要",
+  graphMemoryTypeDecision: "决策",
+  graphMemoryTypeTodo: "待办",
   graphSubtitleNodes: "节点",
   graphSubtitleEdges: "连线",
   graphSubtitleSources: "数据源",
@@ -325,7 +366,7 @@ export const copy = {
   graphCuratorDone: "已开始整理。",
   graphCuratorFailed: "整理失败",
   // Topic graph
-  topicGraphEmpty: "话题与人物图谱为空。可点击「立即整理」或等待分析生成图谱。",
+  topicGraphEmpty: "这个时段还没有已打标的话题。",
   topicGraphAria: "话题与人物图谱",
   topicGraphZoomIn: "放大",
   topicGraphZoomOut: "缩小",
@@ -359,6 +400,10 @@ export const copy = {
   // Session
   signOut: "退出登录",
   sessionWeb: "本地会话",
+  // Brand channel status tags (legacy channel-popover)
+  channelTagConnected: "已连接",
+  channelTagPending: "待接入",
+  channelTagAggregate: "聚合",
   // Stream state
   connected: "已连接",
   reconnecting: "重连中",
@@ -526,14 +571,40 @@ export function fullTime(ms: number | undefined | null): string {
   }
 }
 
+const SOURCE_LABELS: Record<string, string> = {
+  all: copy.allChannels,
+  wechat: "微信 · WeChat",
+};
+
 /** Friendly display name for a source id; unknown custom sources fall back to the raw id. */
 export function sourceLabel(sourceId: string): string {
-  const labels: Record<string, string> = { all: copy.allChannels, wechat: "微信" };
-  return labels[sourceId] ?? sourceId;
+  return SOURCE_LABELS[sourceId] ?? sourceId;
+}
+
+/** Compact inline label used for the tiny cross-source dot in the roster. */
+export function sourceShortLabel(sourceId: string): string {
+  if (sourceId === "wechat") return "微信";
+  if (sourceId === "all") return "全渠道";
+  return sourceId;
 }
 
 /** A short source subtitle for the channel selector. */
 export function sourceSubLabel(sourceId: string): string {
-  if (sourceId === "wechat") return "微信 · 默认只读";
+  if (sourceId === "wechat") return "独立分身通道与本地镜像扩展位";
   return `${sourceLabel(sourceId)} 频道`;
+}
+
+/** Legacy channel icon badge glyphs: 微 for wechat, 全 for all; callers fall back to the label's initial. */
+export function channelGlyph(sourceId: string): string {
+  if (sourceId === "all") return "全";
+  if (sourceId === "wechat") return "微";
+  return "";
+}
+
+/** Legacy channel icon badge gradient (飞 blue, 微 green, 全 indigo→emerald). */
+export function channelIconTone(sourceId: string, index: number): string {
+  if (sourceId === "wechat") return "linear-gradient(135deg,#07c160,#059669)";
+  if (sourceId === "all") return "linear-gradient(135deg,#6366f1,#10b981)";
+  if (index === 0) return "linear-gradient(135deg,#1a8cff,#0052d9)";
+  return "linear-gradient(135deg,#0ea5e9,#2563eb)";
 }

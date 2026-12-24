@@ -10,7 +10,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { Workbench } from "../src/components/Workbench";
@@ -219,16 +219,21 @@ describe("XSS hardening — message text and titles render as plain text", () =>
     const restore = setApiBase(`http://127.0.0.1:${addr.port}`);
     try {
       const { container } = render(<GraphView onToast={() => undefined} refreshTick={0} />);
+      // The graph renders first as its own segmented sub-tab; labels are text nodes.
+      const texts = await waitFor(() => {
+        const found = Array.from(container.querySelectorAll("svg text")).map((t) => t.textContent ?? "");
+        expect(found.some((t) => t.includes("<script>alert"))).toBe(true);
+        return found;
+      });
+      expect(texts.some((t) => t.includes("<script>alert"))).toBe(true);
+      expect(container.querySelectorAll("svg script").length).toBe(0);
+      // Switch to the 记忆与话题纪要 sub-tab to render memory digests safely.
+      fireEvent.click(screen.getByTestId("graph-subtab-memories"));
       const card = await waitFor(() => screen.getByTestId("memory-card"));
       expect(card.textContent).toContain("<script>alert(2)</script>");
       expect(container.querySelectorAll("script").length).toBe(0);
       expect(container.querySelectorAll("img").length).toBe(0);
       expect(container.querySelectorAll("b").length).toBe(0);
-      // SVG node label renders the script tag as text inside a <text> node.
-      const texts = Array.from(container.querySelectorAll("svg text")).map((t) => t.textContent ?? "");
-      // Labels are truncated for display, so assert the leading payload text.
-      expect(texts.some((t) => t.includes("<script>alert"))).toBe(true);
-      expect(container.querySelectorAll("svg script").length).toBe(0);
     } finally {
       restore();
       await new Promise<void>((r) => server.close(() => r()));
