@@ -335,3 +335,92 @@ describe("plugin.shutdown runs the optional onShutdown hook", () => {
     expect(resp.result).toEqual({ ok: true });
   });
 });
+
+describe("P0-4 stdin EOF runs onShutdown exactly once (no orphaned browser groups)", () => {
+  it("fires onShutdown when stdin hits EOF without a prior plugin.shutdown RPC", async () => {
+    let calls = 0;
+    let closed = false;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server: StdioPluginServer = createStdioPluginServer({
+      manifest: readManifest,
+      handlers: {
+        listConversations: () => ({ items: [], next_cursor: null, has_more: false }),
+        onShutdown: async () => {
+          calls += 1;
+          await new Promise((r) => setTimeout(r, 10));
+        },
+      },
+      input,
+      output,
+    });
+    server.start();
+    void server.closed.then(() => {
+      closed = true;
+    });
+    // No `plugin.shutdown` RPC — the host simply closes stdin (EOF).
+    input.end();
+    // Wait for the server to report closed (after the async hook settled).
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("server.closed did not resolve after stdin EOF")), 2_000);
+      void server.closed.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    expect(calls).toBe(1);
+    expect(closed).toBe(true);
+    // A late plugin.shutdown RPC or a second close must not re-run the hook.
+    server.shutdown();
+    input.emit("close");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls).toBe(1);
+  });
+
+  it("fires onShutdown at most once when plugin.shutdown RPC and EOF both arrive", async () => {
+    let calls = 0;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server: StdioPluginServer = createStdioPluginServer({
+      manifest: readManifest,
+      handlers: {
+        listConversations: () => ({ items: [], next_cursor: null, has_more: false }),
+        onShutdown: async () => {
+          calls += 1;
+          await new Promise((r) => setTimeout(r, 10));
+        },
+      },
+      input,
+      output,
+    });
+    server.start();
+    let buffer = "";
+    const frames: Array<Record<string, unknown>> = [];
+    output.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        idx = buffer.indexOf("\n");
+        if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 31, method: "plugin.shutdown", params: {} })}\n`);
+    // EOF arrives immediately after (host closes the pipe).
+    input.end();
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no plugin.shutdown reply")), 2_000);
+      const poll = setInterval(() => {
+        if (frames.some((f) => f.id === 31)) {
+          clearInterval(poll);
+          clearTimeout(timer);
+          resolve();
+        }
+      }, 5);
+    });
+    await server.closed;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls).toBe(1);
+  });
+});

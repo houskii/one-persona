@@ -13,6 +13,7 @@ import { JSON_RPC_ERROR_CODES } from "@one-persona/protocol";
 import {
   ACTIONS,
   createCookieWriteRuntime,
+  isUsableCookie,
   normalizeCookiePayload,
   readCookieFromFile,
   type CookieWriteConfig,
@@ -326,5 +327,103 @@ describe("lark-cookie-write plugin", () => {
     writeFileSync(p2, JSON.stringify({ a: "1", b: "2" }), "utf8");
     expect(await readCookieFromFile(p2)).toBe("a=1; b=2");
     expect(await readCookieFromFile(join(root, "nope.txt"))).toBeNull();
+  });
+
+  // ---- P0-3: header-injection / multiline cookie defense + no cookie echo ----
+
+  it("P0-3: cookie payloads containing CR/LF or NUL/control chars are rejected", async () => {
+    // Raw string forms.
+    expect(normalizeCookiePayload("sid=abc\nX-Injected: evil")).toBeNull();
+    expect(normalizeCookiePayload("sid=abc\r\nX-Injected: evil")).toBeNull();
+    expect(normalizeCookiePayload("sid=abc\rX: y")).toBeNull();
+    expect(normalizeCookiePayload("sid=abc\u0000def")).toBeNull();
+    expect(normalizeCookiePayload("sid=abc\u0001def")).toBeNull();
+    // JSON string form.
+    expect(normalizeCookiePayload(JSON.stringify({ cookie: "sid=abc\nX: y" }))).toBeNull();
+    expect(normalizeCookiePayload(JSON.stringify({ cookies: "sid=abc\r\n" }))).toBeNull();
+    // Array form with a control char in one value.
+    expect(
+      normalizeCookiePayload(JSON.stringify([{ name: "sid", value: "abc\nX: y" }, { name: "csrf", value: "ok" }])),
+    ).toBeNull();
+    // Flat map form.
+    expect(normalizeCookiePayload(JSON.stringify({ sid: "abc\nX: y", csrf: "ok" }))).toBeNull();
+    expect(normalizeCookiePayload(JSON.stringify({ sid: "ok", csrf: "a\rb" }))).toBeNull();
+    // Safe payloads still normalize.
+    expect(normalizeCookiePayload("sid=abc; csrf=xyz")).toBe("sid=abc; csrf=xyz");
+    expect(normalizeCookiePayload(JSON.stringify({ sid: "1", csrf: "2" }))).toBe("sid=1; csrf=2");
+  });
+
+  it("P0-3: isUsableCookie rejects any cookie with CR/LF/NUL/control chars", () => {
+    // Even a cookie with a valid `sid=abc` pair is rejected when it also
+    // carries a newline (header injection / multiline leak).
+    expect(isUsableCookie("sid=abc; csrf=xyz")).toBe(true);
+    expect(isUsableCookie("sid=abc\nX-Injected: evil")).toBe(false);
+    expect(isUsableCookie("sid=abc\r\nX-Injected: evil; csrf=xyz")).toBe(false);
+    expect(isUsableCookie("sid=abc\u0000")).toBe(false);
+    expect(isUsableCookie("sid=abc\u0007")).toBe(false);
+    expect(isUsableCookie(null)).toBe(false);
+  });
+
+  it("P0-3: multiline cookie file is rejected and its bytes never echoed in health()/execute errors", async () => {
+    const secret = "COOKIE_SECRET_MULTILINE_9f3a7c";
+    const evilPath = join(root, "evil-multiline-cookies.json");
+    writeFileSync(evilPath, JSON.stringify({ cookie: `sid=${secret}\nX-Injected: evil` }), "utf8");
+    const runtime = createCookieWriteRuntime({
+      config: { cookie_path: evilPath, gateway_base_url: `http://127.0.0.1:${port}` },
+    });
+    // health() reports auth_required and never echoes the cookie bytes.
+    const health = await runtime.health();
+    expect(health.status).toBe("auth_required");
+    const healthJson = JSON.stringify(health);
+    expect(healthJson).not.toContain(secret);
+    expect(healthJson).not.toContain("X-Injected");
+    expect(health.message).toContain("web-cookies.json");
+
+    // executeAction rejects with -32001 auth_required and never echoes the cookie.
+    let caught: unknown;
+    try {
+      await runtime.executeAction({
+        name: "send_message",
+        args: { conversation_urn: "op://lark/conversation/ch-1", text: "hi" },
+        idempotency_key: "unit-idem-multiline",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeDefined();
+    const err = caught as { code: number; message: string; data?: unknown };
+    expect(err.code).toBe(JSON_RPC_ERROR_CODES.plugin.authRequired);
+    const errJson = JSON.stringify({ message: err.message, data: err.data ?? {} });
+    expect(errJson).not.toContain(secret);
+    expect(errJson).not.toContain("X-Injected");
+    expect(err.message).not.toContain(secret);
+  });
+
+  it("P0-3: a network-layer fetch error never echoes cookie values or headers", async () => {
+    const secret = "COOKIE_SECRET_NET_42ab";
+    const runtime = createCookieWriteRuntime({
+      config: { cookie_path: cookiePath, gateway_base_url: `http://127.0.0.1:${port}` },
+      readCookieFile: async () => `sid=${secret}; csrf=other`,
+      fetchImpl: async () => {
+        // Simulate a fetch error whose message echoes request headers,
+        // including the Cookie header (the classic leak vector).
+        throw new Error(`connect failed headers={cookie: sid=${secret}}`);
+      },
+    });
+    let caught: unknown;
+    try {
+      await runtime.executeAction({
+        name: "send_message",
+        args: { conversation_urn: "op://lark/conversation/ch-1", text: "hi" },
+        idempotency_key: "unit-idem-net-leak",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeDefined();
+    const err = caught as { code: number; message: string; data?: unknown };
+    expect(err.code).toBe(JSON_RPC_ERROR_CODES.plugin.ambiguousWrite);
+    expect(err.message).not.toContain(secret);
+    expect(JSON.stringify(err)).not.toContain(secret);
   });
 });

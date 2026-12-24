@@ -60,6 +60,10 @@ export interface StdioPluginHandlers {
    * Optional hook invoked when `plugin.shutdown` arrives (after the reply is
    * queued, before the server stops reading). Awaited before `closed` resolves
    * so plugins can release sockets, child processes and other resources.
+   *
+   * P0-4: also invoked (at most once) when stdin reaches EOF without a prior
+   * `plugin.shutdown`, so a host crash / closed pipe still tears down
+   * spawned browser process groups instead of orphaning them.
    */
   onShutdown?: () => void | Promise<void>;
 }
@@ -142,6 +146,22 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
   let isClosed = false;
   let buffer = "";
 
+  // P0-4: `onShutdown` is idempotent — invoked at most once whether it is
+  // triggered by the `plugin.shutdown` RPC, stdin EOF/close, or the
+  // programmatic `shutdown()`. `closed` resolves only AFTER it settles.
+  let shutdownHookStarted = false;
+  let shutdownHookPromise: Promise<void> | null = null;
+  const runShutdownHook = (): void => {
+    if (shutdownHookStarted) return;
+    shutdownHookStarted = true;
+    if (!handlers.onShutdown) return;
+    try {
+      shutdownHookPromise = Promise.resolve(handlers.onShutdown()).catch(() => undefined);
+    } catch {
+      shutdownHookPromise = Promise.resolve();
+    }
+  };
+
   const send = (frame: unknown): void => {
     if (isClosed && (frame as { method?: string })?.method !== undefined) return;
     output.write(`${JSON.stringify(frame)}\n`);
@@ -216,11 +236,13 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
           : { status: "ok", checked_at_ms: Date.now() };
         return PluginHealthSchema.parse(health);
       }
-      case "plugin.shutdown":
-        if (handlers.onShutdown) {
-          await handlers.onShutdown();
-        }
+      case "plugin.shutdown": {
+        // P0-4: idempotent — the hook runs at most once even if `finish()`
+        // below (or a racing stdin EOF) has already started it.
+        runShutdownHook();
+        if (shutdownHookPromise) await shutdownHookPromise;
         return { ok: true };
+      }
       case "read.conversations.list":
         if (!handlers.listConversations) throw new PluginRpcError(JSON_RPC_ERROR_CODES.plugin.unimplemented, "not implemented");
         return handlers.listConversations(params);
@@ -288,7 +310,24 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
     if (isClosed) return;
     isClosed = true;
     input.removeListener("data", onData);
-    closedResolve();
+    input.removeListener("end", onInputClosed);
+    input.removeListener("close", onInputClosed);
+    runShutdownHook();
+    const hook = shutdownHookPromise;
+    if (hook) {
+      // Wait for the shutdown hook to release sockets / child processes
+      // before reporting `closed` so callers can rely on a clean teardown.
+      void hook.then(() => closedResolve());
+    } else {
+      closedResolve();
+    }
+  };
+
+  // P0-4: stdin EOF / close without a `plugin.shutdown` RPC is a shutdown too.
+  // Without this, a host that dies (or closes the pipe) would leave a spawned
+  // browser process group orphaned forever.
+  const onInputClosed = (): void => {
+    finish();
   };
 
   const onData = (chunk: Buffer | string): void => {
@@ -318,6 +357,8 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
     start(): void {
       input.setEncoding?.("utf8");
       input.on("data", onData);
+      input.on("end", onInputClosed);
+      input.on("close", onInputClosed);
     },
     emitEvent(event: ContextEvent): void {
       send({

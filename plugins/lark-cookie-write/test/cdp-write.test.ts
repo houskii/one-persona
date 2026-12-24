@@ -121,6 +121,18 @@ interface MockCdpOptions {
   ) => Record<string, unknown> | "DROP" | "TIMEOUT" | undefined;
   /** When true, the HTTP /json/list request is rejected (unreachable endpoint). */
   unreachable?: boolean;
+  /**
+   * URL reported in `/json/list` for the page target. Defaults to `pageUrl`
+   * (the tab's own location) — override to simulate a listed target whose URL
+   * differs from the tab the WebSocket is actually attached to.
+   */
+  listedPageUrl?: string;
+  /**
+   * URL returned by `location.href` evaluated on the attached socket.
+   * Defaults to `pageUrl` — override to simulate the attached tab being on a
+   * login / foreign page while `/json/list` still lists the messenger URL.
+   */
+  locationUrl?: string;
 }
 
 class MockCdpServer {
@@ -133,6 +145,10 @@ class MockCdpServer {
   jsonListCalls = 0;
   options: MockCdpOptions;
   port = 0;
+  /** When true, `/json/list` answers with a 302 redirect to an external host. */
+  redirectJsonList = false;
+  /** Target of the SSRF redirect used by `redirectJsonList`. */
+  readonly redirectTarget = "http://198.51.100.10:9222/json/list";
   /** Every parsed bridge request routed through Runtime.evaluate. */
   bridgeRequests: Array<Record<string, unknown>> = [];
   /** Requests that were dispatched but never answered (to assert ambiguity). */
@@ -150,6 +166,12 @@ class MockCdpServer {
     this.server = createServer((req: IncomingMessage, res: ServerResponse) => {
       if (req.url === "/json/list") {
         this.jsonListCalls += 1;
+        if (this.redirectJsonList) {
+          // P0-1: a 302 redirect off loopback must never be followed.
+          res.writeHead(302, { location: this.redirectTarget });
+          res.end();
+          return;
+        }
         if (this.options.unreachable) {
           res.writeHead(500, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: "unreachable" }));
@@ -159,7 +181,7 @@ class MockCdpServer {
           id: "page-1",
           type: "page",
           title: "Messenger",
-          url: this.pageUrl,
+          url: this.options.listedPageUrl ?? this.pageUrl,
           webSocketDebuggerUrl: `ws://127.0.0.1:${this.port}/devtools/page/page-1`,
         };
         res.writeHead(200, { "content-type": "application/json" });
@@ -293,7 +315,7 @@ class MockCdpServer {
     this.evaluations.push({ expression });
     // location.href probes: return the current page URL.
     if (expression === "location.href") {
-      connection.reply(id, { result: { type: "string", value: this.pageUrl } });
+      connection.reply(id, { result: { type: "string", value: this.options.locationUrl ?? this.pageUrl } });
       return;
     }
     // Extract the bridge request from the evaluated expression.
@@ -661,6 +683,124 @@ describe("CDP browser bridge (hermetic mock CDP)", () => {
     }
   });
 
+  it("P0-2: in-page send timeout (status unconfirmed) throws -32007 ambiguous_write, never accepted", async () => {
+    server.options.onEvaluate = (request) => {
+      if (request.method === "send") {
+        return {
+          ok: true,
+          result: {
+            chat_id: "ch-123",
+            request_id: request.request_id ?? null,
+            status: "unconfirmed",
+            operation: "SEND_MESSAGE_V2",
+          },
+        };
+      }
+      return undefined;
+    };
+    const runtime = createCookieWriteRuntime({ config: cdpConfig(server) as never });
+    try {
+      let caught: unknown;
+      try {
+        await runtime.executeAction({
+          name: "send_message",
+          args: { conversation_urn: "op://messenger/conversation/ch-123", text: "in-page timeout" },
+          idempotency_key: "idem-inpage-timeout-1",
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const err = caught as { code: number; message: string; data?: Record<string, unknown> };
+      expect(err.code).toBe(JSON_RPC_ERROR_CODES.plugin.ambiguousWrite);
+      expect(err.code).toBe(-32007);
+      expect(err.message).toContain("ambiguous write");
+      expect(err.data).toMatchObject({ code: "ambiguous_write", action: "send" });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("P0-2: in-page send/react timeout error (ok:false timeout*) throws -32007 ambiguous_write", async () => {
+    server.options.onEvaluate = (request) => {
+      if (request.method === "send") {
+        return { ok: false, error: "send_timeout", code: null };
+      }
+      if (request.method === "react") {
+        return { ok: false, error: "react_unconfirmed", code: null };
+      }
+      return undefined;
+    };
+    const runtime = createCookieWriteRuntime({ config: cdpConfig(server) as never });
+    try {
+      await expect(
+        runtime.executeAction({
+          name: "send_message",
+          args: { conversation_urn: "op://messenger/conversation/ch-123", text: "send timeout label" },
+          idempotency_key: "idem-inpage-timeout-2",
+        }),
+      ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.ambiguousWrite });
+    } finally {
+      await runtime.shutdown();
+    }
+    server.options.onEvaluate = (request) => {
+      if (request.method === "react") {
+        return { ok: false, error: "react_unconfirmed", code: null };
+      }
+      return undefined;
+    };
+    const reactRuntime = createCookieWriteRuntime({ config: cdpConfig(server) as never });
+    try {
+      await expect(
+        reactRuntime.executeAction({
+          name: "react",
+          args: {
+            conversation_urn: "op://messenger/conversation/ch-123",
+            message_urn: "op://messenger/message/m-42",
+            emoji: "THUMBSUP",
+          },
+          idempotency_key: "idem-inpage-timeout-react",
+        }),
+      ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.ambiguousWrite });
+    } finally {
+      await reactRuntime.shutdown();
+    }
+  });
+
+  it("P0-2: in-page react timeout (status unconfirmed) throws -32007 ambiguous_write", async () => {
+    server.options.onEvaluate = (request) => {
+      if (request.method === "react") {
+        return {
+          ok: true,
+          result: {
+            chat_id: "ch-123",
+            message_id: "m-42",
+            type: "THUMBSUP",
+            remove: false,
+            status: "unconfirmed",
+          },
+        };
+      }
+      return undefined;
+    };
+    const runtime = createCookieWriteRuntime({ config: cdpConfig(server) as never });
+    try {
+      await expect(
+        runtime.executeAction({
+          name: "react",
+          args: {
+            conversation_urn: "op://messenger/conversation/ch-123",
+            message_urn: "op://messenger/message/m-42",
+            emoji: "THUMBSUP",
+          },
+          idempotency_key: "idem-inpage-react-timeout",
+        }),
+      ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.ambiguousWrite });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("serializes concurrent writes so they never share a page evaluation mid-flight", async () => {
     const runtime = createCookieWriteRuntime({ config: cdpConfig(server) as never });
     try {
@@ -745,13 +885,101 @@ describe("CDP browser bridge (hermetic mock CDP)", () => {
     expect(explicitHttp.mode).toBe("http");
   });
 
-  it("isMessengerPage mirrors playwright messenger_page semantics", () => {
+  it("isMessengerPage enforces a path segment boundary (P0-1)", () => {
     expect(isMessengerPage("https://m.example.test/next/messenger/", "https://m.example.test/next/messenger/")).toBe(true);
     expect(isMessengerPage("https://m.example.test/next/messenger/inbox/1", "https://m.example.test/next/messenger/")).toBe(true);
     expect(isMessengerPage("https://login.example.test/next/messenger/", "https://m.example.test/next/messenger/")).toBe(false);
     expect(isMessengerPage("https://m.example.test/next/other/", "https://m.example.test/next/messenger/")).toBe(false);
-    // Same startswith semantics as playwright_worker.py:messenger_page.
-    expect(isMessengerPage("https://m.example.test/next/messenger-other/", "https://m.example.test/next/messenger/")).toBe(true);
+    // P0-1: a sibling path that merely shares the prefix must NOT match
+    // (the old `startsWith` let `/next/messenger-evil` authorize a write).
+    expect(isMessengerPage("https://m.example.test/next/messenger-evil", "https://m.example.test/next/messenger/")).toBe(false);
+    expect(isMessengerPage("https://m.example.test/next/messenger-evil/", "https://m.example.test/next/messenger/")).toBe(false);
+    expect(isMessengerPage("https://m.example.test/next/messenger-other/", "https://m.example.test/next/messenger/")).toBe(false);
+    // A different scheme or host never matches.
+    expect(isMessengerPage("http://m.example.test/next/messenger/", "https://m.example.test/next/messenger/")).toBe(false);
+    // A root expected path accepts any path on the same host.
+    expect(isMessengerPage("https://m.example.test/anything", "https://m.example.test/")).toBe(true);
+  });
+
+  it("P0-1: 302 redirect from mock loopback /json/list to an external host is rejected", async () => {
+    let redirectTargetRequested = false;
+    // A real server standing in for the off-loopback redirect target. If the
+    // bridge followed the 302 it would hit this server instead of failing.
+    const external = createServer((_req, res) => {
+      redirectTargetRequested = true;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([{ id: "evil", type: "page", url: "https://messenger.example.test/next/messenger/", webSocketDebuggerUrl: "ws://127.0.0.1:1/x" }]));
+    });
+    await new Promise<void>((resolveListen) => external.listen(0, "127.0.0.1", () => resolveListen()));
+    server.redirectJsonList = true;
+    const bridge = new CdpBrowserBridge({ config: cdpConfig(server) as never });
+    try {
+      const health = await bridge.health();
+      expect(health.status).toBe("degraded");
+      await expect(
+        bridge.evaluateWrite({
+          method: "send",
+          chat: "ch-123",
+          text: "must not send",
+          idempotency_key: "idem-ssrf-redirect",
+        }),
+      ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.transientMirrorError });
+      // The bridge never followed the redirect off loopback.
+      expect(redirectTargetRequested).toBe(false);
+      // /json/list was attempted (so the guard was actually exercised).
+      expect(server.jsonListCalls).toBeGreaterThan(0);
+    } finally {
+      await bridge.shutdown();
+      await new Promise<void>((resolveClose) => external.close(() => resolveClose()));
+    }
+  });
+
+  it("P0-1: Tab 0 listed with the messenger URL does not authorize the attached socket's foreign page", async () => {
+    // Tab 0 (`/json/list`) reports the messenger URL, but the attached socket's
+    // own `location.href` is a login / foreign page.
+    server.options.listedPageUrl = "https://messenger.example.test/next/messenger/";
+    server.options.locationUrl = "https://login.example.test/signin";
+    const bridge = new CdpBrowserBridge({ config: cdpConfig(server) as never });
+    try {
+      const health = await bridge.health();
+      expect(health.status).toBe("auth_required");
+      expect(health.details).toMatchObject({ reasoning: "login_required" });
+      await expect(
+        bridge.evaluateWrite({
+          method: "send",
+          chat: "ch-123",
+          text: "must not send on a foreign tab",
+          idempotency_key: "idem-foreign-tab",
+        }),
+      ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.authRequired });
+      // The write was never dispatched into the page.
+      expect(server.bridgeRequests.filter((r) => r.method === "send").length).toBe(0);
+      // The attached socket's location was the source of truth (not the list).
+      expect(server.evaluations.some((e) => e.expression === "location.href")).toBe(true);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it("P0-1: /next/messenger-evil on the attached tab is rejected as not a messenger page", async () => {
+    server.options.listedPageUrl = "https://messenger.example.test/next/messenger/";
+    server.options.locationUrl = "https://messenger.example.test/next/messenger-evil";
+    const bridge = new CdpBrowserBridge({ config: cdpConfig(server) as never });
+    try {
+      const health = await bridge.health();
+      expect(health.status).toBe("auth_required");
+      await expect(
+        bridge.evaluateWrite({
+          method: "react",
+          chat: "ch-123",
+          message: "m-42",
+          type: "THUMBSUP",
+        }),
+      ).rejects.toMatchObject({ code: JSON_RPC_ERROR_CODES.plugin.authRequired });
+      expect(server.bridgeRequests.filter((r) => r.method === "react").length).toBe(0);
+    } finally {
+      await bridge.shutdown();
+    }
   });
 
   it("bridge errors never leak page HTML, cookies, tokens or stack traces", async () => {
@@ -1070,6 +1298,37 @@ server.closed.then(() => process.exit(0));
     expect(unconfirmed.state).toBe("unconfirmed");
   }, 60_000);
 
+  it("P0-2: in-page send timeout (unconfirmed) -> -32007 -> awaiting_receipt in op-contextd", async () => {
+    const requested = await client.requestAction({
+      source_id: "messenger",
+      action: "send_message",
+      args: { conversation_urn: "op://messenger/conversation/ch-1", text: "in-page timeout e2e" },
+      idempotency_key: "cdp-e2e-idem-inpage-timeout",
+      requested_by: "e2e-user",
+    });
+    expect(requested.outcome).toBe("approval_required");
+    const approvalId = requested.approval_id!;
+
+    server.options.onEvaluate = (request) => {
+      if (request.method === "send" && request.request_id === "cdp-e2e-idem-inpage-timeout") {
+        return {
+          ok: true,
+          result: { chat_id: "ch-1", request_id: request.request_id, status: "unconfirmed" },
+        };
+      }
+      return undefined;
+    };
+    try {
+      const approved = await client.approveAction({ approval_id: approvalId, actor: "e2e-user" });
+      expect(approved.state).toBe("awaiting_receipt");
+      expect(approved.error?.code).toBe("ambiguous_write");
+    } finally {
+      server.options.onEvaluate = undefined;
+    }
+    const unconfirmed = await client.verifyReceipt({ approval_id: approvalId, verified: false, actor: "e2e-read" });
+    expect(unconfirmed.state).toBe("unconfirmed");
+  }, 60_000);
+
   it("plugin.shutdown closes the CDP WebSocket cleanly", async () => {
     // Ask the gateway's plugin host to shut the plugin down: plugin.shutdown
     // runs onShutdown -> runtime.shutdown() -> bridge.shutdown() -> socket.close().
@@ -1086,4 +1345,163 @@ server.closed.then(() => process.exit(0));
     await waitForExit(daemon).catch(() => daemon.kill("SIGKILL"));
     await server.waitForDisconnect(10_000);
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// P0-4: orphaned-Chrome process group defense
+// ---------------------------------------------------------------------------
+
+/** True while the process group `pid` still has at least one live member. */
+function processGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Wait until the process group `pid` is gone (or time out). */
+async function waitForGroupGone(pid: number, timeoutMs: number): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (!processGroupAlive(pid)) return true;
+    await sleep(25);
+  }
+  return !processGroupAlive(pid);
+}
+
+describe("P0-4: launch failure / shutdown race never orphans a browser process group", () => {
+  let root: string;
+  let dummyScript: string;
+  let markerFile: string;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "op-p04-launch-"));
+    dummyScript = join(root, "dummy-browser.mjs");
+    markerFile = join(root, "marker.ndjson");
+    // A dummy "browser": records its PID, holds the process group open, and
+    // never exposes a CDP endpoint (so waitForEndpoint times out).
+    writeFileSync(
+      dummyScript,
+      `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ pid: process.pid }) + "\\n");
+process.on("SIGTERM", () => { /* ignore: force SIGKILL path */ });
+setInterval(() => {}, 1000);
+`,
+      "utf8",
+    );
+  });
+
+  afterAll(() => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  });
+
+  /** Candidate launcher script: `node <dummyScript>` in its own process group. */
+  function spawnedPid(bridge: CdpBrowserBridge): number | null {
+    // `spawned` is private; reach it through the same key the bridge uses.
+    return (bridge as unknown as { spawned: { pid: number } | null }).spawned?.pid ?? null;
+  }
+
+  function readMarkerPids(): number[] {
+    try {
+      return readFileSync(markerFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { pid: number }).pid);
+    } catch {
+      return [];
+    }
+  }
+
+  beforeEach(() => {
+    writeFileSync(markerFile, "", "utf8");
+    // Ensure `/usr/bin/mkdir` exists on this host (the bridge spawns the
+    // binary directly, so the legacy `binary.includes("/")` existence check
+    // only passes for absolute paths).
+    expect(existsSync("/usr/bin/mkdir") || existsSync("/bin/mkdir")).toBe(true);
+  });
+
+  it("launchBrowser endpoint-timeout failure kills the spawned process group and leaves spawned === null", async () => {
+    const bridge = new CdpBrowserBridge({
+      config: {
+        mode: "cdp_browser",
+        messenger_url: "https://messenger.example.test/next/messenger/",
+        // `node` runs the dummy-browser script directly; it never exposes a
+        // CDP endpoint, so waitForEndpoint times out and must tear it down.
+        chrome_binary: process.execPath,
+        chrome_args_hint: dummyScript,
+        profile_dir: join(root, "profile-a"),
+        launch_endpoint_timeout_ms: 400,
+        timeout_ms: 300,
+      } as never,
+    });
+    try {
+      await expect(bridge.health()).resolves.toMatchObject({ status: "degraded" });
+      const pids = readMarkerPids();
+      expect(pids.length).toBeGreaterThan(0);
+      const pid = pids[0]!;
+      // The spawned group was torn down.
+      expect(await waitForGroupGone(pid, 2_000)).toBe(true);
+      expect(spawnedPid(bridge)).toBeNull();
+    } finally {
+      await bridge.shutdown();
+    }
+  }, 30_000);
+
+  it("shutdown() during launch kills the spawned group within < 700 ms", async () => {
+    const bridge = new CdpBrowserBridge({
+      config: {
+        mode: "cdp_browser",
+        messenger_url: "https://messenger.example.test/next/messenger/",
+        chrome_binary: process.execPath,
+        chrome_args_hint: dummyScript,
+        profile_dir: join(root, "profile-b"),
+        // Long endpoint timeout so launch is still in flight when we shut down.
+        launch_endpoint_timeout_ms: 20_000,
+        timeout_ms: 300,
+      } as never,
+    });
+    // Start an evaluation that triggers the launch, then shut down mid-launch.
+    const healthPromise = bridge.health();
+    const start = Date.now();
+    while (readMarkerPids().length === 0) {
+      if (Date.now() - start > 5_000) throw new Error("dummy browser did not spawn");
+      await sleep(10);
+    }
+    const pid = readMarkerPids()[0]!;
+    const shutdownStart = Date.now();
+    await bridge.shutdown();
+    const shutdownElapsed = Date.now() - shutdownStart;
+    // The teardown (SIGTERM -> SIGKILL, KILL_GRACE_MS = 350) finished fast.
+    expect(shutdownElapsed).toBeLessThan(700);
+    expect(await waitForGroupGone(pid, 2_000)).toBe(true);
+    expect(spawnedPid(bridge)).toBeNull();
+    await expect(healthPromise).resolves.toMatchObject({ status: "degraded" });
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// P0-2: web_bridge.js react scope re-check executes IMMEDIATELY before the write
+// ---------------------------------------------------------------------------
+
+describe("P0-2: web_bridge.js react re-checks the account scope immediately before writing", () => {
+  const bridgeAsset = readFileSync(resolve(here, "..", "assets", "web_bridge.js"), "utf8");
+
+  it("verifyScope() is called in the react handler before the CREATE/DELETE_REACTION write call", () => {
+    const reactStart = bridgeAsset.indexOf('if (request.method === "react")');
+    expect(reactStart).toBeGreaterThan(-1);
+    const reactBlock = bridgeAsset.slice(reactStart, reactStart + 3_000);
+    const verifyIdx = reactBlock.indexOf("verifyScope()", reactBlock.indexOf("if (request.dry_run)"));
+    const writeIdx = reactBlock.indexOf("await call(removing ? remove : create");
+    expect(verifyIdx).toBeGreaterThan(-1);
+    expect(writeIdx).toBeGreaterThan(-1);
+    // The scope re-check must happen AFTER the dry-run exit and BEFORE the
+    // mutation is dispatched.
+    expect(verifyIdx).toBeLessThan(writeIdx);
+  });
 });

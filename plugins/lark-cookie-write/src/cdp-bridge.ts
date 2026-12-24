@@ -37,8 +37,15 @@ import { PluginRpcError } from "@one-persona/plugin-sdk";
 
 /** Default per-call CDP evaluation timeout. */
 export const CDP_DEFAULT_TIMEOUT_MS = 30_000;
-/** Default delay before SIGKILL when tearing down a spawned browser. */
-const KILL_GRACE_MS = 3_000;
+/**
+ * Delay between SIGTERM and SIGKILL when tearing down a spawned browser.
+ *
+ * P0-4: must stay well under `op-contextd`'s `plugin.shutdown` grace
+ * (`crates/contextd/src/server.rs`: 800 ms) so the SIGTERM -> SIGKILL
+ * process-group teardown completes BEFORE the host kills the Node plugin
+ * process (which would otherwise orphan Chrome).
+ */
+export const KILL_GRACE_MS = 350;
 /** Maximum time to wait for a freshly spawned browser to expose its endpoint. */
 const LAUNCH_ENDPOINT_TIMEOUT_MS = 20_000;
 /** Cap on the page script source (the bundled bridge). */
@@ -144,14 +151,24 @@ export function validateMessengerUrl(raw: string): URL {
   );
 }
 
-/** Mirror of `playwright_worker.py:messenger_page`. */
+/**
+ * Mirror of `playwright_worker.py:messenger_page`, hardened with a path
+ * segment boundary.
+ *
+ * The old `startsWith` check let `/next/messenger-evil` (a different page on
+ * the same host) authorize a write on the messenger page's behalf. The
+ * expected path is normalized (trailing slashes removed) and the current
+ * path must either BE that path or be nested under it (`basePath + "/"`).
+ */
 export function isMessengerPage(currentUrl: string, expectedUrl: string): boolean {
   try {
     const current = new URL(currentUrl);
     const expected = new URL(expectedUrl);
     if (current.protocol !== expected.protocol) return false;
     if (current.host !== expected.host) return false;
-    return current.pathname.startsWith(expected.pathname.replace(/\/+$/, ""));
+    const basePath = expected.pathname.replace(/\/+$/, "");
+    if (basePath === "") return true; // expected root: any path on the host matches
+    return current.pathname === basePath || current.pathname.startsWith(basePath + "/");
   } catch {
     return false;
   }
@@ -178,6 +195,35 @@ const ACTION_NAMES: Record<string, string> = {
   react: "react",
 };
 
+/**
+ * Write methods whose delivery is ambiguous once they have been dispatched
+ * into the page runtime. `send` / `reply` / `react` all mutate state inside
+ * the page, so any in-page timeout / unconfirmed outcome must surface as
+ * `-32007 ambiguous_write` (never `accepted`, never `-32004`).
+ */
+const AMBIGUOUS_METHODS = new Set(["send", "reply", "react"]);
+
+/**
+ * Write statuses returned by `web_bridge.js` that mean "the write may or may
+ * not have landed". Anything else (e.g. `read_back_verified`, `accepted`) is
+ * a confirmed delivery.
+ */
+const AMBIGUOUS_BRIDGE_STATUSES = new Set(["unconfirmed", "timeout", "pending"]);
+
+/** Substrings that identify an in-page send/react timeout error label. */
+const IN_PAGE_TIMEOUT_PATTERN = /(timeout|timed[_\s-]?out|unconfirmed|pending)/i;
+
+/**
+ * Whether a bridge error label / status represents an in-page timeout or an
+ * unconfirmed delivery. Only short identifier-like labels can reach here
+ * (the bridge response parser sanitizes them).
+ */
+function isAmbiguousBridgeOutcome(method: string, label: string | null | undefined): boolean {
+  if (!AMBIGUOUS_METHODS.has(method)) return false;
+  if (!label) return false;
+  return AMBIGUOUS_BRIDGE_STATUSES.has(label.toLowerCase()) || IN_PAGE_TIMEOUT_PATTERN.test(label);
+}
+
 // ---------------------------------------------------------------------------
 // Public types / config
 // ---------------------------------------------------------------------------
@@ -193,6 +239,16 @@ export interface CdpBridgeConfig {
   profile_dir?: string;
   /** Chrome/Chromium executable used when `cdp_url` is not configured. */
   chrome_binary?: string;
+  /**
+   * Extra arguments appended after the standard Chrome flags (used by the
+   * P0-4 launch tests to run a dummy browser script through `node`).
+   */
+  chrome_args_hint?: string;
+  /**
+   * Max time to wait for a freshly launched browser to expose its CDP
+   * endpoint (default 20 s). Primarily useful for tests.
+   */
+  launch_endpoint_timeout_ms?: number;
   /** Run headless (default true). */
   headless?: boolean;
   /** Expected account scope; actions on a different account are refused. */
@@ -294,7 +350,14 @@ async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { signal: controller.signal, headers: { accept: "application/json" } });
+    // P0-1: never follow HTTP 3xx redirects. The CDP endpoint is loopback;
+    // a redirect to a non-loopback host would turn the bridge into an SSRF
+    // proxy. `redirect: "error"` makes `fetch` reject on any 3xx response.
+    const response = await fetch(url, {
+      redirect: "error",
+      signal: controller.signal,
+      headers: { accept: "application/json" },
+    });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
@@ -747,6 +810,18 @@ export class CdpBrowserBridge {
   private bridgeErrorToRpc(response: BridgeErrorResponse, method: string): PluginRpcError {
     const error = response.error ?? "messenger_request_failed";
     const actionName = ACTION_NAMES[method] ?? method;
+    // P0-2: an in-page send/react timeout or unconfirmed delivery means the
+    // write was already dispatched into the page and may have landed. Map it
+    // to `-32007 ambiguous_write` (never `-32004`, never `accepted`) so the
+    // gateway moves the approval to `awaiting_receipt` instead of treating it
+    // as a clean failure that could be retried.
+    if (isAmbiguousBridgeOutcome(method, error)) {
+      return new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.ambiguousWrite,
+        `ambiguous write: ${actionName} timed out in the browser page and the delivery is unconfirmed (${error})`,
+        { code: "ambiguous_write", action: method, reasoning: error },
+      );
+    }
     if (error === "messenger_account_changed" || error === "messenger_account_unavailable") {
       return new PluginRpcError(
         JSON_RPC_ERROR_CODES.plugin.authRequired,
@@ -825,26 +900,39 @@ export class CdpBrowserBridge {
     return socket;
   }
 
+  /**
+   * Resolve the URL of the page the write will actually run on.
+   *
+   * P0-1: `location.href` is evaluated on the **attached socket** and is the
+   * primary source of truth. `/json/list` is only consulted when the page
+   * cannot report its own location (e.g. a detached target), and its result is
+   * never allowed to authorize a write on a different attached tab: when the
+   * socket reports an explicit URL that differs from the listed target we
+   * trust the socket (and if the socket reports nothing, the listed target is
+   * only used to report `login_required`, not to grant access).
+   */
   private async currentPageUrl(socket: CdpSocket): Promise<string> {
-    const base = this.socketBase();
-    try {
-      const targets = await listTargets(base, Math.min(this.timeoutMs, 5_000));
-      const target = pickPageTarget(targets);
-      const listed = target && typeof target.url === "string" ? target.url : "";
-      if (listed) return listed;
-    } catch {
-      /* fall through to evaluating the page location */
-    }
     try {
       const result = await socket.send(
         "Runtime.evaluate",
         { expression: "location.href", returnByValue: true, awaitPromise: false },
         Math.min(this.timeoutMs, 5_000),
       );
-      return extractEvaluateString(result) ?? "";
+      const evaluated = extractEvaluateString(result);
+      if (evaluated) return evaluated;
     } catch {
-      return "";
+      /* fall through: the target cannot report its location */
     }
+    try {
+      const base = this.socketBase();
+      const targets = await listTargets(base, Math.min(this.timeoutMs, 5_000));
+      const target = pickPageTarget(targets);
+      const listed = target && typeof target.url === "string" ? target.url : "";
+      if (listed) return listed;
+    } catch {
+      /* no fallback URL available */
+    }
+    return "";
   }
 
   private socketBase(): string {
@@ -858,6 +946,12 @@ export class CdpBrowserBridge {
   }
 
   private async ensureBrowserEndpoint(): Promise<void> {
+    if (this.shuttingDown) {
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
+        "browser bridge is shutting down",
+      );
+    }
     if (this.spawned) return;
     if (this.config.cdp_url) return; // Attach mode.
     if (!this.launching) {
@@ -868,7 +962,14 @@ export class CdpBrowserBridge {
     await this.launching;
   }
 
-  /** Spawn Chrome/Chromium detached in its own process group. */
+  /**
+   * Spawn Chrome/Chromium detached in its own process group.
+   *
+   * P0-4: every failure path (spawn error, endpoint timeout, navigation
+   * error, or shutdown racing the launch) must tear down the freshly spawned
+   * process group and clear `this.spawned` before throwing, so no browser
+   * process is ever orphaned.
+   */
   private async launchBrowser(): Promise<void> {
     const profileDir = this.profileDir;
     await mkdir(profileDir, { recursive: true, mode: 0o700 });
@@ -877,15 +978,21 @@ export class CdpBrowserBridge {
     } catch {
       /* best effort on filesystems without POSIX modes */
     }
+    // Shutdown may have arrived while we were preparing the profile dir.
+    this.throwIfShuttingDown();
     const port = await pickEphemeralPort();
     const cdpBase = `http://127.0.0.1:${port}`;
     const headless = this.config.headless !== false;
     const candidates = chromeCandidates(this.config.chrome_binary);
     let lastError: unknown = null;
+    // Optional extra args run as the binary's leading arguments (e.g. a test
+    // dummy browser script passed to `node`).
+    const extraArgs = this.config.chrome_args_hint ? [this.config.chrome_args_hint] : [];
     for (const binary of candidates) {
+      this.throwIfShuttingDown();
       if (binary.includes("/") && !existsSync(binary)) continue;
       try {
-        const child = await spawnChrome(binary, port, profileDir, headless);
+        const child = await spawnChrome(binary, port, profileDir, headless, extraArgs);
         this.spawned = { child, pid: child.pid ?? -1, cdpBase };
         break;
       } catch (err) {
@@ -902,14 +1009,68 @@ export class CdpBrowserBridge {
         },
       );
     }
-    await this.waitForEndpoint(cdpBase, LAUNCH_ENDPOINT_TIMEOUT_MS);
-    await this.openMessengerTab();
+    const endpointTimeout =
+      typeof this.config.launch_endpoint_timeout_ms === "number" &&
+      Number.isFinite(this.config.launch_endpoint_timeout_ms) &&
+      this.config.launch_endpoint_timeout_ms > 0
+        ? Math.floor(this.config.launch_endpoint_timeout_ms)
+        : LAUNCH_ENDPOINT_TIMEOUT_MS;
+    try {
+      await this.waitForEndpoint(cdpBase, endpointTimeout);
+      this.throwIfShuttingDown();
+      await this.openMessengerTab();
+      this.throwIfShuttingDown();
+    } catch (err) {
+      // Any launch failure (or a shutdown that raced the launch) tears the
+      // process group down immediately and clears `this.spawned` so the next
+      // call retries cleanly instead of leaking a zombie browser.
+      await this.teardownSpawned();
+      throw err;
+    }
+  }
+
+  private throwIfShuttingDown(): void {
+    if (!this.shuttingDown) return;
+    throw new PluginRpcError(
+      JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
+      "browser bridge is shutting down",
+    );
+  }
+
+  /** Tear down `this.spawned` (if any) and clear it. Idempotent. */
+  private async teardownSpawned(): Promise<void> {
+    const spawned = this.spawned;
+    this.spawned = null;
+    if (!spawned) return;
+    await terminateProcessGroup(spawned.pid).catch(() => undefined);
+  }
+
+  /** Sleep up to `ms`, resolving early as soon as `shuttingDown` flips. */
+  private sleepUnlessShutdown(ms: number): Promise<void> {
+    if (this.shuttingDown) return Promise.resolve();
+    return new Promise<void>((resolveSleep) => {
+      const timer = setTimeout(() => {
+        clearInterval(poller);
+        resolveSleep();
+      }, ms);
+      const poller = setInterval(() => {
+        if (this.shuttingDown) {
+          clearTimeout(timer);
+          clearInterval(poller);
+          resolveSleep();
+        }
+      }, 10);
+    });
   }
 
   private async waitForEndpoint(cdpBase: string, timeoutMs: number): Promise<void> {
     const start = Date.now();
     let delay = 50;
     while (Date.now() - start < timeoutMs) {
+      // P0-4: bail out of the endpoint wait immediately when shutdown arrives
+      // so the launch teardown (and `shutdown()`'s await of `launching`)
+      // completes fast instead of waiting out the full 20 s launch timeout.
+      this.throwIfShuttingDown();
       const exitCode = this.spawned?.child.exitCode;
       if (exitCode !== null && exitCode !== undefined) {
         throw new PluginRpcError(
@@ -923,7 +1084,7 @@ export class CdpBrowserBridge {
       } catch {
         /* not ready yet */
       }
-      await new Promise((r) => setTimeout(r, delay));
+      await this.sleepUnlessShutdown(delay);
       delay = Math.min(delay * 2, 500);
     }
     throw new PluginRpcError(
@@ -1007,10 +1168,15 @@ export class CdpBrowserBridge {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.invalidateSocket();
-    const spawned = this.spawned;
-    this.spawned = null;
-    if (!spawned) return;
-    await terminateProcessGroup(spawned.pid).catch(() => undefined);
+    // P0-4: if a launch is in flight, wait for it to settle (it observes
+    // `shuttingDown` and tears down its own process group) and then kill
+    // anything it still managed to spawn. This closes the launch/shutdown
+    // race so no browser process group can be orphaned.
+    const launching = this.launching;
+    if (launching) {
+      await launching.catch(() => undefined);
+    }
+    await this.teardownSpawned();
   }
 }
 
@@ -1049,9 +1215,16 @@ async function terminateProcessGroup(pid: number): Promise<void> {
   }
 }
 
-function spawnChrome(binary: string, port: number, profileDir: string, headless: boolean): Promise<ChildProcess> {
+function spawnChrome(
+  binary: string,
+  port: number,
+  profileDir: string,
+  headless: boolean,
+  extraArgs: string[] = [],
+): Promise<ChildProcess> {
   return new Promise((resolveChild, reject) => {
     const args = [
+      ...extraArgs,
       "--remote-debugging-address=127.0.0.1",
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${profileDir}`,
@@ -1167,6 +1340,16 @@ function toWriteResult(request: BridgeWriteRequest, response: BridgeEvalResponse
   }
   const result = (response.result ?? {}) as Record<string, unknown>;
   const status = typeof result.status === "string" ? result.status : "accepted";
+  // P0-2: a successful-looking bridge response whose status is `unconfirmed`,
+  // `timeout` or `pending` is still an ambiguous write — the page runtime
+  // dispatched the write but could not confirm it. NEVER report `accepted`.
+  if (isAmbiguousBridgeOutcome(request.method, status)) {
+    throw new PluginRpcError(
+      JSON_RPC_ERROR_CODES.plugin.ambiguousWrite,
+      `ambiguous write: ${ACTION_NAMES[request.method] ?? request.method} was dispatched to the browser page but the in-page delivery is ${status}`,
+      { code: "ambiguous_write", action: request.method, reasoning: status },
+    );
+  }
   const messageId = typeof result.message_id === "string" && result.message_id ? result.message_id : undefined;
   const driverRef =
     request.method === "react"
@@ -1207,6 +1390,8 @@ function bridgeKey(config: CdpBridgeConfig): string {
     messenger_url: config.messenger_url ?? null,
     profile_dir: config.profile_dir ?? null,
     chrome_binary: config.chrome_binary ?? null,
+    chrome_args_hint: config.chrome_args_hint ?? null,
+    launch_endpoint_timeout_ms: config.launch_endpoint_timeout_ms ?? null,
     headless: config.headless ?? null,
     expected_scope: config.expected_scope ?? null,
     timeout_ms: config.timeout_ms ?? null,

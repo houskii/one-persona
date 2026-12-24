@@ -1953,6 +1953,13 @@ async (request, attachmentHandler) => {
       const removing = request.remove === true;
       const result = {chat_id: request.chat, message_id: request.message, type: request.type, remove: removing};
       if (request.dry_run) return done({...result, status: "prepared", already});
+      // P0-2: re-check the active account scope IMMEDIATELY before writing the
+      // reaction. The scope was verified when the request entered the page and
+      // again at `done()`, but an account switch during the preceding message
+      // read / reaction read-back must never let the reaction land on the
+      // wrong account. `verifyScope()` throws `messenger_account_changed`,
+      // which the bridge maps to `-32001 auth_required` before any write.
+      verifyScope();
       if (removing === already) {
         await call(removing ? remove : create, {messageId: request.message, type: request.type});
       }

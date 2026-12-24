@@ -119,6 +119,10 @@ export interface CookieWriteConfig {
   profile_dir?: string;
   /** Chrome/Chromium executable used when `cdp_url` is not configured. */
   chrome_binary?: string;
+  /** Extra leading args for the browser binary (tests only). */
+  chrome_args_hint?: string;
+  /** Max time to wait for a launched browser's CDP endpoint (default 20 s). */
+  launch_endpoint_timeout_ms?: number;
   /** Run the launched browser headless (default true). */
   headless?: boolean;
   /** Expected account scope; actions on a different account are refused. */
@@ -171,13 +175,41 @@ export function defaultProfileDir(): string {
   return join(homedir(), ".one-persona", "browser", "default");
 }
 
-/** Normalize a cookie file payload to a `Cookie` header value. */
+/**
+ * Characters that must never appear in a `Cookie` header value:
+ * CR/LF (HTTP response splitting / header injection and multiline leaks),
+ * NUL and other C0/C1 control characters.
+ */
+const UNSAFE_COOKIE_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * P0-3: reject a candidate cookie part or full header value containing CR,
+ * LF, NUL or any other control character. Returns the value unchanged when
+ * safe, or `null` when it must be rejected. Never echoes the offending value.
+ */
+function rejectUnsafeCookieValue(raw: string): string | null {
+  if (UNSAFE_COOKIE_CHARS.test(raw)) return null;
+  return raw;
+}
+
+/**
+ * Normalize a cookie file payload to a `Cookie` header value.
+ *
+ * P0-3: any raw or parsed cookie value containing CR/LF, NUL or other
+ * control characters is rejected outright (`null`) so a malicious or
+ * corrupted cookie file can never inject a second HTTP header or leak a
+ * multiline value.
+ */
 export function normalizeCookiePayload(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
     // Raw `name=value; name2=value2` string.
-    return trimmed;
+    // P0-3: a raw cookie file may legitimately end with a single trailing
+    // newline; strip that one line terminator and reject any OTHER control
+    // character (embedded `\n`/`\r`/NUL would inject a second HTTP header).
+    const withoutTrailingNewline = raw.replace(/[\r\n]+$/, "");
+    return rejectUnsafeCookieValue(withoutTrailingNewline) === null ? null : trimmed;
   }
   let parsed: unknown;
   try {
@@ -192,25 +224,40 @@ export function normalizeCookiePayload(raw: string): string | null {
         const name = (item as { name?: unknown }).name;
         const value = (item as { value?: unknown }).value;
         if (typeof name === "string" && name && value !== undefined) {
-          parts.push(`${name}=${String(value)}`);
+          const pair = `${name}=${String(value)}`;
+          if (rejectUnsafeCookieValue(pair) === null) return null;
+          parts.push(pair);
         }
       }
     }
-    return parts.length > 0 ? parts.join("; ") : null;
+    if (parts.length === 0) return null;
+    return rejectUnsafeCookieValue(parts.join("; "));
   }
   if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
-    if (typeof obj.cookie === "string" && obj.cookie.trim()) return obj.cookie.trim();
-    if (typeof obj.cookies === "string" && obj.cookies.trim()) return obj.cookies.trim();
+    // P0-3: validate the RAW string before trimming — `trim()` would silently
+    // strip a trailing `\r\n` and hide a multiline/injection payload. Any
+    // control character anywhere in the raw value rejects the whole payload.
+    if (typeof obj.cookie === "string" && obj.cookie.trim()) {
+      if (rejectUnsafeCookieValue(obj.cookie) === null) return null;
+      return obj.cookie.trim();
+    }
+    if (typeof obj.cookies === "string" && obj.cookies.trim()) {
+      if (rejectUnsafeCookieValue(obj.cookies) === null) return null;
+      return obj.cookies.trim();
+    }
     if (Array.isArray(obj.cookies)) return normalizeCookiePayload(JSON.stringify(obj.cookies));
     // Flat map of name -> value.
     const parts: string[] = [];
     for (const [name, value] of Object.entries(obj)) {
       if (typeof value === "string" || typeof value === "number") {
-        parts.push(`${name}=${String(value)}`);
+        const pair = `${name}=${String(value)}`;
+        if (rejectUnsafeCookieValue(pair) === null) return null;
+        parts.push(pair);
       }
     }
-    return parts.length > 0 ? parts.join("; ") : null;
+    if (parts.length === 0) return null;
+    return rejectUnsafeCookieValue(parts.join("; "));
   }
   return null;
 }
@@ -230,6 +277,9 @@ export async function readCookieFromFile(path: string): Promise<string | null> {
  */
 export function isUsableCookie(cookie: string | null): boolean {
   if (!cookie) return false;
+  // P0-3: a cookie header containing CR/LF/NUL/control characters is never
+  // usable, no matter how many valid-looking `name=value` pairs it holds.
+  if (rejectUnsafeCookieValue(cookie) === null) return false;
   return cookie.split(";").some((part) => {
     const idx = part.indexOf("=");
     if (idx <= 0) return false;
@@ -296,6 +346,10 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         setIfUnset("messenger_url", applyString(cfg, "messenger_url"));
         setIfUnset("profile_dir", applyString(cfg, "profile_dir"));
         setIfUnset("chrome_binary", applyString(cfg, "chrome_binary"));
+        setIfUnset("chrome_args_hint", applyString(cfg, "chrome_args_hint"));
+        if (typeof cfg.launch_endpoint_timeout_ms === "number" && Number.isFinite(cfg.launch_endpoint_timeout_ms)) {
+          setIfUnset("launch_endpoint_timeout_ms", cfg.launch_endpoint_timeout_ms);
+        }
         setIfUnset("expected_scope", applyString(cfg, "expected_scope"));
         if (typeof cfg.headless === "boolean") setIfUnset("headless", cfg.headless);
         if (typeof cfg.timeout_ms === "number" && Number.isFinite(cfg.timeout_ms)) {
@@ -383,6 +437,8 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         messenger_url: runtime.config.messenger_url,
         profile_dir: runtime.config.profile_dir,
         chrome_binary: runtime.config.chrome_binary,
+        chrome_args_hint: runtime.config.chrome_args_hint,
+        launch_endpoint_timeout_ms: runtime.config.launch_endpoint_timeout_ms,
         headless: runtime.config.headless,
         expected_scope: runtime.config.expected_scope,
         timeout_ms: runtime.config.timeout_ms,
@@ -473,11 +529,14 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         },
         body: JSON.stringify(body),
       });
-    } catch (err) {
+    } catch {
       // The request may have reached the server: signal an ambiguous write.
+      // P0-3: only a sanitized label is surfaced — never the raw fetch error
+      // message, which could echo request headers (including the Cookie
+      // header) or a cookie value fragment.
       throw new PluginRpcError(
         JSON_RPC_ERROR_CODES.plugin.ambiguousWrite,
-        `lark-cookie-write: network error while ${name}: ${(err as Error).message}`,
+        `lark-cookie-write: network error while ${name}`,
         { code: "ambiguous_write" },
       );
     }
