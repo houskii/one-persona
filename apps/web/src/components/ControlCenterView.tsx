@@ -26,6 +26,7 @@ import { RefreshIcon } from "./Icons";
 export interface ControlCenterViewProps {
   onToast: (message: string) => void;
   refreshTick: number;
+  onSignOut?: () => void;
 }
 
 const HEALTH_TONE: Record<string, string> = { ok: "ok", auth_required: "warn", unimplemented: "muted", error: "danger" };
@@ -43,7 +44,7 @@ function policyLabel(source: SourceInfo): string {
   return `${mode}${transport}${source.write_enabled === false ? ` · ${copy.ccPolicyDisabled}` : ""}`;
 }
 
-export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewProps) {
+export function ControlCenterView({ onToast, refreshTick, onSignOut }: ControlCenterViewProps) {
   // ---- Plugins & sources ----
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [sources, setSources] = useState<SourceInfo[]>([]);
@@ -268,7 +269,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
         <div className="wb-graph-toolbar">
           <button
             type="button"
-            className="wb-btn sm"
+            className="workbench-action"
             onClick={() => {
               void loadCore();
               void loadScheduler();
@@ -278,6 +279,16 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
           >
             <RefreshIcon size={13} /> {copy.ccRefreshAll}
           </button>
+          {onSignOut ? (
+            <button
+              type="button"
+              className="workbench-action danger"
+              onClick={onSignOut}
+              data-testid="signout-button"
+            >
+              {copy.signOut}
+            </button>
+          ) : null}
         </div>
       </div>
 

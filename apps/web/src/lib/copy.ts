@@ -30,11 +30,11 @@ export const copy = {
   loginFormLabel: "登录",
   loginPasscodeAria: "口令",
   loginPairingAria: "一次性配对码",
-  // Tabs (single-row segmented pill, legacy labels)
+  // Tabs (legacy 3-space segmented pill + top-right 偏好)
   tabMessages: "消息空间",
   tabGraph: "情报中心",
-  tabApprovals: "审批与自动化",
-  tabControl: "插件与计划",
+  tabApprovals: "分身引擎",
+  tabControl: "偏好",
   // Channel selector
   allChannels: "全渠道融合",
   allChannelsShort: "全渠道",
@@ -84,13 +84,24 @@ export const copy = {
   workbenchLoading: "加载中…",
   workbenchSyncing: "同步中…",
   workbenchSelectConversation: "选择一个会话以查看消息时间线。",
-  workbenchComposerPlaceholderWritable: "输入消息内容，提交审批后发送…",
+  workbenchComposerPlaceholderWritable: "写一条回复…",
   workbenchComposerPlaceholderReadOnly: "只读频道（当前源未开启写入）",
   workbenchComposerAria: "消息内容",
-  workbenchComposerHintWritable: "⌘↵ 发送 · 将创建 L4 审批提案",
-  workbenchComposerHintReadOnly: "已锁定 · write_mode: none",
+  workbenchComposerHintWritable: "⌘ + Enter 发送 · 将创建 L4 审批提案",
+  workbenchComposerHintReadOnly: "已锁定 · 当前源仅允许只读",
   workbenchSubmit: "发送",
   workbenchProposing: "提交中…",
+  workbenchContextAnalyzeNow: "立即分析本会话",
+  workbenchContextAnalyzing: "分析中…",
+  workbenchContextShareAgent: "✦ 分享上下文到 Agent",
+  workbenchContextBackfill: "按时间范围历史补分析",
+  workbenchContextQuickCollab: "快捷协同",
+  workbenchContextLatestTopics: "本会话最新话题",
+  workbenchContextTopicsHint: "点击下方话题直接原地展开",
+  workbenchContextAnalyzed: "已分析",
+  workbenchContextWaiting: "等待分析",
+  workbenchStatusListening: "监听中",
+  workbenchStatusReadOnly: "只读监听",
   workbenchAgentChat: "AI 对话",
   workbenchAgentChatOpenTitle: "打开 AI 助手对话",
   workbenchZen: "专注模式",
@@ -573,6 +584,7 @@ export function fullTime(ms: number | undefined | null): string {
 
 const SOURCE_LABELS: Record<string, string> = {
   all: copy.allChannels,
+  lark: "飞书 · Lark",
   wechat: "微信 · WeChat",
 };
 
@@ -583,6 +595,7 @@ export function sourceLabel(sourceId: string): string {
 
 /** Compact inline label used for the tiny cross-source dot in the roster. */
 export function sourceShortLabel(sourceId: string): string {
+  if (sourceId === "lark") return "飞书";
   if (sourceId === "wechat") return "微信";
   if (sourceId === "all") return "全渠道";
   return sourceId;
@@ -590,13 +603,15 @@ export function sourceShortLabel(sourceId: string): string {
 
 /** A short source subtitle for the channel selector. */
 export function sourceSubLabel(sourceId: string): string {
+  if (sourceId === "lark") return "本地数据源实时连接";
   if (sourceId === "wechat") return "独立分身通道与本地镜像扩展位";
-  return `${sourceLabel(sourceId)} 频道`;
+  return `${sourceLabel(sourceId)} 本地数据源实时连接`;
 }
 
-/** Legacy channel icon badge glyphs: 微 for wechat, 全 for all; callers fall back to the label's initial. */
+/** Legacy channel icon badge glyphs: 飞 for lark, 微 for wechat, 全 for all; callers fall back to the label's initial. */
 export function channelGlyph(sourceId: string): string {
   if (sourceId === "all") return "全";
+  if (sourceId === "lark") return "飞";
   if (sourceId === "wechat") return "微";
   return "";
 }

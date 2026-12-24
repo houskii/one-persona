@@ -587,10 +587,10 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
   box-shadow: 0 6px 16px -6px var(--signal-ring);
 }
 
-/* Exactly one sub-view at a time in normal flow */
-.analysis-subview-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1 1 auto; }
+/* Exactly one sub-view at a time in normal flow — flex-shrink: 0 so `.wb-graph-layout` scrolls cleanly */
+.analysis-subview-panel { display: flex; flex-direction: column; min-width: 0; flex: 1 0 auto; }
 .wb-graph-panel {
-  display: flex; flex-direction: column; min-width: 0; gap: 0;
+  display: flex; flex-direction: column; min-width: 0; gap: 0; flex: none;
   background: var(--glass); border: 1px solid var(--glass-border); border-radius: var(--r-island);
   backdrop-filter: blur(32px) saturate(185%); -webkit-backdrop-filter: blur(32px) saturate(185%);
   box-shadow: var(--shadow-island); overflow: hidden; padding: 14px;
@@ -948,7 +948,7 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
 
 /* ---- Phase 6B: Historical Backfill & Custom Analysis panel ---- */
 .wb-analysis-panel {
-  display: flex; flex-direction: column; gap: 10px; padding: 0 0 4px;
+  display: flex; flex-direction: column; gap: 10px; padding: 0 0 4px; flex: none;
   border-radius: var(--r-island); background: var(--glass); border: 1px solid var(--glass-border);
   backdrop-filter: blur(32px) saturate(185%); -webkit-backdrop-filter: blur(32px) saturate(185%);
   box-shadow: var(--shadow-island); overflow: hidden;

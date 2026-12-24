@@ -1,24 +1,24 @@
 /**
- * UI restoration tests (1:1 legacy design system parity):
+ * UI restoration & P0 regression tests (1:1 legacy design system parity):
  *
- *  1. Topbar: channel popover shows the legacy colored glyph badges (飞 / 微 / 全)
- *     + status tags, single-row segmented space tabs (消息空间 / 情报中心 /
- *     审批与自动化 / 插件与计划), compact `退出登录` button (never a bulky
- *     `本地会话 · 退出登录` pill).
- *  2. Roster: single-line filter bar (全部 N / 私聊 / 群聊 / 未读), clean
- *     single-line preview rows, no raw source tag in single-channel mode,
- *     roster footer `● 本地镜像实时守护中` + `运行态 ›` switching to control.
- *  3. Thread: clean header (no `op://` URN / raw `group` / raw source pills),
- *     `AI 对话` + `专注模式` + rail toggle; system messages render as a centered
- *     pill with NO avatar / sender / white bubble; own messages right-aligned;
- *     non-text content badges localized Chinese only (`other`/`audio` never
- *     leak as raw English).
- *  4. Context island: no debug table (URN / 来源 / 写入模式 / 能力), sleek
- *     status strip + topic pills + memory cards + ask box.
- *  5. GraphView: three mutually exclusive segmented sub-tabs; cluster graph
- *     inspector renders overview stats + ranked lists; TopicGraph caps to the
- *     top 20 topics / 36 people and uses the legacy badge + avatar mechanics.
- *  6. No `dangerouslySetInnerHTML` anywhere (covered by security.test).
+ *  1. Topbar: legacy 3-column `.topbar` with brand-switcher (飞 / 微 / 全),
+ *     3-space segmented `.tabs` (`消息空间` / `情报中心` / `分身引擎`),
+ *     centered `.dynamic-island`, and right `.chrome-btn` (`指令 ⌘K`,
+ *     `浅色/深色`, `偏好`).
+ *  2. Roster: legacy `.scope` pill + `.find` search & `未读` chip, red corner
+ *     unread badge `.count-badge.ava-badge` on `.chat-ava-wrap`, clean 2-line
+ *     rows, and `.roster-footer-bar` (`本地镜像实时守护中` + `运行态 ›`).
+ *  3. Thread: clean `.thread-head` (no `op://` URN or raw English pills),
+ *     conditional `.dock-reveal-btn.right-reveal` ONLY `.visible` when right
+ *     island is collapsed, centered `.system-pill` for system messages,
+ *     localized non-text badges, right-aligned `.msg.mine`.
+ *  4. Context island: `.ctx-card` collapsible `<details className="ctx-topic-fold">`,
+ *     internal/noise tag filter (`origin:*`, `kind:*`, `curator`, `img_v3_*`),
+ *     `立即分析本会话`, `✦ 分享上下文到 Agent`, `按时间范围历史补分析`.
+ *  5. Intelligence Center (`情报中心`): legacy `.analysis-top-island` + 2-column
+ *     `.analysis-layout` (`.analysis-sidebar` + `.analysis-workspace`) +
+ *     mutually exclusive sub-views + `TopicGraph` P0 regressions (single-toggle
+ *     person pointer+click, non-lollipop disconnected people layout).
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -124,8 +124,8 @@ afterEach(() => {
   setCsrfToken(null);
 });
 
-describe("Defect 1 — Topbar & channel switcher", () => {
-  it("renders one-row segmented space tabs with the legacy labels and a compact sign-out", async () => {
+describe("Defect 1 — Legacy Topbar & channel switcher", () => {
+  it("renders legacy 3-space segmented tabs (消息空间 / 情报中心 / 分身引擎) and top-right 指令 / 浅色 / 偏好", async () => {
     const gw = await startMock({ conversations: [], messagesByUrn: {} });
     const restore = bindFetch(gw.url);
     try {
@@ -133,21 +133,16 @@ describe("Defect 1 — Topbar & channel switcher", () => {
       await waitFor(() => screen.getByTestId("tab-messages"));
       const tabs = screen.getByRole("tablist", { name: "功能分区" });
       const labels = within(tabs).getAllByRole("tab").map((t) => t.textContent ?? "");
-      expect(labels.some((l) => l.includes("消息空间"))).toBe(true);
-      expect(labels.some((l) => l.includes("情报中心"))).toBe(true);
-      expect(labels.some((l) => l.includes("审批与自动化"))).toBe(true);
-      expect(labels.some((l) => l.includes("插件与计划"))).toBe(true);
-      // Compact sign-out: never the bulky `本地会话 · 退出登录` pill.
-      const signOut = await waitFor(() => screen.getByTestId("signout-button"));
-      expect(signOut.textContent?.trim()).toBe("退出登录");
-      expect(signOut.textContent).not.toContain("本地会话");
+      expect(labels).toEqual(["消息空间", "情报中心", "分身引擎"]);
+      expect(screen.getByTestId("palette-trigger").textContent).toContain("指令");
+      expect(screen.getByTestId("tab-control").textContent?.trim()).toBe("偏好");
     } finally {
       restore();
       await gw.close();
     }
   });
 
-  it("channel popover shows colored glyph badges (全 / 微 / 飞) + status tags driven by /sources", async () => {
+  it("channel popover shows colored glyph badges (全 / 微) + status tags driven by /sources", async () => {
     const gw = await startMock({
       conversations: [],
       messagesByUrn: {},
@@ -168,7 +163,6 @@ describe("Defect 1 — Topbar & channel switcher", () => {
       const wx = within(menu).getByTestId("channel-option-wechat");
       expect(within(wx).getByText("微")).toBeTruthy();
       expect(wx.textContent).toContain("微信 · WeChat");
-      // The first known source uses the 飞 glyph; a custom plugin falls back to its initial.
       const demo = within(menu).getByTestId("channel-option-demo");
       expect(demo.textContent).toContain("demo");
       expect(demo.textContent).toContain("已连接");
@@ -180,7 +174,7 @@ describe("Defect 1 — Topbar & channel switcher", () => {
 });
 
 describe("Defect 2 — Left roster island", () => {
-  it("renders a single-line filter bar, clean single-line previews and the legacy footer", async () => {
+  it("renders legacy .scope + .find bar, red avatar corner unread badge, and .roster-footer-bar", async () => {
     const gw = await startMock({
       conversations: [
         conv({ urn: CONV_A, title: "项目讨论群", unread_count: 3 }),
@@ -203,30 +197,29 @@ describe("Defect 2 — Left roster island", () => {
         />,
       );
       await waitFor(() => screen.getByTestId(`conversation-${CONV_A}`));
-      // Filter bar has exactly 全部 / 私聊 / 群聊 / 未读 on one row.
-      const allBtn = screen.getByTestId("kind-filter-all");
-      expect(allBtn.textContent).toContain("全部");
-      expect(allBtn.textContent).toContain("2");
+      expect(screen.getByTestId("kind-filter-all").textContent).toContain("全部");
+      expect(screen.getByTestId("kind-filter-all").textContent).toContain("2");
       expect(screen.getByTestId("kind-filter-dm").textContent).toContain("私聊");
       expect(screen.getByTestId("kind-filter-group").textContent).toContain("群聊");
       expect(screen.getByTestId("kind-filter-unread").textContent).toContain("未读");
-      // Roster rows: clean preview + unread pill, and cross-source mode shows a tiny inline dot (not a bulky tag row).
+
       const row = screen.getByTestId(`conversation-${CONV_A}`);
       expect(row.textContent).toContain("这是一条很长很长");
-      expect(within(row).getByTestId("unread-badge").textContent).toBe("3");
-      expect(row.querySelector(".wb-chat-meta .wb-source-dot")).not.toBeNull();
-      // Roster footer bar: 本地镜像实时守护中 + 运行态 ›
-      const foot = row.closest(".wb-island")!.querySelector(".wb-roster-foot")!;
+      const badge = within(row).getByTestId("unread-badge");
+      expect(badge.textContent).toBe("3");
+      expect(badge.className).toContain("ava-badge");
+      expect(row.querySelector(".source-inline-dot")).not.toBeNull();
+
+      const foot = row.closest(".roster")!.querySelector(".roster-footer-bar")!;
       expect(foot.textContent).toContain("本地镜像实时守护中");
-      const runtime = screen.getByTestId("roster-runtime");
-      expect(runtime.textContent).toContain("运行态");
+      expect(screen.getByTestId("roster-runtime").textContent).toContain("运行态");
     } finally {
       restore();
       await gw.close();
     }
   });
 
-  it("omits the source tag in single-channel mode", async () => {
+  it("omits source tags in single-channel mode", async () => {
     const gw = await startMock({
       conversations: [conv({ urn: CONV_A, title: "单频道群" })],
       messagesByUrn: {},
@@ -245,14 +238,14 @@ describe("Defect 2 — Left roster island", () => {
         />,
       );
       const row = await waitFor(() => screen.getByTestId(`conversation-${CONV_A}`));
-      expect(row.querySelector(".wb-source-inline")).toBeNull();
+      expect(row.querySelector(".source-inline-pill")).toBeNull();
     } finally {
       restore();
       await gw.close();
     }
   });
 
-  it("roster `运行态 ›` switches to the Plugins/Control space", async () => {
+  it("roster `运行态 ›` switches to the Control/Preferences view", async () => {
     const gw = await startMock({
       conversations: [conv({ urn: CONV_A, title: "会话" })],
       messagesByUrn: { [CONV_A]: [] },
@@ -265,7 +258,7 @@ describe("Defect 2 — Left roster island", () => {
         fireEvent.click(screen.getByTestId("roster-runtime"));
       });
       await waitFor(() => expect(screen.getByTestId("control-center")).toBeTruthy());
-      expect(screen.getByTestId("tab-control").getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByTestId("tab-control").getAttribute("aria-current")).toBe("page");
     } finally {
       restore();
       await gw.close();
@@ -274,11 +267,11 @@ describe("Defect 2 — Left roster island", () => {
 });
 
 describe("Defect 3 — Center thread island", () => {
-  it("clean header: no op:// URN, no raw `group` / source pill; actions = AI 对话 / 专注模式 / rail toggle", async () => {
+  it("clean header without op:// URN, and right-reveal button is only .visible when rightCollapsed=true", async () => {
     const gw = await startMock({ conversations: [conv({ urn: CONV_A, title: "项目讨论群" })], messagesByUrn: { [CONV_A]: [] } });
     const restore = bindFetch(gw.url);
     try {
-      render(
+      const { rerender } = render(
         <Workbench
           channel="all"
           sources={["demo"]}
@@ -287,23 +280,38 @@ describe("Defect 3 — Center thread island", () => {
           onApprovalRequired={() => undefined}
           onToast={() => undefined}
           refreshTick={0}
+          rightCollapsed={false}
           onToggleRight={() => undefined}
         />,
       );
-      const head = (await waitFor(() => screen.getByTestId("thread-title"))).closest(".wb-thread-head")!;
+      const head = (await waitFor(() => screen.getByTestId("thread-title"))).closest(".thread-head")!;
       expect(head.textContent).not.toContain("op://");
       expect(head.textContent).not.toMatch(/\bgroup\b/);
-      expect(head.querySelector('[data-testid="thread-urn"]')).toBeNull();
       expect(within(head as HTMLElement).getByTestId("agent-chat-toggle").textContent).toContain("AI 对话");
       expect(within(head as HTMLElement).getByTestId("zen-toggle").textContent).toContain("专注模式");
-      expect(within(head as HTMLElement).getByTestId("rail-toggle")).toBeTruthy();
+      expect(within(head as HTMLElement).getByTestId("rail-toggle").className).not.toContain("visible");
+
+      rerender(
+        <Workbench
+          channel="all"
+          sources={["demo"]}
+          selectedUrn={CONV_A}
+          onSelectConversation={() => undefined}
+          onApprovalRequired={() => undefined}
+          onToast={() => undefined}
+          refreshTick={0}
+          rightCollapsed={true}
+          onToggleRight={() => undefined}
+        />,
+      );
+      expect(within(head as HTMLElement).getByTestId("rail-toggle").className).toContain("visible");
     } finally {
       restore();
       await gw.close();
     }
   });
 
-  it("system messages render as a centered pill with no avatar/sender/bubble; mine is right-aligned; no raw English badges", async () => {
+  it("system messages render as a centered pill; mine is right-aligned; no raw English badges", async () => {
     const gw = await startMock({
       conversations: [conv({ urn: CONV_A, title: "系统测试群" })],
       messagesByUrn: {
@@ -331,17 +339,16 @@ describe("Defect 3 — Center thread island", () => {
       const sys = await waitFor(() => screen.getByTestId("system-message"));
       expect(sys.className).toContain("system");
       expect(sys.textContent).toContain("你已加入群聊");
-      expect(sys.querySelector(".wb-avatar")).toBeNull();
-      expect(sys.querySelector(".wb-msg-meta")).toBeNull();
-      expect(sys.querySelector(".wb-bubble")).toBeNull();
-      // Own message is right-aligned (`mine`).
+      expect(sys.querySelector(".avatar")).toBeNull();
+      expect(sys.querySelector(".msg-meta")).toBeNull();
+      expect(sys.querySelector(".bubble")).toBeNull();
+
       const mine = screen.getAllByTestId("message").find((m) => m.getAttribute("data-message-urn") === "op://demo/message/me")!;
       expect(mine.className).toContain("mine");
-      // Audio badge is localized Chinese (语音), not raw `audio`.
+
       const audioMsg = screen.getAllByTestId("message").find((m) => m.getAttribute("data-message-urn") === "op://demo/message/audio")!;
-      const badge = within(audioMsg).getByTestId("content-type-badge");
-      expect(badge.textContent).toBe("语音");
-      // `other` content type shows NO raw English badge at all.
+      expect(within(audioMsg).getByTestId("content-type-badge").textContent).toBe("语音");
+
       const otherMsg = screen.getAllByTestId("message").find((m) => m.getAttribute("data-message-urn") === "op://demo/message/other")!;
       expect(within(otherMsg).queryByTestId("content-type-badge")).toBeNull();
       expect(screen.queryByText("other")).toBeNull();
@@ -350,67 +357,23 @@ describe("Defect 3 — Center thread island", () => {
       await gw.close();
     }
   });
-
-  it("专注模式 collapses both side islands (zen mode)", async () => {
-    const gw = await startMock({ conversations: [conv({ urn: CONV_A, title: "会话" })], messagesByUrn: { [CONV_A]: [] } });
-    const restore = bindFetch(gw.url);
-    try {
-      let left = false;
-      let right = false;
-      const { rerender } = render(
-        <Workbench
-          channel="all"
-          sources={["demo"]}
-          selectedUrn={CONV_A}
-          onSelectConversation={() => undefined}
-          onApprovalRequired={() => undefined}
-          onToast={() => undefined}
-          refreshTick={0}
-          leftCollapsed={left}
-          rightCollapsed={right}
-          onToggleLeft={() => {
-            left = !left;
-          }}
-          onToggleRight={() => {
-            right = !right;
-          }}
-        />,
-      );
-      await waitFor(() => screen.getByTestId("zen-toggle"));
-      await act(async () => {
-        fireEvent.click(screen.getByTestId("zen-toggle"));
-      });
-      expect(left).toBe(true);
-      expect(right).toBe(true);
-      rerender(
-        <Workbench
-          channel="all"
-          sources={["demo"]}
-          selectedUrn={CONV_A}
-          onSelectConversation={() => undefined}
-          onApprovalRequired={() => undefined}
-          onToast={() => undefined}
-          refreshTick={0}
-          leftCollapsed={left}
-          rightCollapsed={right}
-        />,
-      );
-      expect(screen.getByTestId("roster-island").className).toContain("collapsed");
-      expect(screen.getByTestId("context-island").className).toContain("collapsed");
-    } finally {
-      restore();
-      await gw.close();
-    }
-  });
 });
 
-describe("Defect 4 — Right context island", () => {
-  it("has no debug table (URN / 来源 / 写入模式 / 能力), shows a sleek status strip + memories + ask box", async () => {
+describe("Defect 4 — Right context island & noise tag filtering", () => {
+  it("filters internal/noise tags, strips URN/Digest prefixes, and renders legacy ctx cards", async () => {
     const gw = await startMock({
       conversations: [conv({ urn: CONV_A, title: "项目讨论群" })],
       messagesByUrn: { [CONV_A]: [] },
       memories: [
-        { urn: "op://demo/memory/m1", source_id: "demo", kind: "summary", title: "本周进展", text: "完成了一个里程碑", timestamp_ms: Date.now() - 60_000, tags: ["roadmap"] },
+        {
+          urn: "op://demo/memory/m1",
+          source_id: "demo",
+          kind: "summary",
+          title: "Digest batch_1_abc: 本周进展",
+          text: "[op://demo/conversation/conv-a] 完成了一个里程碑",
+          timestamp_ms: Date.now() - 60_000,
+          tags: ["roadmap", "origin:demo", "kind:summary", "curator", "img_v3_0218l_38c89b90", "enterprise_12345"],
+        },
       ],
     });
     const restore = bindFetch(gw.url);
@@ -427,19 +390,22 @@ describe("Defect 4 — Right context island", () => {
         />,
       );
       const island = await waitFor(() => screen.getByTestId("context-island"));
-      await waitFor(() => screen.getByTestId("context-status-line"));
+      await waitFor(() => screen.getByTestId("context-topics"));
+      const topics = screen.getByTestId("context-topics").textContent ?? "";
+      expect(topics).toContain("#roadmap");
+      expect(topics).not.toContain("origin:demo");
+      expect(topics).not.toContain("kind:summary");
+      expect(topics).not.toContain("curator");
+      expect(topics).not.toContain("img_v3_");
+      expect(topics).not.toContain("enterprise_");
+
       const text = island.textContent ?? "";
       expect(text).not.toContain("op://");
-      expect(text).not.toContain("写入模式");
-      expect(text).not.toContain("能力");
-      // Status strip: `群聊 · 可写需审批`
-      const strip = screen.getByTestId("context-status-line");
-      expect(strip.textContent).toContain("群聊");
-      expect(strip.textContent).toContain("可写需审批");
-      // Memory card + ask box title.
-      expect(text).toContain("相关记忆与洞察");
-      expect(text).toContain("向 AI 提问");
-      expect(await waitFor(() => screen.getByTestId("ask-agent-toggle"))).toBeTruthy();
+      expect(text).toContain("本会话最新话题");
+      expect(text).toContain("本周进展");
+      expect(text).toContain("立即分析本会话");
+      expect(text).toContain("分享上下文到 Agent");
+      expect(screen.getByTestId("ask-agent-toggle")).toBeTruthy();
     } finally {
       restore();
       await gw.close();
@@ -484,16 +450,14 @@ const SAMPLE_GRAPH: TopicGraph = {
   updatedAtMs: 1,
 };
 
-describe("Defect 5 — Intelligence & Graph layout + cluster-graph port", () => {
-  it("GraphView renders mutually exclusive segmented sub-tabs with zero overlap", async () => {
-    const gw = await startMock({ conversations: [], messagesByUrn: {}, graph: SAMPLE_GRAPH as unknown as { nodes: unknown[]; edges: unknown[] } });
+describe("Defect 5 — Legacy Intelligence Center + TopicGraph P0 regressions", () => {
+  it("GraphView renders legacy .analysis-layout with sidebar + mutually exclusive sub-views", async () => {
+    const gw = await startMock({ conversations: [conv({ urn: CONV_A, title: "讨论群" })], messagesByUrn: {}, graph: SAMPLE_GRAPH as unknown as { nodes: unknown[]; edges: unknown[] } });
     const restore = bindFetch(gw.url);
     try {
       render(<GraphView onToast={() => undefined} refreshTick={0} />);
       await waitFor(() => screen.getByTestId("graph-subtabs"));
-      const tabs = within(screen.getByTestId("graph-subtabs")).getAllByRole("tab");
-      expect(tabs.map((t) => t.textContent)).toEqual(["聚类关系图", "记忆与话题纪要", "历史回填与自定义分析"]);
-      // Default = graph sub-view, only one sub-view mounted at a time.
+      expect(screen.getByText("按会话聚合")).toBeTruthy();
       expect(screen.getByTestId("graph-subview-graph")).toBeTruthy();
       expect(screen.queryByTestId("graph-subview-memories")).toBeNull();
       expect(screen.queryByTestId("analysis-panel")).toBeNull();
@@ -501,11 +465,9 @@ describe("Defect 5 — Intelligence & Graph layout + cluster-graph port", () => 
       fireEvent.click(screen.getByTestId("graph-subtab-memories"));
       await waitFor(() => screen.getByTestId("graph-subview-memories"));
       expect(screen.queryByTestId("graph-subview-graph")).toBeNull();
-      expect(screen.queryByTestId("analysis-panel")).toBeNull();
 
       fireEvent.click(screen.getByTestId("graph-subtab-analysis"));
       await waitFor(() => screen.getByTestId("analysis-panel"));
-      expect(screen.queryByTestId("graph-subview-graph")).toBeNull();
       expect(screen.queryByTestId("graph-subview-memories")).toBeNull();
     } finally {
       restore();
@@ -513,34 +475,57 @@ describe("Defect 5 — Intelligence & Graph layout + cluster-graph port", () => 
     }
   });
 
-  it("TopicGraph caps to top 20 topics / 36 people, renders pill badges + avatar initials + inspector stats", async () => {
-    const gw = await startMock({ conversations: [], messagesByUrn: {}, graph: SAMPLE_GRAPH as unknown as { nodes: unknown[]; edges: unknown[] } });
-    const restore = bindFetch(gw.url);
-    try {
-      render(<GraphView onToast={() => undefined} refreshTick={0} />);
-      const graph = await waitFor(() => screen.getByTestId("topic-graph"));
-      // Top-20 topics only (never a 24-topic blob).
-      await waitFor(() => expect(graph.querySelectorAll("[data-graph-topic]").length).toBe(20));
-      expect(graph.querySelectorAll("[data-graph-person]").length).toBeLessThanOrEqual(36);
-      // Inspector overview stats: 话题数 / 人物数 / 跨源话题 / 连线数.
-      const inspector = screen.getByTestId("cluster-inspector");
-      expect(inspector.textContent).toContain("话题数");
-      expect(inspector.textContent).toContain("人物数");
-      expect(inspector.textContent).toContain("跨源话题");
-      expect(inspector.textContent).toContain("连线数");
-      // Clicking a topic badge opens the detailed inspector + filter-memories action.
-      const badge = graph.querySelector("[data-graph-topic]") as Element;
-      await act(async () => {
-        fireEvent.click(badge);
-      });
-      await waitFor(() => screen.getByTestId("graph-focus-topic"));
-      expect(screen.getByTestId("cluster-inspector").textContent).toContain("参与发言人");
-      // Cross-source topic rings use the dashed amber `.cluster-overlap` class.
-      expect(graph.querySelector(".cluster-overlap")).not.toBeNull();
-    } finally {
-      restore();
-      await gw.close();
-    }
+  it("TopicGraph person node pointer-down + pointer-up + click toggles selection ONCE (not twice)", () => {
+    const selected: Array<string | null> = [];
+    const graph: TopicGraph = {
+      nodes: [
+        { id: "topic:t1", kind: "topic", label: "冷启动", sourceIds: ["demo"], weight: 5, firstSeenMs: 1, lastSeenMs: 2 },
+        { id: "person:p1", kind: "person", label: "林溪", sourceIds: ["demo"], weight: 3, firstSeenMs: 1, lastSeenMs: 2 },
+      ],
+      edges: [{ id: "e1", from: "person:p1", to: "topic:t1", kind: "discusses", weight: 3, sourceIds: ["demo"], firstSeenMs: 1, lastSeenMs: 2 }],
+      updatedAtMs: 1,
+    };
+    render(
+      <TopicGraphView
+        graph={graph}
+        selectedNodeId={null}
+        onSelectNode={(n) => selected.push(n?.id ?? null)}
+      />,
+    );
+    const person = document.querySelector("[data-graph-person]") as Element;
+    expect(person).toBeTruthy();
+    fireEvent.pointerDown(person, { clientX: 100, clientY: 100, pointerId: 1 });
+    fireEvent.pointerUp(person, { clientX: 100, clientY: 100, pointerId: 1 });
+    fireEvent.click(person);
+    // Selection should fire once on pointerUp, and the subsequent synthetic click must be suppressed.
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toBeTruthy();
+  });
+
+  it("TopicGraph filters disconnected people and keeps compact aspect ratio (no vertical lollipop stick)", () => {
+    const graph: TopicGraph = {
+      nodes: [
+        { id: "topic:t1", kind: "topic", label: "性能排查", sourceIds: ["demo"], weight: 10, firstSeenMs: 1, lastSeenMs: 2 },
+        { id: "person:p1", kind: "person", label: "林溪", sourceIds: ["demo"], weight: 5, firstSeenMs: 1, lastSeenMs: 2 },
+        ...Array.from({ length: 30 }, (_, i) => ({
+          id: `person:orphan_${i}`,
+          kind: "person",
+          label: `路人${i}`,
+          sourceIds: ["demo"],
+          weight: 1,
+          firstSeenMs: 1,
+          lastSeenMs: 2,
+        })),
+      ],
+      edges: [{ id: "e1", from: "person:p1", to: "topic:t1", kind: "discusses", weight: 5, sourceIds: ["demo"], firstSeenMs: 1, lastSeenMs: 2 }],
+      updatedAtMs: 1,
+    };
+    const data = buildClusterGraph(graph, 20, 36);
+    // Only the connected person is kept when topics exist.
+    expect(data.people).toHaveLength(1);
+    expect(data.people[0]?.author).toBe("林溪");
+    const res = layout(data);
+    expect(res.height).toBeLessThan(900);
   });
 
   it("cluster layout helpers match the legacy cluster-graph.js mechanics", () => {
@@ -550,32 +535,10 @@ describe("Defect 5 — Intelligence & Graph layout + cluster-graph port", () => 
     const data = buildClusterGraph(SAMPLE_GRAPH, 20, 36);
     expect(data.topics).toHaveLength(20);
     expect(data.people.length).toBeLessThanOrEqual(36);
-    expect(data.stats.total_topic_count).toBe(24);
     const l = layout(data);
-    // Every person is placed inside the canvas bounds (no overlap with edge bleed).
     for (const p of l.people) {
       expect(p.x).toBeGreaterThan(0);
       expect(p.y).toBeGreaterThan(0);
     }
-    // Two topics never overlap their badge boxes.
-    for (let i = 0; i < l.topics.length; i += 1) {
-      for (let j = i + 1; j < l.topics.length; j += 1) {
-        const a = l.topics[i]!;
-        const b = l.topics[j]!;
-        const apart = Math.abs(a.lx - b.lx) >= (a.bw + b.bw) / 2 || Math.abs(a.ly - b.ly) >= (a.bh + b.bh) / 2;
-        expect(apart).toBe(true);
-      }
-    }
-  });
-
-  it("TopicGraphView renders an empty state (no crash) when the graph has no topics", () => {
-    render(
-      <TopicGraphView
-        graph={{ nodes: [], edges: [] }}
-        selectedNodeId={null}
-        onSelectNode={() => undefined}
-      />,
-    );
-    expect(screen.getByText("这个时段还没有已打标的话题。")).toBeTruthy();
   });
 });

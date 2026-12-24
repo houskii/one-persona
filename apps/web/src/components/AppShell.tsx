@@ -1,13 +1,16 @@
 /**
- * Authenticated application shell:
- *  - Topbar: brand + channel selector (All Channels + every live source from
- *    `/api/v1/sources`), 4 core space tabs, Dynamic Island (stream state,
- *    sources, plugin health dots, pending approvals), ⌘K palette, theme
- *    toggle (localStorage + prefers-color-scheme default), sign-out.
- *  - Live multiplexed stream client (`/api/v1/stream`) drives the Dynamic
- *    Island, unread counts, approval badges and refresh ticks.
+ * Authenticated application shell — 1:1 faithful restoration of the legacy
+ * `web/index.html` + `web/styles/dashboard.css` Liquid Glass shell:
+ *
+ *  - `.topbar` 3-column grid:
+ *    - `.top-left`: `.brand-switcher` + `.channel-popover` (飞/微/全 badges) +
+ *      3-space segmented `.tabs` (`消息空间` / `情报中心` / `分身引擎`) with
+ *      animated `.space-indicator` pill and corner `.space-unread-badge`.
+ *    - Center `.island-anchor`: `.dynamic-island` black pill that opens the
+ *      centered `.runtime` System Health Hub glass sheet on click.
+ *    - `.top-right`: `指令 ⌘K`, `☀ 浅色` / `☾ 深色`, `偏好` (`.chrome-btn`).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import { StreamClient, type StreamStatus } from "../api/stream";
@@ -16,18 +19,8 @@ import type { ApprovalRecord, HealthResponse, SessionInfo, SourceInfo } from "..
 import { ApprovalsView } from "./ApprovalsView";
 import { CommandPalette, type CommandItem } from "./CommandPalette";
 import { ControlCenterView } from "./ControlCenterView";
-import { GraphView } from "./GraphView";
+import { GraphView, type GraphSubView } from "./GraphView";
 import type { BackfillFrameEvent } from "./AnalysisPanel";
-import {
-  ApproveIcon,
-  BrainIcon,
-  ChatIcon,
-  CommandIcon,
-  MoonIcon,
-  PlugIcon,
-  ShieldIcon,
-  SunIcon,
-} from "./Icons";
 import { Workbench } from "./Workbench";
 
 export type SpaceTab = "messages" | "graph" | "approvals" | "control";
@@ -71,7 +64,7 @@ function channelKeyFor(sourceId: string): string {
   return sourceId === "all" ? "all" : sourceId === "wechat" ? "wechat" : sourceId;
 }
 
-export function AppShell({ session, onSignedOut, createStreamClient }: AppShellProps) {
+export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
   const [tab, setTab] = useState<SpaceTab>("messages");
   const [channel, setChannel] = useState("all");
   const [sources, setSources] = useState<SourceInfo[]>([]);
@@ -91,10 +84,18 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
   const [refreshTick, setRefreshTick] = useState(0);
   const [unreadTotal, setUnreadTotal] = useState(0);
   const [focusTopic, setFocusTopic] = useState<string | null>(null);
+  const [graphInitialSubView, setGraphInitialSubView] = useState<GraphSubView | null>(null);
   const [backfillFrames, setBackfillFrames] = useState<BackfillFrameEvent[]>([]);
 
   const streamRef = useRef<StreamClient | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tabsNavRef = useRef<HTMLElement | null>(null);
+  const tabBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [indicatorStyle, setIndicatorStyle] = useState<{ left: number; width: number; opacity: number }>({
+    left: 4,
+    width: 84,
+    opacity: 0,
+  });
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -102,19 +103,41 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
     toastTimer.current = setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // ---- Theme: apply to <html> + <body>, persist to localStorage ----------
+  // ---- Theme & channel aura on <html> + <body> ---------------------------
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.mode = theme;
     root.dataset.channel = channelKeyFor(channel);
     document.body.dataset.mode = theme;
     document.body.dataset.channel = channelKeyFor(channel);
+    document.body.classList.toggle("runtime-open", healthOpen);
     try {
       window.localStorage.setItem(THEME_KEY, theme);
     } catch {
       /* ignore */
     }
-  }, [theme, channel]);
+  }, [theme, channel, healthOpen]);
+
+  // ---- Animated .space-indicator pill for the 3 primary space tabs -------
+  const updateIndicator = useCallback(() => {
+    const nav = tabsNavRef.current;
+    const btn = tabBtnRefs.current[tab];
+    if (!nav || !btn) {
+      setIndicatorStyle((prev) => (prev.opacity === 0 ? prev : { ...prev, opacity: 0 }));
+      return;
+    }
+    const left = btn.offsetLeft;
+    const width = btn.offsetWidth;
+    if (width > 0) {
+      setIndicatorStyle({ left, width, opacity: 1 });
+    }
+  }, [tab]);
+
+  useLayoutEffect(() => {
+    updateIndicator();
+    window.addEventListener("resize", updateIndicator);
+    return () => window.removeEventListener("resize", updateIndicator);
+  }, [updateIndicator, unreadTotal, approvals.length]);
 
   // ---- Initial data: sources, health, approvals, unread total ------------
   const loadSources = useCallback(async () => {
@@ -164,7 +187,9 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
 
   // ---- Live stream client -------------------------------------------------
   useEffect(() => {
-    const client = createStreamClient ? createStreamClient() : new StreamClient({ topics: [...["context", "analysis", "agent", "approval", "health"]] });
+    const client = createStreamClient
+      ? createStreamClient()
+      : new StreamClient({ topics: ["context", "analysis", "agent", "approval", "health"] });
     if (!client) return;
     streamRef.current = client;
     client.setHandlers({
@@ -179,7 +204,6 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
         /* status already reflects reconnecting */
       },
       onResync: () => {
-        // History was evicted — do a full refresh of everything on screen.
         bumpRefresh();
         void loadHealth();
         void loadSources();
@@ -187,18 +211,21 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
         void loadUnread();
       },
       onUnauthorized: () => {
-        // Session expired mid-stream: the next API call will 401; surface a toast.
         showToast(copy.sessionExpiredToast);
       },
       onFrame: (frame) => {
         const topic = frame.topic;
         const payload = frame.payload ?? {};
-        if (topic === "approval" || payload.event_type === "approval.requested" || payload.event_type === "approval.approved" || payload.event_type === "approval.rejected") {
+        if (
+          topic === "approval" ||
+          payload.event_type === "approval.requested" ||
+          payload.event_type === "approval.approved" ||
+          payload.event_type === "approval.rejected"
+        ) {
           void loadApprovals();
           bumpRefresh();
           if (payload.event_type === "approval.requested") showToast(copy.newApprovalToast);
         } else if (topic === "context") {
-          // A new message/conversation event: refresh conversations + messages.
           bumpRefresh();
           void loadUnread();
         } else if (topic === "health") {
@@ -206,7 +233,6 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
         } else if (topic === "analysis") {
           const eventType = typeof payload.event_type === "string" ? payload.event_type : "";
           if (eventType.startsWith("backfill.")) {
-            // Keep the last 50 backfill frames for the Historical Backfill panel.
             const data = (payload.data ?? {}) as Record<string, unknown>;
             setBackfillFrames((prev) => [...prev.slice(-49), { event_type: eventType, data } as BackfillFrameEvent]);
           }
@@ -224,12 +250,18 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ---- Keyboard: ⌘K / Ctrl+K palette, Esc closes menus -------------------
+  // ---- Keyboard: ⌘K / Ctrl+K palette, ⌘[ / ⌘] islands, Esc closes --------
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "[") {
+        e.preventDefault();
+        setLeftCollapsed((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "]") {
+        e.preventDefault();
+        setRightCollapsed((v) => !v);
       } else if (e.key === "Escape") {
         setPaletteOpen(false);
         setChannelMenuOpen(false);
@@ -256,13 +288,16 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
   const sourceCount = health?.sources ?? sources.length;
 
   const isConnected = streamStatus === "connected";
-  const statusLabel = isConnected ? copy.connected : streamStatus === "reconnecting" ? copy.reconnecting : streamStatus === "connecting" ? copy.connecting : copy.closed;
+  const statusLabel = isConnected
+    ? copy.connected
+    : streamStatus === "reconnecting"
+      ? copy.reconnecting
+      : streamStatus === "connecting"
+        ? copy.connecting
+        : copy.closed;
 
   const signOut = async () => {
     streamRef.current?.stop();
-    // Do NOT clear the in-memory CSRF token before AuthGate posts
-    // `/api/v1/auth/web/logout`, otherwise the logout request loses
-    // `X-CSRF-Token` and fails with 403 without revoking the server session.
     onSignedOut();
   };
 
@@ -270,35 +305,34 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
     const ids = new Set<string>(sources.map((s) => s.source_id));
     const tone = (id: string, index: number) => channelIconTone(id, index);
     const glyph = (id: string, label: string) => channelGlyph(id) || Array.from(label.trim())[0] || "•";
-    const all: Array<{ id: string; label: string; sub: string; glyph: string; tone: string; tag: string; tagTone: string }> = [
-      {
-        id: "all",
-        label: copy.allChannels,
-        sub: `跨 IM 统一收件与智能洞察 · 已聚合 ${ids.size} 个数据源`,
-        glyph: glyph("all", "全"),
-        tone: tone("all", 0),
-        tag: copy.channelTagAggregate,
-        tagTone: "",
-      },
-    ];
     const sorted = [...ids].sort((a, b) => (a === "wechat" ? 1 : 0) - (b === "wechat" ? 1 : 0) || a.localeCompare(b));
+    const opts: Array<{ id: string; label: string; sub: string; glyph: string; tone: string; tag: string; tagClass: string }> = [];
     for (const [index, id] of sorted.entries()) {
       const label = sourceLabel(id);
-      all.push({
+      opts.push({
         id,
         label,
         sub: sourceSubLabel(id),
         glyph: glyph(id, label),
         tone: tone(id, index),
         tag: copy.channelTagConnected,
-        tagTone: "signal",
+        tagClass: "pinned num",
       });
     }
-    return all;
+    opts.push({
+      id: "all",
+      label: copy.allChannels,
+      sub: `跨 IM 统一收件与智能洞察 · 已聚合 ${ids.size} 个数据源`,
+      glyph: glyph("all", "全"),
+      tone: tone("all", 0),
+      tag: copy.channelTagAggregate,
+      tagClass: "",
+    });
+    return opts;
   }, [sources]);
 
-  const activeChannel = channelOptions.find((c) => c.id === channel) ?? channelOptions[0]!;
-  // Keep the channel key in sync when the live source list no longer has the selected source.
+  const activeChannel = channelOptions.find((c) => c.id === channel) ?? channelOptions[channelOptions.length - 1]!;
+
   useEffect(() => {
     if (channel !== "all" && sources.length > 0 && !sources.some((s) => s.source_id === channel)) {
       setChannel("all");
@@ -347,16 +381,15 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
     return base;
   }, [theme, channelOptions, showToast, bumpRefresh]);
 
-  const tabs: Array<{ id: SpaceTab; label: string; icon: React.ReactNode; badge?: number }> = [
-    { id: "messages", label: copy.tabMessages, icon: <ChatIcon size={14} />, ...(unreadTotal > 0 ? { badge: unreadTotal } : {}) },
-    { id: "graph", label: copy.tabGraph, icon: <BrainIcon size={14} /> },
+  // Exact 3 legacy topbar space tabs: 消息空间 / 情报中心 / 分身引擎
+  const primaryTabs: Array<{ id: SpaceTab; label: string; badge?: number }> = [
+    { id: "messages", label: copy.tabMessages, ...(unreadTotal > 0 ? { badge: unreadTotal } : {}) },
+    { id: "graph", label: copy.tabGraph },
     {
       id: "approvals",
       label: copy.tabApprovals,
-      icon: <ApproveIcon size={14} />,
       ...(pendingApprovals.length > 0 ? { badge: pendingApprovals.length } : {}),
     },
-    { id: "control", label: copy.tabControl, icon: <PlugIcon size={14} /> },
   ];
 
   return (
@@ -368,273 +401,390 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
       </div>
 
       <div className="shell-root">
-        <header className="wb-topbar" role="banner">
-          {/* ---- Left: brand + channel switcher + segmented space tabs ---- */}
-          <div className="wb-top-left">
-            <div className="wb-channel-anchor">
+        <header className="topbar" role="banner">
+          {/* ---- Left: brand switcher + 3-space segmented pill ---- */}
+          <div className="top-left">
+            <div className="channel-anchor">
               <button
                 type="button"
-                className="wb-brand-switcher"
+                className="brand-switcher"
                 aria-haspopup="menu"
                 aria-expanded={channelMenuOpen}
                 onClick={() => setChannelMenuOpen((v) => !v)}
                 data-testid="channel-switcher"
                 title={copy.channelSwitchTitle}
               >
-                <span className="wb-brand-mark" aria-hidden="true">
+                <span className="brand-mark" aria-hidden="true">
                   P
                 </span>
-                <span className="wb-brand-stack">
-                  <span className="wb-brand-name">Persona</span>
-                  <span className="wb-brand-channel-tag">
-                    <span className="wb-ch-dot" />
+                <span className="brand-stack">
+                  <span className="brand-name">Persona</span>
+                  <span className="brand-channel-tag">
+                    <span className="ch-dot" />
                     {activeChannel.label} ▾
                   </span>
                 </span>
               </button>
-              {channelMenuOpen ? (
-                <div className="wb-channel-popover" role="menu" aria-label={copy.channelMenuTitle} data-testid="channel-menu">
-                  <div className="wb-popover-title">{copy.channelMenuTitle}</div>
-                  {channelOptions.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={channel === opt.id}
-                      className={`wb-ch-option${channel === opt.id ? " active" : ""}`}
-                      onClick={() => {
-                        setChannel(opt.id);
-                        setSelectedUrn(null);
-                        setChannelMenuOpen(false);
-                      }}
-                      data-testid={`channel-option-${opt.id}`}
-                    >
-                      <span className="wb-ch-icon" style={{ background: opt.tone }} aria-hidden="true">
-                        {opt.glyph}
-                      </span>
-                      <span className="wb-ch-copy">
-                        <span className="wb-ch-title">{opt.label}</span>
-                        <span className="wb-ch-sub">{opt.sub}</span>
-                      </span>
-                      <span className={`wb-tag wb-ch-tag ${opt.tagTone}`}>{opt.tag}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+              <div
+                className={`channel-popover${channelMenuOpen ? " open" : ""}`}
+                role="menu"
+                aria-label={copy.channelMenuTitle}
+                data-testid={channelMenuOpen ? "channel-menu" : undefined}
+              >
+                <div className="channel-popover-title">{copy.channelMenuTitle}</div>
+                {channelOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={channel === opt.id}
+                    className={`ch-option${channel === opt.id ? " active" : ""}`}
+                    onClick={() => {
+                      setChannel(opt.id);
+                      setSelectedUrn(null);
+                      setChannelMenuOpen(false);
+                    }}
+                    data-testid={`channel-option-${opt.id}`}
+                  >
+                    <span className="ch-icon" style={{ background: opt.tone }} aria-hidden="true">
+                      {opt.glyph}
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="ch-title">{opt.label}</div>
+                      <div className="ch-sub">{opt.sub}</div>
+                    </div>
+                    <span className={`tag ${opt.tagClass}`}>{opt.tag}</span>
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="wb-tabs" role="tablist" aria-label={copy.spacesAria}>
-              <span
-                className="wb-tabs-indicator"
+
+            <nav className="tabs" ref={tabsNavRef} role="tablist" aria-label={copy.spacesAria}>
+              <div
+                className="space-indicator"
                 aria-hidden="true"
                 style={{
-                  transform: `translateX(${Math.max(0, tabs.findIndex((t) => t.id === tab)) * 100}%)`,
-                  width: `${100 / tabs.length}%`,
+                  transform: `translateX(${Math.max(0, indicatorStyle.left - 4)}px)`,
+                  width: `${indicatorStyle.width}px`,
+                  opacity: indicatorStyle.opacity,
                 }}
               />
-              {tabs.map((t) => (
+              {primaryTabs.map((t) => (
                 <button
                   key={t.id}
+                  ref={(el) => {
+                    tabBtnRefs.current[t.id] = el;
+                  }}
                   type="button"
                   role="tab"
                   aria-selected={tab === t.id}
-                  className="wb-tab"
-                  onClick={() => setTab(t.id)}
+                  onClick={() => {
+                    setTab(t.id);
+                    setHealthOpen(false);
+                  }}
                   data-testid={`tab-${t.id}`}
                 >
-                  {t.label}
-                  {t.badge ? <span className={`wb-tab-badge${t.id === "approvals" ? " alert" : ""}`}>{t.badge > 99 ? "99+" : t.badge}</span> : null}
+                  <span>{t.label}</span>
+                  {t.badge ? (
+                    <span className="space-unread-badge">{t.badge > 99 ? "99+" : t.badge}</span>
+                  ) : null}
                 </button>
               ))}
-            </div>
+            </nav>
           </div>
 
           {/* ---- Center: Dynamic Island ---- */}
-          <div className="wb-island-anchor">
-            <button
-              type="button"
-              className="wb-dynamic-island"
+          <div className="island-anchor">
+            <div
+              className="dynamic-island"
+              role="button"
+              tabIndex={0}
               onClick={() => setHealthOpen((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setHealthOpen((v) => !v);
+                }
+              }}
               aria-haspopup="dialog"
               aria-expanded={healthOpen}
               title={copy.systemHealthTitle}
               data-testid="dynamic-island"
             >
-              <span className={`wb-demo ${isConnected ? "connected" : streamStatus === "reconnecting" ? "reconnecting" : ""}`} data-testid="stream-status">
-                {statusLabel}
-              </span>
-              <span className="wb-island-sep" />
-              <span className="wb-island-stat" title={copy.islandSources}>
-                {copy.islandSources} <b>{sourceCount}</b>
-              </span>
-              <span className="wb-island-sep" />
-              <span className="wb-island-stat" title={copy.islandPlugins}>
-                {copy.islandPlugins} <b>{okPluginCount}/{pluginDots.length}</b>
-                <span className="wb-island-dots" aria-hidden="true">
-                  {pluginDots.slice(0, 6).map((d) => (
-                    <span key={d.id} className={`wb-island-dot ${healthDotClass(d.status)}`} title={`${d.id}: ${d.status}`} />
-                  ))}
-                </span>
-              </span>
-              {pendingApprovals.length > 0 ? (
-                <>
-                  <span className="wb-island-sep" />
-                  <span className="wb-island-pending" data-testid="pending-approval-badge">
-                    {pendingApprovals.length} {copy.islandPendingApprovals}
-                  </span>
-                </>
-              ) : null}
-              <span className="wb-island-chevron" aria-hidden="true">
-                ▾
-              </span>
-            </button>
-
-            {healthOpen ? (
-              <div className="wb-health-popover" role="dialog" aria-label={copy.systemHealthAria} data-testid="health-popover">
-                <h3>{copy.systemHealthTitle}</h3>
-                <div className="wb-health-row">
-                  <span>{copy.islandStream}</span>
-                  <b data-testid="health-stream">{statusLabel}</b>
-                </div>
-                <div className="wb-health-row">
+              <div className={`demo${isConnected ? " connected" : ""}`} data-testid="stream-status">
+                <span>{statusLabel}</span>
+              </div>
+              <span className="island-sep" aria-hidden="true" />
+              <div className="stats" aria-label="运行概览">
+                <span className="stat" title={copy.islandSources}>
                   <span>{copy.islandSources}</span>
                   <b>{sourceCount}</b>
-                </div>
-                <div className="wb-health-row">
+                </span>
+                <span className="stat" title={copy.islandPlugins}>
                   <span>{copy.islandPlugins}</span>
                   <b>
                     {okPluginCount}/{pluginDots.length}
                   </b>
-                </div>
-                <div className="wb-health-row">
-                  <span>{copy.islandPendingApprovals}</span>
-                  <b>{pendingApprovals.length}</b>
-                </div>
-                {health?.last_seq !== undefined ? (
-                  <div className="wb-health-row">
-                    <span>{copy.islandContextSeq}</span>
-                    <b className="num">{health.last_seq}</b>
-                  </div>
-                ) : null}
-                <div className="wb-health-plugins">
-                  {pluginDots.map((d) => (
-                    <div key={d.id} className="wb-health-plugin">
-                      <span className={`wb-island-dot ${healthDotClass(d.status)}`} />
-                      <span>{d.id}</span>
-                      <span className="wb-tag" style={{ marginLeft: "auto" }}>
-                        {d.status}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  className="wb-btn sm"
-                  onClick={() => {
-                    setHealthOpen(false);
-                    setTab("approvals");
-                  }}
-                >
-                  {copy.islandOpenApprovals}
-                </button>
+                  <span className="island-dots" aria-hidden="true">
+                    {pluginDots.slice(0, 6).map((d) => (
+                      <span key={d.id} className={`island-dot ${healthDotClass(d.status)}`} title={`${d.id}: ${d.status}`} />
+                    ))}
+                  </span>
+                </span>
               </div>
-            ) : null}
+              {pendingApprovals.length > 0 ? (
+                <span className="tab-flag num" data-testid="pending-approval-badge" title={copy.islandPendingApprovals}>
+                  {pendingApprovals.length}
+                </span>
+              ) : null}
+              <span className="island-chevron" aria-hidden="true">
+                ▾
+              </span>
+            </div>
           </div>
 
-          {/* ---- Right: ⌘K palette, theme toggle, compact sign-out ---- */}
-          <div className="wb-top-right">
+          {/* ---- Right: 指令 ⌘K · 浅色/深色 · 偏好 (exact legacy 3 buttons) ---- */}
+          <div className="top-right">
             <button
               type="button"
-              className="wb-chrome-btn"
+              className="chrome-btn"
               onClick={() => setPaletteOpen(true)}
               title={copy.quickCommandsTitle}
               data-testid="palette-trigger"
             >
-              <CommandIcon size={13} /> <span className="wb-kbd">⌘K</span>
+              <span>指令</span>
+              <span className="kbd">⌘K</span>
             </button>
             <button
               type="button"
-              className="wb-chrome-btn icon"
+              className="chrome-btn"
               onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
               title={copy.themeToggle}
               aria-label={copy.themeToggle}
               data-testid="theme-toggle"
             >
-              {theme === "light" ? <MoonIcon size={14} /> : <SunIcon size={14} />}
+              <span aria-hidden="true">{theme === "light" ? "☀" : "☾"}</span>
+              <span>{theme === "light" ? "浅色" : "深色"}</span>
             </button>
             <button
               type="button"
-              className="wb-chrome-btn compact"
+              className={`chrome-btn${tab === "control" ? " active" : ""}`}
+              aria-current={tab === "control" ? "page" : undefined}
+              onClick={() => {
+                setHealthOpen(false);
+                setTab((cur) => (cur === "control" ? "messages" : "control"));
+              }}
+              title={copy.ccTitle}
+              data-testid="tab-control"
+            >
+              {copy.tabControl}
+            </button>
+            <button
+              type="button"
+              className="chrome-btn"
+              style={{ width: 38, padding: 0, justifyContent: "center" }}
               onClick={() => void signOut()}
               title={copy.signOut}
               aria-label={copy.signOut}
               data-testid="signout-button"
             >
-              <ShieldIcon size={13} />
-              <span>{copy.signOut}</span>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M6 2.5H3.5A1.5 1.5 0 0 0 2 4v8a1.5 1.5 0 0 0 1.5 1.5H6" />
+                <path d="M10.5 11.5 14 8l-3.5-3.5" />
+                <path d="M14 8H6" />
+              </svg>
             </button>
           </div>
         </header>
 
-        <main className="wb-main">
+        <main className="app">
           {tab === "messages" ? (
-            <div className="wb-space-enter" style={{ height: "100%" }}>
-              <Workbench
-                channel={channel}
-                sources={sources.map((s) => s.source_id)}
-                selectedUrn={selectedUrn}
-                onSelectConversation={setSelectedUrn}
-                onApprovalRequired={(approval) => {
-                  setExternalApproval(approval);
-                  setTab("approvals");
-                }}
-                onToast={showToast}
-                refreshTick={refreshTick}
-                leftCollapsed={leftCollapsed}
-                rightCollapsed={rightCollapsed}
-                onToggleLeft={() => setLeftCollapsed((v) => !v)}
-                onToggleRight={() => setRightCollapsed((v) => !v)}
-                onOpenControl={() => setTab("control")}
-                onOpenIntel={() => setTab("graph")}
-                onToggleZen={() => {
-                  const zen = leftCollapsed && rightCollapsed;
-                  setLeftCollapsed(!zen);
-                  setRightCollapsed(!zen);
-                }}
-              />
-            </div>
+            <Workbench
+              channel={channel}
+              sources={sources.map((s) => s.source_id)}
+              selectedUrn={selectedUrn}
+              onSelectConversation={setSelectedUrn}
+              onApprovalRequired={(approval) => {
+                setExternalApproval(approval);
+                setTab("approvals");
+              }}
+              onToast={showToast}
+              refreshTick={refreshTick}
+              leftCollapsed={leftCollapsed}
+              rightCollapsed={rightCollapsed}
+              onToggleLeft={() => setLeftCollapsed((v) => !v)}
+              onToggleRight={() => setRightCollapsed((v) => !v)}
+              onOpenControl={() => setTab("control")}
+              onOpenIntel={() => {
+                setGraphInitialSubView("memories");
+                setTab("graph");
+              }}
+              onOpenIntelBackfill={() => {
+                setGraphInitialSubView("analysis");
+                setTab("graph");
+              }}
+              onToggleZen={() => {
+                const zen = leftCollapsed && rightCollapsed;
+                setLeftCollapsed(!zen);
+                setRightCollapsed(!zen);
+              }}
+            />
           ) : null}
+
           {tab === "graph" ? (
-            <div className="wb-space-enter" style={{ height: "100%" }}>
-              <GraphView
-                onToast={showToast}
-                refreshTick={refreshTick}
-                focusTopic={focusTopic}
-                onSelectNode={() => setFocusTopic(null)}
-                backfillFrames={backfillFrames}
-              />
-            </div>
+            <GraphView
+              onToast={showToast}
+              refreshTick={refreshTick}
+              focusTopic={focusTopic}
+              initialSubView={graphInitialSubView ?? undefined}
+              onSelectNode={() => setFocusTopic(null)}
+              onOpenConversation={(urn) => {
+                setSelectedUrn(urn);
+                setTab("messages");
+              }}
+              backfillFrames={backfillFrames}
+            />
           ) : null}
+
           {tab === "approvals" ? (
-            <div className="wb-space-enter" style={{ height: "100%" }}>
-              <ApprovalsView
-                onToast={showToast}
-                refreshTick={refreshTick}
-                externalApproval={externalApproval}
-                onClearExternalApproval={() => setExternalApproval(null)}
-              />
-            </div>
+            <ApprovalsView
+              channelLabel={activeChannel.label}
+              onToast={showToast}
+              refreshTick={refreshTick}
+              externalApproval={externalApproval}
+              onClearExternalApproval={() => setExternalApproval(null)}
+            />
           ) : null}
+
           {tab === "control" ? (
-            <div className="wb-space-enter" style={{ height: "100%" }}>
-              <ControlCenterView onToast={showToast} refreshTick={refreshTick} />
-            </div>
+            <ControlCenterView onToast={showToast} refreshTick={refreshTick} onSignOut={() => void signOut()} />
           ) : null}
         </main>
       </div>
 
+      {/* ---- Legacy Dynamic Island System Health Hub overlay (.runtime) ---- */}
+      {healthOpen ? (
+        <>
+          <div className="overlay-scrim open" onClick={() => setHealthOpen(false)} />
+          <section className="runtime" role="dialog" aria-label={copy.systemHealthAria} data-testid="health-popover">
+            <div className="runtime-inner">
+              <div className="runtime-head">
+                <div>
+                  <h1>系统健康中枢</h1>
+                  <p>上下文网关与插件运行遥测</p>
+                </div>
+                <div className="runtime-head-right">
+                  <button
+                    type="button"
+                    className="workbench-action"
+                    onClick={() => {
+                      setHealthOpen(false);
+                      setTab("approvals");
+                    }}
+                  >
+                    {copy.islandOpenApprovals}
+                  </button>
+                  <button
+                    type="button"
+                    className="workbench-action primary"
+                    onClick={() => {
+                      setHealthOpen(false);
+                      setTab("control");
+                    }}
+                  >
+                    插件与计划
+                  </button>
+                  <button
+                    type="button"
+                    className="workbench-action"
+                    onClick={() => void signOut()}
+                    data-testid="signout-button"
+                  >
+                    {copy.signOut}
+                  </button>
+                  <button type="button" className="close" onClick={() => setHealthOpen(false)} aria-label="关闭">
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div className="overview">
+                <div className="metric">
+                  <div className="metric-label">
+                    <h3>{copy.islandStream}</h3>
+                  </div>
+                  <div className="figure">
+                    <b data-testid="health-stream">{statusLabel}</b>
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">
+                    <h3>{copy.islandSources}</h3>
+                  </div>
+                  <div className="figure">
+                    <b>{sourceCount}</b>
+                    <span className="unit">个数据源</span>
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">
+                    <h3>{copy.islandPlugins}</h3>
+                  </div>
+                  <div className="figure">
+                    <b>
+                      {okPluginCount}/{pluginDots.length}
+                    </b>
+                    <span className="unit">健康</span>
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">
+                    <h3>{copy.islandPendingApprovals}</h3>
+                  </div>
+                  <div className="figure">
+                    <b>{pendingApprovals.length}</b>
+                    <span className="unit">待处理</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="block-title">
+                插件运行状态
+                {health?.last_seq !== undefined ? (
+                  <span className="tag num" style={{ marginLeft: "auto" }}>
+                    {copy.islandContextSeq}: {health.last_seq}
+                  </span>
+                ) : null}
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>插件 ID</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pluginDots.map((d) => (
+                      <tr key={d.id}>
+                        <td className="who-cell">
+                          <span className={`island-dot ${healthDotClass(d.status)}`} />
+                          {d.id}
+                        </td>
+                        <td className={healthDotClass(d.status) === "ok" ? "ok-cell" : ""}>{d.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </>
+      ) : null}
+
       {paletteOpen ? <CommandPalette items={commands} onClose={() => setPaletteOpen(false)} /> : null}
       {toast ? (
-        <div className="wb-toast" role="status" data-testid="toast">
+        <div className="toast" role="status" data-testid="toast">
           {toast}
         </div>
       ) : null}

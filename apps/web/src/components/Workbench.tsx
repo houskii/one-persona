@@ -1,15 +1,26 @@
 /**
- * Unified 3-column Messages Workbench.
+ * Unified 3-column Messages Workbench — 1:1 faithful restoration of legacy
+ * `web/index.html#chat-view` + `web/styles/dashboard.css`:
  *
- * ONE layout serves every source (`all` and every specific `source_id`) — there
- * is no per-platform "island panel". Read-only enforcement is driven purely by
- * the selected conversation's `capabilities.can_write` / `write_mode`:
- *
- *   canWrite = conv.capabilities.can_write === true && conv.capabilities.write_mode !== "none"
- *
- * When read-only, the composer is PHYSICALLY disabled: the textarea is
- * disabled, the send button is disabled, and no `actions/request` can be
- * issued (the handler refuses before any network call).
+ *  - Left island (`.side-island-shell.left` > `aside.roster`):
+ *    - `<h1>消息空间</h1>` + `⇤` collapse button
+ *    - `.scope` blue segmented pill (`全部 N` / `私聊` / `群聊`)
+ *    - `.find` (`.searchbox` + `未读` `.chip.unread-chip`)
+ *    - `ul.chat-list` with `.chat-ava-wrap` + solid red `.count-badge.ava-badge`
+ *    - `.roster-unified-foot` > `.roster-footer-bar` (`● 本地镜像实时守护中` + `运行态 ›`)
+ *  - Center island (`section.thread`):
+ *    - `.thread-head` (`.dock-reveal-btn.left-reveal` ONLY when left collapsed,
+ *      avatar, title + `群聊 · 最近 N 条`, `.status`, `AI 对话`, `专注模式`,
+ *      `.dock-reveal-btn.right-reveal` ONLY when right collapsed)
+ *    - `.transcript` > `.transcript-inner` (`.divider`, `.msg`, `.msg.mine`,
+ *      `.msg.follow`, `.msg.system`, `.quote-ref`, `.bubble`)
+ *    - `form.composer` > `.composer-box` (physically locked when read-only)
+ *  - Right island (`.side-island-shell.right` > `aside.context-island`):
+ *    - `<h3>本会话 AI 脉络</h3>` + `查看更多 ›` + `⇥`
+ *    - Card 1 (`.ctx-card`): `本会话最新话题`, collapsible `<details className="ctx-topic-fold">`
+ *      items, and primary blue CTA `立即分析本会话`
+ *    - Card 2 (`.ctx-card`, `marginTop: "auto"`): `快捷协同` with
+ *      `✦ 分享上下文到 Agent` and `按时间范围历史补分析` + quick inline ask.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -18,7 +29,6 @@ import { copy, dayLabel, hhmm, relativeTime, sourceLabel, sourceShortLabel } fro
 import { initialOf } from "../lib/security";
 import { sourceTone } from "../lib/sourceTone";
 import type { ApprovalRecord, ContextItem, Conversation, Message } from "../api/types";
-import { LockIcon, PinIcon, SendIcon, SparkIcon } from "./Icons";
 import { SafeLinkifiedText } from "./SafeText";
 import { InteractiveCard, cardFromExt } from "./InteractiveCard";
 import { MediaAttachments } from "./MediaAttachments";
@@ -43,6 +53,8 @@ export interface WorkbenchProps {
   onOpenControl?: () => void;
   /** Jump to the Intelligence space (context island `查看更多 ›`). */
   onOpenIntel?: () => void;
+  /** Jump to Intelligence -> Backfill for this conversation. */
+  onOpenIntelBackfill?: (urn: string | null) => void;
   /** Explicit zen mode toggle (collapses both side islands). */
   onToggleZen?: () => void;
 }
@@ -64,18 +76,16 @@ export function writeModeLabel(conv: Conversation | null | undefined): string {
   if (!conv) return "—";
   const mode = conv.capabilities?.write_mode ?? "none";
   if (mode === "none" || !conv.capabilities?.can_write) return copy.workbenchContextReadOnly;
-  if (mode === "confirm") return copy.workbenchContextWritable;
-  if (mode === "whitelist") return copy.workbenchContextWritable;
   return copy.workbenchContextWritable;
 }
 
-/** One-line legacy status strip: `群聊 · 可写需审批` / `私聊 · 只读频道`. */
+/** One-line status summary: `群聊 · 可写需审批` / `私聊 · 只读频道`. */
 export function conversationStatusLine(conv: Conversation): string {
   const kind = conv.kind === "dm" ? copy.workbenchContextDm : copy.workbenchContextGroup;
   return `${kind} · ${writeModeLabel(conv)}`;
 }
 
-/** Only show a localized type badge for genuinely non-text message content; never raw English. */
+/** Localized badge for genuinely non-text message types; never raw English. */
 export function contentBadgeLabel(contentType: string | undefined): string | null {
   switch ((contentType ?? "").toLowerCase()) {
     case "image":
@@ -95,9 +105,35 @@ export function contentBadgeLabel(contentType: string | undefined): string | nul
   }
 }
 
-/** True for `content_type === "system"` timeline notices (centered subtle pill, no bubble). */
 export function isSystemMessage(m: Pick<Message, "content_type">): boolean {
   return (m.content_type ?? "").toLowerCase() === "system";
+}
+
+/** Strip raw `[op://...]` URN prefixes and internal Digest batch prefixes for human-readable topic titles. */
+export function cleanMemoryTitle(raw: string | undefined, fallback: string): string {
+  const src = (raw ?? "").trim();
+  if (!src) return fallback;
+  const withoutDigest = src.replace(/^Digest\s+batch_[\w-]+:\s*/i, "").trim();
+  const cleaned = withoutDigest.replace(/\[?op:\/\/[^\s\]]+\]?/gi, "").trim();
+  return cleaned || fallback;
+}
+
+/** Strip `[op://...]` lines and raw JSON noise from memory body text for clean in-place reading. */
+export function cleanMemoryText(raw: string): string {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\[op:\/\/[^\]]+\]\s*/i, "").trim())
+    .filter((line) => line.length > 0 && !line.startsWith('{"body":'))
+    .join("\n");
+}
+
+function isInternalOrNoiseTag(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("origin:") || lower.startsWith("kind:") || lower.startsWith("source:")) return true;
+  if (lower === "curator" || lower === "summary" || lower === "digest" || lower === "all") return true;
+  if (/^(?:img_v|act_v|enterprise_|eu_nc)/i.test(raw)) return true;
+  if (raw.length > 24) return true;
+  return false;
 }
 
 type KindFilter = "all" | "dm" | "group" | "unread";
@@ -117,6 +153,7 @@ export function Workbench(props: WorkbenchProps) {
     onToggleRight,
     onOpenControl,
     onOpenIntel,
+    onOpenIntelBackfill,
     onToggleZen,
   } = props;
 
@@ -135,11 +172,10 @@ export function Workbench(props: WorkbenchProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  // The conversation URN the composer draft currently belongs to. A draft is
-  // only ever applied while the workbench is still on that conversation.
   const draftUrnRef = useRef<string | null>(null);
 
   const [memories, setMemories] = useState<ContextItem[]>([]);
+  const [analyzing, setAnalyzing] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
   const [askPrompt, setAskPrompt] = useState("");
   const [askBusy, setAskBusy] = useState(false);
@@ -173,7 +209,6 @@ export function Workbench(props: WorkbenchProps) {
     void loadConversations();
   }, [loadConversations, refreshTick]);
 
-  // Keep the selected conversation valid when the channel filter changes.
   const selectedConversation = useMemo(
     () => conversations.find((c) => c.urn === selectedUrn) ?? null,
     [conversations, selectedUrn],
@@ -181,13 +216,8 @@ export function Workbench(props: WorkbenchProps) {
   useEffect(() => {
     if (convLoading) return;
     if (selectedUrn && !selectedConversation) {
-      // The selection is not in the current filtered roster — pick the first
-      // visible conversation (or clear it) so the layout never points at a
-      // conversation from another channel.
       onSelectConversation(conversations[0]?.urn ?? null);
     } else if (!selectedUrn && conversations.length > 0) {
-      // Nothing selected: auto-select the first visible conversation so the
-      // unified 3-column layout is always populated.
       onSelectConversation(conversations[0]!.urn);
     }
   }, [conversations, convLoading, selectedUrn, selectedConversation, onSelectConversation]);
@@ -212,8 +242,6 @@ export function Workbench(props: WorkbenchProps) {
           for (const m of page.items) byUrn.set(m.urn, m);
           return sortAsc([...byUrn.values()]);
         });
-        // Only update pagination pointers on initial load or explicit "Load older"
-        // fetches; live refreshTick merges of the newest page must not clobber older cursors.
         if (!merge || beforeCursor) {
           setHasMore(page.has_more === true);
           setNextCursor(page.next_cursor ?? null);
@@ -235,8 +263,6 @@ export function Workbench(props: WorkbenchProps) {
     setNextCursor(null);
     setHasMore(false);
     setSendError(null);
-    // Cross-conversation isolation: a draft (e.g. one copied from Agent Chat)
-    // must never leak from the previous conversation into the next one.
     draftUrnRef.current = null;
     setDraft("");
     if (selectedUrn) void loadMessages(selectedUrn, selectedSourceId, false);
@@ -244,49 +270,50 @@ export function Workbench(props: WorkbenchProps) {
 
   useEffect(() => {
     if (selectedUrn && refreshTick > 0) {
-      // A live event arrived — refresh the visible thread without losing the
-      // loaded "older" pages: fetch the latest page and merge chronologically.
       void loadMessages(selectedUrn, selectedSourceId, true);
     }
   }, [refreshTick, selectedUrn, selectedSourceId, loadMessages]);
 
-  // Scroll to bottom when the conversation changes or new messages arrive.
   useEffect(() => {
     const el = transcriptRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [selectedUrn, messages.length]);
 
   // ---- Load memories for the right island ---------------------------------
+  const loadMemories = useCallback(async () => {
+    try {
+      const page = await api.memories({ limit: 30 });
+      setMemories(page.items);
+    } catch {
+      setMemories([]);
+    }
+  }, []);
+
   useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const page = await api.memories({ limit: 30 });
-        if (!cancelled) setMemories(page.items);
-      } catch {
-        if (!cancelled) setMemories([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshTick]);
+    void loadMemories();
+  }, [loadMemories, refreshTick]);
 
   const canWrite = isConversationWritable(selectedConversation);
 
   const topicChips = useMemo(() => {
     const set = new Set<string>();
     for (const m of memories) {
-      for (const t of m.tags ?? []) if (t.trim()) set.add(t.trim());
+      for (const t of m.tags ?? []) {
+        const trimmed = t.trim();
+        if (trimmed && !isInternalOrNoiseTag(trimmed)) set.add(trimmed);
+      }
     }
     for (const c of conversations) {
       const native = c.ext?.native as Record<string, unknown> | undefined;
       const rawTags = Array.isArray(native?.tags) ? native?.tags : [];
       for (const tag of rawTags) {
-        if (typeof tag === "string" && tag.trim()) set.add(tag.trim());
+        if (typeof tag === "string") {
+          const trimmed = tag.trim();
+          if (trimmed && !isInternalOrNoiseTag(trimmed)) set.add(trimmed);
+        }
       }
     }
-    return [...set].slice(0, 12);
+    return [...set].slice(0, 8);
   }, [memories, conversations]);
 
   const relatedMemories = useMemo(() => {
@@ -298,20 +325,18 @@ export function Workbench(props: WorkbenchProps) {
       const hay = `${m.title ?? ""} ${m.text}`.toLowerCase();
       return titleWords.some((w) => hay.includes(w));
     });
-    return (relevant.length > 0 ? relevant : memories).slice(0, 6);
+    return (relevant.length > 0 ? relevant : memories).slice(0, 5);
   }, [memories, selectedConversation]);
 
   // ---- Send proposal (capability-aware) -----------------------------------
   const submit = async () => {
     if (!selectedConversation) return;
-    // Hard client-side lock: never issue actions/request for a read-only source.
     if (!canWrite) {
       setSendError(copy.workbenchReadOnlyError);
       return;
     }
     const text = draft.trim();
     if (!text || sending) return;
-    // Refuse a draft that was produced for a different conversation.
     if (draftUrnRef.current !== null && draftUrnRef.current !== selectedConversation.urn) return;
     setSending(true);
     setSendError(null);
@@ -331,8 +356,7 @@ export function Workbench(props: WorkbenchProps) {
             onApprovalRequired(approval);
             onToast(copy.workbenchApprovalRequested);
           } catch {
-            // Fail closed: NEVER synthesize a downgraded medium/http approval
-            // record, which could bypass high-risk or GUI confirmation guards.
+            // Fail closed: never synthesize a downgraded approval record.
             setSendError(`${copy.workbenchApprovalCreatedMissing}（${result.approval_id}）`);
             onToast(copy.workbenchApprovalCreated);
           }
@@ -352,6 +376,25 @@ export function Workbench(props: WorkbenchProps) {
       setSendError(err instanceof Error ? err.message : copy.workbenchActionFailed);
     } finally {
       setSending(false);
+    }
+  };
+
+  const analyzeCurrentConversation = async () => {
+    if (!selectedConversation || analyzing) return;
+    setAnalyzing(true);
+    try {
+      await api.runCustomAnalysis({
+        conversation_urn: selectedConversation.urn,
+        source_id: selectedConversation.source_id,
+        instruction: "提炼本会话最近讨论的核心话题、关键结论和待办事项。",
+        count: 50,
+      });
+      onToast("本会话分析已完成。");
+      await loadMemories();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : copy.analysisCustomFailed);
+    } finally {
+      setAnalyzing(false);
     }
   };
 
@@ -378,7 +421,6 @@ export function Workbench(props: WorkbenchProps) {
     }
   };
 
-  // Group messages by compact divider (first message per day).
   const renderedMessages = useMemo(() => {
     const out: Array<{ type: "divider"; label: string } | { type: "msg"; m: Message; showAvatar: boolean }> = [];
     let lastDay = "";
@@ -410,139 +452,174 @@ export function Workbench(props: WorkbenchProps) {
       ? copy.workbenchContextGroup
       : copy.workbenchContextDm
     : "";
+  const showCrossSourceTag = channel === "all" && sources.length > 1;
 
   return (
-    <div className={`wb-workspace${zen ? " zen-mode" : ""}`} data-testid="workbench">
+    <section
+      className={`workspace space-anim-enter${zen ? " zen-mode" : ""}`}
+      id="chat-view"
+      data-testid="workbench"
+    >
       {/* ---------------- Left island: conversation roster ---------------- */}
-      <aside
-        className={`wb-side-shell left${leftCollapsed ? " collapsed" : ""}`}
-        aria-label={copy.channelRosterAria}
+      <div
+        className={`side-island-shell left${leftCollapsed ? " collapsed" : ""}`}
         data-testid="roster-island"
       >
-        <div className="wb-side-inner">
-          <div className="wb-island wb-roster">
-            <div className="wb-roster-head">
-              <div className="wb-roster-title-row">
-                <h1>{copy.workbenchMessagesTitle}</h1>
-                {onToggleLeft ? (
-                  <button
-                    type="button"
-                    className="wb-icon-btn wb-collapse-btn"
-                    onClick={onToggleLeft}
-                    title={copy.channelCollapseRoster}
-                    aria-label={copy.channelCollapseRoster}
-                    data-testid="roster-collapse"
-                  >
-                    ⇤
-                  </button>
-                ) : null}
-              </div>
-              <div className="wb-filter-line" role="group" aria-label={copy.channelKindFilterAria}>
-                {(
-                  [
-                    { key: "all" as KindFilter, label: copy.channelAll, count: conversations.length },
-                    { key: "dm" as KindFilter, label: copy.channelDm },
-                    { key: "group" as KindFilter, label: copy.channelGroup },
-                    { key: "unread" as KindFilter, label: copy.channelUnread },
-                  ]
-                ).map((k) => (
-                  <button
-                    key={k.key}
-                    type="button"
-                    className="wb-chip"
-                    aria-pressed={kindFilter === k.key}
-                    onClick={() => setKindFilter(k.key)}
-                    data-testid={`kind-filter-${k.key}`}
-                  >
-                    {k.label}
-                    {"count" in k && k.count !== undefined ? <span className="wb-chip-count num">{k.count}</span> : null}
-                  </button>
-                ))}
-              </div>
-              <div className="wb-searchbox">
+        <aside className="roster side-island-inner" aria-label={copy.channelRosterAria}>
+          <div className="roster-head">
+            <div className="roster-title-row">
+              <h1>{copy.workbenchMessagesTitle}</h1>
+              {onToggleLeft ? (
+                <button
+                  type="button"
+                  className="collapse-icon-btn"
+                  onClick={onToggleLeft}
+                  title={copy.channelCollapseRoster}
+                  aria-label={copy.channelCollapseRoster}
+                  data-testid="roster-collapse"
+                >
+                  ⇤
+                </button>
+              ) : null}
+            </div>
+
+            <div className="scope scope-3" role="group" aria-label={copy.channelKindFilterAria}>
+              <button
+                type="button"
+                aria-pressed={kindFilter === "all"}
+                onClick={() => setKindFilter("all")}
+                data-testid="kind-filter-all"
+              >
+                {copy.channelAll}
+                <span className="count num">{conversations.length}</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={kindFilter === "dm"}
+                onClick={() => setKindFilter("dm")}
+                data-testid="kind-filter-dm"
+              >
+                {copy.channelDm}
+              </button>
+              <button
+                type="button"
+                aria-pressed={kindFilter === "group"}
+                onClick={() => setKindFilter("group")}
+                data-testid="kind-filter-group"
+              >
+                {copy.channelGroup}
+              </button>
+            </div>
+
+            <div className="find">
+              <label className="searchbox">
                 <input
                   type="search"
-                  placeholder={channel !== "all" ? `${copy.workbenchSearchPlaceholder.replace("…", "")}（${sourceLabel(channel)}）…` : copy.workbenchSearchPlaceholder}
+                  autoComplete="off"
+                  placeholder={
+                    channel !== "all"
+                      ? `搜索会话（${sourceLabel(channel)}）`
+                      : "搜索会话"
+                  }
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   aria-label={copy.workbenchSearchAria}
                   data-testid="conversation-search"
                 />
-              </div>
+              </label>
+              <button
+                type="button"
+                className="chip unread-chip"
+                aria-pressed={kindFilter === "unread"}
+                onClick={() => setKindFilter((cur) => (cur === "unread" ? "all" : "unread"))}
+                title="只看未读会话"
+                data-testid="kind-filter-unread"
+              >
+                {copy.channelUnread}
+              </button>
             </div>
+          </div>
 
-            <div className="wb-chat-list" role="listbox" aria-label={copy.channelRosterAria}>
-              {convError ? <div className="wb-empty">{convError}</div> : null}
-              {!convError && !convLoading && conversations.length === 0 ? (
-                <div className="wb-empty">
-                  {channel !== "all" ? `${sourceLabel(channel)} ${copy.workbenchNoConversations}` : copy.workbenchNoConversations}
-                </div>
-              ) : null}
-              {conversations.map((conv) => {
-                const writable = isConversationWritable(conv);
-                const active = conv.urn === selectedUrn;
-                const tone = sourceTone(conv.source_id);
-                return (
+          <ul className="chat-list" role="listbox" aria-label={copy.channelRosterAria}>
+            {convError ? <li className="empty">{convError}</li> : null}
+            {!convError && !convLoading && conversations.length === 0 ? (
+              <li className="empty">
+                {channel !== "all"
+                  ? `${sourceLabel(channel)} ${copy.workbenchNoConversations}`
+                  : copy.workbenchNoConversations}
+              </li>
+            ) : null}
+            {conversations.map((conv) => {
+              const writable = isConversationWritable(conv);
+              const active = conv.urn === selectedUrn;
+              const tone = sourceTone(conv.source_id);
+              const showTagsRow = !writable || conv.pinned || showCrossSourceTag;
+              return (
+                <li className="chat-row" key={conv.urn}>
                   <button
-                    key={conv.urn}
                     type="button"
                     role="option"
                     aria-selected={active}
-                    aria-current={active}
-                    className={`wb-chat-item${conv.unread_count > 0 ? " unread" : ""}`}
+                    aria-current={active ? "true" : undefined}
+                    className={`chat-item${conv.unread_count > 0 ? " unread" : ""}`}
                     onClick={() => onSelectConversation(conv.urn)}
                     data-testid={`conversation-${conv.urn}`}
                     data-source={conv.source_id}
                   >
-                    <span className={`wb-avatar ${avatarTone(conv.urn)}`} aria-hidden="true">
-                      {initialOf(conv.title)}
+                    <span className="chat-ava-wrap" aria-hidden="true">
+                      <span className={`avatar ${avatarTone(conv.urn)}`}>
+                        {initialOf(conv.title)}
+                      </span>
+                      {conv.unread_count > 0 ? (
+                        <span
+                          className={`count-badge ava-badge${conv.muted ? " muted" : ""}`}
+                          data-testid="unread-badge"
+                        >
+                          {conv.unread_count > 99 ? "99+" : conv.unread_count}
+                        </span>
+                      ) : null}
                     </span>
-                    <span className="wb-chat-row-body">
-                      <span className="wb-chat-top">
-                        <span className="wb-chat-title">{conv.title}</span>
-                        {conv.pinned ? (
-                          <span className="wb-tag pinned" title={copy.workbenchPinned}>
-                            <PinIcon size={10} />
-                          </span>
-                        ) : null}
-                        <span className="wb-chat-time">{hhmm(conv.updated_at_ms)}</span>
+                    <span style={{ minWidth: 0, display: "block" }}>
+                      <span className="chat-line-top">
+                        <span className="chat-title">{conv.title}</span>
+                        <span className="chat-time">{hhmm(conv.updated_at_ms)}</span>
                       </span>
-                      <span className="wb-chat-sub">
-                        <span className="wb-chat-preview">{conv.last_message_preview ?? conv.native_id}</span>
-                        {conv.unread_count > 0 ? (
-                          <span className="wb-count-badge" data-testid="unread-badge">
-                            {conv.unread_count > 99 ? "99+" : conv.unread_count}
-                          </span>
-                        ) : null}
+                      <span className="chat-line-sub">
+                        <span className="chat-preview">{conv.last_message_preview ?? conv.native_id}</span>
                       </span>
-                      {channel === "all" || !writable ? (
-                        <span className="wb-chat-meta">
-                          {channel === "all" ? (
-                            <span className="wb-source-inline" title={sourceLabel(conv.source_id)}>
-                              <span className="wb-source-dot" style={{ background: tone.dot }} aria-hidden="true" />
-                              <span className="wb-source-inline-label">{sourceShortLabel(conv.source_id)}</span>
+                      {showTagsRow ? (
+                        <span className="chat-tags-row">
+                          {conv.pinned ? <span className="tag pinned">{copy.tagPinned}</span> : null}
+                          {showCrossSourceTag ? (
+                            <span className="source-inline-pill" title={sourceLabel(conv.source_id)}>
+                              <span
+                                className="source-inline-dot"
+                                style={{ background: tone.dot }}
+                                aria-hidden="true"
+                              />
+                              <span>{sourceShortLabel(conv.source_id)}</span>
                             </span>
                           ) : null}
                           {!writable ? (
-                            <span className="wb-tag warn wb-inline-tag" title={copy.readOnlyBanner} data-testid="readonly-badge">
-                              <LockIcon size={10} /> {copy.workbenchReadOnlyTag}
+                            <span className="tag warn" title={copy.readOnlyBanner} data-testid="readonly-badge">
+                              {copy.workbenchReadOnlyTag}
                             </span>
                           ) : null}
                         </span>
                       ) : null}
                     </span>
                   </button>
-                );
-              })}
-            </div>
-            <div className="wb-roster-foot">
-              <span className="wb-roster-guard">
-                <span className="wb-roster-guard-dot" aria-hidden="true" />
-                {convLoading ? copy.rosterGuardSync : copy.rosterGuard}
-              </span>
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="roster-unified-foot">
+            <div className="roster-footer-bar">
+              <span className="roster-sync-dot" aria-hidden="true" />
+              <span id="roster-footer-state">{convLoading ? copy.rosterGuardSync : copy.rosterGuard}</span>
               <button
                 type="button"
-                className="wb-roster-runtime"
                 onClick={() => onOpenControl?.()}
                 title={copy.ccTitle}
                 data-testid="roster-runtime"
@@ -551,18 +628,18 @@ export function Workbench(props: WorkbenchProps) {
               </button>
             </div>
           </div>
-        </div>
-      </aside>
+        </aside>
+      </div>
 
       {/* ---------------- Center island: thread + composer ---------------- */}
-      <section className="wb-island wb-thread" aria-label={copy.workbenchMessagesTitle} data-testid="thread-island">
+      <section className="thread" aria-label={copy.workbenchMessagesTitle} data-testid="thread-island">
         {selectedConversation ? (
           <>
-            <header className="wb-thread-head">
-              {leftCollapsed && onToggleLeft ? (
+            <header className="thread-head">
+              {onToggleLeft ? (
                 <button
                   type="button"
-                  className="wb-reveal-btn left"
+                  className={`dock-reveal-btn left-reveal${leftCollapsed ? " visible" : ""}`}
                   onClick={onToggleLeft}
                   title={copy.channelExpandRoster}
                   data-testid="roster-reveal"
@@ -570,22 +647,22 @@ export function Workbench(props: WorkbenchProps) {
                   {copy.workbenchRevealLeft}
                 </button>
               ) : null}
-              <span className={`wb-avatar ${avatarTone(selectedConversation.urn)}`} aria-hidden="true">
+              <span className={`avatar ${avatarTone(selectedConversation.urn)}`} aria-hidden="true">
                 {initialOf(selectedConversation.title)}
               </span>
-              <div className="wb-thread-title">
+              <div className="thread-title">
                 <h2 data-testid="thread-title">{selectedConversation.title}</h2>
-                <p className="wb-thread-meta">
-                  <span className={`wb-status ${canWrite ? "writable" : "readonly"}`}>
-                    {canWrite ? copy.workbenchContextWritable : copy.workbenchContextReadOnly}
-                  </span>
-                  <span>{subtitle}</span>
+                <p className="thread-meta">
+                  {subtitle} · 最近 {messages.length} 条
                 </p>
               </div>
-              <div className="wb-thread-actions">
+              <div className="thread-actions">
+                <span className={`status${canWrite ? "" : " warn"}`}>
+                  {canWrite ? copy.workbenchStatusListening : copy.workbenchStatusReadOnly}
+                </span>
                 <button
                   type="button"
-                  className={`wb-btn sm${chatOpen ? " primary" : ""}`}
+                  className={`workbench-action${chatOpen ? " primary" : ""}`}
                   onClick={() => setChatOpen((v) => !v)}
                   aria-expanded={chatOpen}
                   title={copy.workbenchAgentChatOpenTitle}
@@ -595,7 +672,7 @@ export function Workbench(props: WorkbenchProps) {
                 </button>
                 <button
                   type="button"
-                  className="wb-btn sm"
+                  className="workbench-action"
                   onClick={() => {
                     if (onToggleZen) onToggleZen();
                     else if (zen) {
@@ -615,26 +692,24 @@ export function Workbench(props: WorkbenchProps) {
                 {onToggleRight ? (
                   <button
                     type="button"
-                    className={`wb-btn sm wb-rail-toggle${rightCollapsed ? "" : " active"}`}
+                    className={`dock-reveal-btn right-reveal${rightCollapsed ? " visible" : ""}`}
                     onClick={onToggleRight}
-                    title={rightCollapsed ? copy.workbenchToggleSidebar : copy.workbenchCollapseSidebar}
-                    aria-label={rightCollapsed ? copy.workbenchToggleSidebar : copy.workbenchCollapseSidebar}
-                    aria-pressed={!rightCollapsed}
+                    title={copy.workbenchToggleSidebar}
+                    aria-label={copy.workbenchToggleSidebar}
                     data-testid="rail-toggle"
                   >
-                    ✦ AI 脉络
+                    {copy.workbenchRevealRight}
                   </button>
                 ) : null}
               </div>
             </header>
 
-            <div className="wb-transcript" ref={transcriptRef} data-testid="message-timeline">
-              <div className="wb-transcript-inner">
+            <div className="transcript" ref={transcriptRef} data-testid="message-timeline">
+              <div className="transcript-inner">
                 {hasMore ? (
-                  <div className="wb-load-more">
+                  <div className="history-more">
                     <button
                       type="button"
-                      className="wb-btn sm"
                       disabled={msgLoading}
                       onClick={() =>
                         void loadMessages(
@@ -650,14 +725,14 @@ export function Workbench(props: WorkbenchProps) {
                     </button>
                   </div>
                 ) : null}
-                {msgError ? <div className="wb-empty">{msgError}</div> : null}
+                {msgError ? <p className="empty">{msgError}</p> : null}
                 {!msgError && !msgLoading && messages.length === 0 ? (
-                  <div className="wb-empty">{copy.workbenchNoMessages}</div>
+                  <p className="empty">{copy.workbenchNoMessages}</p>
                 ) : null}
                 {renderedMessages.map((item, idx) => {
                   if (item.type === "divider") {
                     return (
-                      <div className="wb-divider" key={`d-${idx}`}>
+                      <div className="divider" key={`d-${idx}`}>
                         {item.label}
                       </div>
                     );
@@ -665,52 +740,62 @@ export function Workbench(props: WorkbenchProps) {
                   const m = item.m;
                   if (isSystemMessage(m)) {
                     return (
-                      <div className="wb-msg system" key={m.urn} data-testid="system-message" data-message-urn={m.urn}>
-                        <span className="wb-system-pill">
+                      <div className="msg system" key={m.urn} data-testid="system-message" data-message-urn={m.urn}>
+                        <span className="system-pill">
                           <SafeLinkifiedText text={m.text} linkify={false} />
                         </span>
                       </div>
                     );
                   }
-                  const replied = m.reply_to_urn
-                    ? messages.find((x) => x.urn === m.reply_to_urn)
-                    : undefined;
+                  const replied = m.reply_to_urn ? messages.find((x) => x.urn === m.reply_to_urn) : undefined;
                   const card = cardFromExt(m.ext);
                   const badge = contentBadgeLabel(m.content_type);
                   return (
                     <div
                       key={m.urn}
-                      className={`wb-msg${m.is_mine ? " mine" : ""}${item.showAvatar ? "" : " follow"}`}
+                      className={`msg${m.is_mine ? " mine" : ""}${item.showAvatar ? "" : " follow"}`}
                       data-testid="message"
                       data-message-urn={m.urn}
                     >
                       {!m.is_mine && item.showAvatar ? (
-                        <span className={`wb-avatar sm ${avatarTone(m.sender.id)}`} aria-hidden="true">
+                        <span className={`avatar sm ${avatarTone(m.sender.id)}`} aria-hidden="true">
                           {initialOf(m.sender.name)}
                         </span>
                       ) : null}
-                      <div className="wb-msg-body">
-                        <div className="wb-msg-meta">
-                          {!m.is_mine ? <span className="who">{m.sender.name || copy.workbenchUnknownSender}</span> : null}
-                          <span className="num">{hhmm(m.timestamp_ms)}</span>
-                          {badge ? (
-                            <span className="wb-tag" data-testid="content-type-badge">
+                      <div className="msg-body">
+                        {item.showAvatar || m.is_mine ? (
+                          <div className="msg-meta">
+                            {!m.is_mine ? (
+                              <span className="who">{m.sender.name || copy.workbenchUnknownSender}</span>
+                            ) : (
+                              <span className="who">我</span>
+                            )}
+                            <span className="num">{hhmm(m.timestamp_ms)}</span>
+                            {badge ? (
+                              <span className="tag" data-testid="content-type-badge">
+                                {badge}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : badge ? (
+                          <div className="msg-meta">
+                            <span className="tag" data-testid="content-type-badge">
                               {badge}
                             </span>
-                          ) : null}
-                        </div>
+                          </div>
+                        ) : null}
                         {m.reply_to_urn ? (
-                          <div className="wb-quote-ref" data-testid="reply-quote">
-                            ↪ {replied ? replied.text : m.reply_to_urn}
+                          <div className="quote-ref" data-testid="reply-quote">
+                            <span className="quote-ref-text">{replied ? replied.text : m.reply_to_urn}</span>
                           </div>
                         ) : null}
                         {card ? (
-                          <div className="wb-bubble wb-bubble-card" data-testid="message-card">
+                          <div className="bubble rich" data-testid="message-card">
                             <InteractiveCard card={card} />
                           </div>
                         ) : null}
                         {m.text.trim() !== "" || !card ? (
-                          <div className="wb-bubble" data-testid="message-text">
+                          <div className="bubble" data-testid="message-text">
                             <SafeLinkifiedText text={m.text} />
                           </div>
                         ) : null}
@@ -730,11 +815,8 @@ export function Workbench(props: WorkbenchProps) {
                 conversationTitle={selectedConversation.title}
                 canWrite={canWrite}
                 onUseAsDraft={(text) => {
-                  // Cross-conversation guard: only accept a draft for the
-                  // conversation that is currently selected and writable.
                   const currentUrn = selectedConversation.urn;
                   if (currentUrn !== selectedUrn || !canWrite) return;
-                  // Copy into the composer draft only (never auto-submit).
                   draftUrnRef.current = currentUrn;
                   setDraft(text);
                   setSendError(null);
@@ -744,19 +826,26 @@ export function Workbench(props: WorkbenchProps) {
               />
             ) : null}
 
-            <div className="wb-composer">
+            <form
+              className="composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submit();
+              }}
+            >
               {!canWrite ? (
-                <div className="wb-readonly-banner" role="status" data-testid="readonly-banner">
+                <div className="readonly-banner" role="status" data-testid="readonly-banner">
                   {copy.readOnlyBanner}
                 </div>
               ) : null}
               {sendError ? (
-                <div className="wb-login-error" role="alert" data-testid="composer-error">
+                <div className="wb-login-error" role="alert" data-testid="composer-error" style={{ maxWidth: 880, margin: "0 auto 8px" }}>
                   {sendError}
                 </div>
               ) : null}
-              <div className={`wb-composer-box${!canWrite ? " locked" : ""}`}>
+              <div className={`composer-box${!canWrite ? " locked" : ""}`}>
                 <textarea
+                  rows={1}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   placeholder={
@@ -774,174 +863,216 @@ export function Workbench(props: WorkbenchProps) {
                     }
                   }}
                 />
-                <div className="wb-composer-foot">
+                <div className="composer-foot">
                   <span data-testid="composer-hint">
                     {canWrite
                       ? copy.workbenchComposerHintWritable
                       : copy.workbenchComposerHintReadOnly}
                   </span>
                   <button
-                    type="button"
-                    className="wb-send"
+                    type="submit"
+                    className="send"
                     disabled={!canWrite || sending || draft.trim().length === 0}
-                    onClick={() => void submit()}
                     data-testid="send-button"
                   >
-                    <SendIcon size={13} /> {sending ? copy.workbenchProposing : copy.workbenchSubmit}
+                    {sending ? copy.workbenchProposing : copy.workbenchSubmit}
                   </button>
                 </div>
               </div>
-            </div>
+            </form>
           </>
         ) : (
-          <div className="wb-empty" style={{ margin: "auto", padding: 40 }}>
+          <div className="empty" style={{ margin: "auto", padding: 40 }}>
             {copy.workbenchSelectConversation}
             {convLoading ? <div style={{ marginTop: 8 }}>{copy.workbenchLoading}</div> : null}
           </div>
         )}
       </section>
 
-      {/* ---------------- Right island: AI context & intelligence ---------------- */}
-      <aside
-        className={`wb-side-shell right${rightCollapsed ? " collapsed" : ""}`}
-        aria-label={copy.workbenchContextTitle}
+      {/* ---------------- Right island: AI context companion ---------------- */}
+      <div
+        className={`side-island-shell right${rightCollapsed ? " collapsed" : ""}`}
         data-testid="context-island"
       >
-        <div className="wb-side-inner">
-          <div className="wb-island wb-context">
-            <div className="wb-context-head">
-              <h3>{copy.workbenchContextTitle}</h3>
-              <div className="wb-context-head-actions">
-                {onOpenIntel ? (
-                  <button
-                    type="button"
-                    className="wb-link-btn"
-                    onClick={() => onOpenIntel()}
-                    title={copy.workbenchContextMoreTitle}
-                    data-testid="context-open-intel"
-                  >
-                    {copy.workbenchContextMore}
-                  </button>
-                ) : null}
-                {onToggleRight ? (
-                  <button
-                    type="button"
-                    className="wb-icon-btn wb-collapse-btn"
-                    onClick={onToggleRight}
-                    title={copy.workbenchCollapseSidebar}
-                    aria-label={copy.workbenchCollapseSidebar}
-                    data-testid="context-collapse"
-                  >
-                    ⇥
-                  </button>
-                ) : null}
+        <aside className="context-island side-island-inner" aria-label={copy.workbenchContextTitle}>
+          <div className="context-head">
+            <h3>{copy.workbenchContextTitle}</h3>
+            <div className="context-head-actions">
+              {onOpenIntel ? (
+                <button
+                  type="button"
+                  className="ctx-more-link"
+                  onClick={() => onOpenIntel()}
+                  title={copy.workbenchContextMoreTitle}
+                  data-testid="context-open-intel"
+                >
+                  {copy.workbenchContextMore}
+                </button>
+              ) : null}
+              {onToggleRight ? (
+                <button
+                  type="button"
+                  className="collapse-icon-btn"
+                  onClick={onToggleRight}
+                  title={copy.workbenchCollapseSidebar}
+                  aria-label={copy.workbenchCollapseSidebar}
+                  data-testid="context-collapse"
+                >
+                  ⇥
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="ctx-card">
+            <div className="ctx-card-head">
+              <div>
+                <span className="ctx-card-title">{copy.workbenchContextLatestTopics}</span>
+                <div className="ctx-period-sub num" data-testid="context-status-line">
+                  {relatedMemories.length > 0 ? copy.workbenchContextTopicsHint : statusLine}
+                </div>
               </div>
+              <span className={`tag${relatedMemories.length > 0 ? " pinned" : ""}`}>
+                {relatedMemories.length > 0 ? copy.workbenchContextAnalyzed : copy.workbenchContextWaiting}
+              </span>
             </div>
 
-            {selectedConversation ? (
+            {relatedMemories.length === 0 ? (
+              <p className="ctx-summary" style={{ color: "var(--ink-3)" }}>
+                {copy.workbenchContextNoMemories}
+              </p>
+            ) : (
+              <div className="ctx-topic-list">
+                {relatedMemories.map((m) => {
+                  const title = cleanMemoryTitle(m.title, m.kind || "话题摘要");
+                  const body = cleanMemoryText(m.text);
+                  return (
+                    <details className="ctx-topic-fold" key={m.urn}>
+                      <summary className="ctx-topic-fold-head">
+                        <span className="ctx-topic-fold-left">
+                          <span className="analysis-topic-chevron" aria-hidden="true">
+                            ›
+                          </span>
+                          <span className="ctx-topic-name">{title}</span>
+                        </span>
+                        <span className="ctx-topic-meta">{relativeTime(m.timestamp_ms)}</span>
+                      </summary>
+                      <div className="ctx-topic-fold-body">
+                        <p className="analysis-topic-summary">{body || m.text}</p>
+                      </div>
+                    </details>
+                  );
+                })}
+              </div>
+            )}
+
+            {topicChips.length > 0 ? (
+              <div className="ctx-tags-wrap" data-testid="context-topics">
+                {topicChips.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className="ctx-tag-chip"
+                    onClick={() => {
+                      setAskPrompt(`请介绍本会话中的话题「${t}」。`);
+                      setAskOpen(true);
+                    }}
+                  >
+                    #{t}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="ctx-actions">
+              <button
+                type="button"
+                className="workbench-action primary"
+                disabled={!selectedConversation || analyzing}
+                onClick={() => void analyzeCurrentConversation()}
+                data-testid="ctx-run-analyze"
+              >
+                {analyzing ? copy.workbenchContextAnalyzing : copy.workbenchContextAnalyzeNow}
+              </button>
+            </div>
+          </div>
+
+          <div className="ctx-card" style={{ marginTop: "auto" }}>
+            <span className="ctx-card-title">{copy.workbenchContextQuickCollab}</span>
+            <div className="ctx-actions">
+              <button
+                type="button"
+                className="workbench-action share-agent-btn"
+                disabled={!selectedConversation}
+                onClick={() => setChatOpen(true)}
+                data-testid="ctx-share-agent"
+              >
+                {copy.workbenchContextShareAgent}
+              </button>
+              <button
+                type="button"
+                className="workbench-action"
+                onClick={() => onOpenIntelBackfill?.(selectedConversation?.urn ?? null)}
+                data-testid="ctx-backfill-btn"
+              >
+                {copy.workbenchContextBackfill}
+              </button>
+              <button
+                type="button"
+                className="workbench-action"
+                onClick={() => setAskOpen((v) => !v)}
+                aria-expanded={askOpen}
+                data-testid="ask-agent-toggle"
+              >
+                {askOpen ? `${copy.workbenchContextAskAgent}（${copy.workbenchContextAskHide}）` : copy.workbenchContextAskAgent}
+              </button>
+            </div>
+
+            {askOpen ? (
               <>
-                <div className="wb-ctx-status-line" data-testid="context-status-line">
-                  <span className="wb-source-dot" style={{ background: sourceTone(selectedConversation.source_id).dot }} aria-hidden="true" />
-                  <span>{statusLine}</span>
-                </div>
-                {topicChips.length > 0 ? (
-                  <div className="wb-topic-chips" data-testid="context-topics">
-                    {topicChips.map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        className="wb-topic-chip"
-                        onClick={() => {
-                          setAskPrompt(`请介绍本会话中的话题「${t}」。`);
-                          setAskOpen(true);
-                        }}
-                      >
-                        #{t}
-                      </button>
-                    ))}
+                <label className="settings-field">
+                  {copy.workbenchContextAgent}
+                  <select className="workbench-input" value={agent} onChange={(e) => setAgent(e.target.value)}>
+                    <option value="llm-api">llm-api</option>
+                    <option value="codex">codex</option>
+                    <option value="claude">claude</option>
+                    <option value="orca">orca</option>
+                    <option value="dsh">dsh</option>
+                  </select>
+                </label>
+                <textarea
+                  className="workbench-input"
+                  rows={2}
+                  value={askPrompt}
+                  onChange={(e) => setAskPrompt(e.target.value)}
+                  placeholder={copy.workbenchContextAskPlaceholder}
+                  aria-label={copy.workbenchContextAskPlaceholder}
+                  data-testid="ask-agent-input"
+                />
+                <button
+                  type="button"
+                  className="workbench-action primary"
+                  onClick={() => void askAgent()}
+                  disabled={askBusy || askPrompt.trim().length === 0}
+                  data-testid="ask-agent-submit"
+                >
+                  {askBusy ? copy.workbenchContextAskRunning : copy.workbenchContextAskRun}
+                </button>
+                {askError ? (
+                  <div className="wb-agent-error" role="alert">
+                    {askError}
+                  </div>
+                ) : null}
+                {askReply ? (
+                  <div className="wb-agent-reply" data-testid="ask-agent-reply">
+                    {askReply}
                   </div>
                 ) : null}
               </>
             ) : null}
-
-            <div className="wb-card">
-              <div className="wb-card-title">{copy.workbenchContextRelatedMemories}</div>
-              {relatedMemories.length === 0 ? (
-                <div className="wb-empty" style={{ padding: "8px 0" }}>
-                  {copy.workbenchContextNoMemories}
-                </div>
-              ) : (
-                relatedMemories.map((m) => (
-                  <div className="wb-memory-item" key={m.urn}>
-                    <strong>{m.title ?? m.kind}</strong>
-                    <span className="wb-memory-preview">{m.text}</span>
-                    <span className="wb-memory-time">{relativeTime(m.timestamp_ms)}</span>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="wb-card">
-              <div className="wb-card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <SparkIcon /> {copy.workbenchContextAskAgent}
-                <button
-                  type="button"
-                  className="wb-btn sm ghost"
-                  style={{ marginLeft: "auto" }}
-                  onClick={() => setAskOpen((v) => !v)}
-                  aria-expanded={askOpen}
-                  data-testid="ask-agent-toggle"
-                >
-                  {askOpen ? copy.workbenchContextAskHide : copy.workbenchContextAskOpen}
-                </button>
-              </div>
-              {askOpen ? (
-                <>
-                  <div className="wb-form-row">
-                    <label className="wb-field" style={{ flex: "1 1 100px" }}>
-                      <span>{copy.workbenchContextAgent}</span>
-                      <select className="wb-select" value={agent} onChange={(e) => setAgent(e.target.value)}>
-                        <option value="llm-api">llm-api</option>
-                        <option value="codex">codex</option>
-                        <option value="claude">claude</option>
-                        <option value="orca">orca</option>
-                        <option value="dsh">dsh</option>
-                      </select>
-                    </label>
-                  </div>
-                  <textarea
-                    className="wb-textarea"
-                    value={askPrompt}
-                    onChange={(e) => setAskPrompt(e.target.value)}
-                    placeholder={copy.workbenchContextAskPlaceholder}
-                    aria-label={copy.workbenchContextAskPlaceholder}
-                    data-testid="ask-agent-input"
-                  />
-                  <button
-                    type="button"
-                    className="wb-btn primary"
-                    onClick={() => void askAgent()}
-                    disabled={askBusy || askPrompt.trim().length === 0}
-                    data-testid="ask-agent-submit"
-                  >
-                    {askBusy ? copy.workbenchContextAskRunning : copy.workbenchContextAskRun}
-                  </button>
-                  {askError ? (
-                    <div className="wb-agent-error" role="alert">
-                      {askError}
-                    </div>
-                  ) : null}
-                  {askReply ? (
-                    <div className="wb-agent-reply" data-testid="ask-agent-reply">
-                      {askReply}
-                    </div>
-                  ) : null}
-                </>
-              ) : null}
-            </div>
           </div>
-        </div>
-      </aside>
-    </div>
+        </aside>
+      </div>
+    </section>
   );
 }

@@ -353,17 +353,25 @@ export function layout(graph: ClusterGraphData): ClusterLayout {
   const ordered = [...graph.people].sort(
     (a, b) => Number(b.overlap) - Number(a.overlap) || b.total_messages - a.total_messages,
   );
+  let overflowCol = 0;
+  let overflowRowY: number | null = null;
   for (const source of ordered) {
     const entries = source.topics
       .map((row) => ({ topic: byTopic.get(row.topic_id), weight: Math.pow(row.count || 1, 1.45) }))
       .filter((item): item is { topic: PlacedTopic; weight: number } => Boolean(item.topic));
     const memberships = entries.map((item) => item.topic);
-    const totalWeight = entries.reduce((sum, item) => sum + item.weight, 0) || 1;
+    const totalWeight = entries.reduce((sum, item) => sum + item.weight, 0);
     const radius = clamp(10 + Math.sqrt(source.total_messages) * 2.2, 14, 26);
-    const tx = entries.reduce((sum, item) => sum + item.topic.x * item.weight, 0) / totalWeight;
-    const ty = entries.reduce((sum, item) => sum + item.topic.y * item.weight, 0) / totalWeight;
+    const tx =
+      totalWeight > 0
+        ? entries.reduce((sum, item) => sum + item.topic.x * item.weight, 0) / totalWeight
+        : cx;
+    const ty =
+      totalWeight > 0
+        ? entries.reduce((sum, item) => sum + item.topic.y * item.weight, 0) / totalWeight
+        : cy;
     let point: { x: number; y: number } | null = null;
-    if (source.overlap) {
+    if (source.overlap && memberships.length > 0) {
       // Keep shared speakers in the intersection whenever there is still room in it.
       point = nearPoint(
         tx,
@@ -373,12 +381,21 @@ export function layout(graph: ClusterGraphData): ClusterLayout {
     }
     if (!point) {
       const angle = Math.atan2(ty - cy, tx - cx) + 1.05;
-      const offset = source.overlap ? 0 : 28;
+      const offset = source.overlap || memberships.length === 0 ? 0 : 28;
       point = nearPoint(tx + offset * Math.cos(angle), ty + offset * Math.sin(angle), (x, y) => room(x, y, radius));
     }
     if (!point) {
-      point = { x: cx, y: height + radius + 16 };
-      height += radius * 2 + 50;
+      // Arrange any overflow people in compact horizontal rows rather than a tall vertical column.
+      const stepX = 68;
+      const cols = Math.max(1, Math.floor((width - 80) / stepX));
+      if (overflowRowY === null || overflowCol >= cols) {
+        overflowCol = 0;
+        overflowRowY = height + radius + 18;
+        height += radius * 2 + 44;
+      }
+      const startX = (width - (cols - 1) * stepX) / 2;
+      point = { x: startX + overflowCol * stepX, y: overflowRowY };
+      overflowCol += 1;
     }
     for (const topic of memberships) {
       const reach = Math.hypot(point.x - topic.x, point.y - topic.y) + radius + 5;
@@ -472,7 +489,11 @@ export function buildClusterGraph(graph: TopicGraph, maxTopics = TOPIC_MAX, maxP
       (fullPersonTopicMap.get(p.id) ?? []).some((row) => visibleTopicKeys.has(row.topic_id)),
     );
   }
-  const orderedPeople = [...personNodes].sort(
+  const connectedPeople = visibleTopics.length > 0
+    ? personNodes.filter((p) => personHasVisible.get(p.id) === true)
+    : personNodes;
+  const candidatePeople = connectedPeople.length > 0 ? connectedPeople : personNodes;
+  const orderedPeople = [...candidatePeople].sort(
     (a, b) =>
       Number(personHasVisible.get(b.id) ?? false) - Number(personHasVisible.get(a.id) ?? false) ||
       (b.weight || 0) - (a.weight || 0) ||
@@ -573,12 +594,14 @@ export function TopicGraphView({
     id: number;
     person: PlacedPerson | null;
     start: { x: number; y: number };
+    matrix: DOMMatrix | null;
     clientX: number;
     clientY: number;
     x: number;
     y: number;
     moved: boolean;
   } | null>(null);
+  const suppressNextPersonClickRef = useRef<string | null>(null);
 
   const cluster = useMemo(() => buildClusterGraph(graph, maxTopics, maxPeople), [graph, maxTopics, maxPeople]);
   const layoutResult = useMemo(() => layout(cluster), [cluster]);
@@ -640,7 +663,7 @@ export function TopicGraphView({
   const resetView = useCallback(() => setViewBox({ ...originalBox }), [originalBox]);
 
   const svgPoint = useCallback((svg: SVGSVGElement, clientX: number, clientY: number, matrix?: DOMMatrix | null) => {
-    const ctm = matrix ?? svg.getScreenCTM();
+    const ctm = matrix ?? (typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null);
     if (!ctm) return { x: clientX, y: clientY };
     const inv = ctm.inverse();
     const pt = new DOMPoint(clientX, clientY).matrixTransform(inv);
@@ -671,11 +694,13 @@ export function TopicGraphView({
     const personId = target.closest("[data-graph-person]")?.getAttribute("data-graph-person");
     const person = personId ? layoutResult.byPerson.get(personId) ?? null : null;
     const vb = currentView;
-    const start = svgPoint(svg, e.clientX, e.clientY);
+    const matrix = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+    const start = svgPoint(svg, e.clientX, e.clientY, matrix);
     pointerRef.current = {
       id: e.pointerId,
       person,
       start,
+      matrix,
       clientX: e.clientX,
       clientY: e.clientY,
       x: person?.x ?? vb.x,
@@ -692,7 +717,9 @@ export function TopicGraphView({
     if (!pointer.moved) return;
     const svg = svgRef.current;
     if (!svg) return;
-    const point = svgPoint(svg, e.clientX, e.clientY);
+    // Use the CTM snapshotted at pointerDown so panning does not oscillate
+    // against the mutating viewBox.
+    const point = svgPoint(svg, e.clientX, e.clientY, pointer.matrix);
     const dx = point.x - pointer.start.x;
     const dy = point.y - pointer.start.y;
     if (pointer.person) {
@@ -708,7 +735,13 @@ export function TopicGraphView({
       setDragging(true);
       setViewBox((prev) => {
         const vb = prev ?? originalBox;
-        return { ...vb, x: pointer.x - dx, y: pointer.y - dy };
+        const maxPanX = originalBox.w * 0.85;
+        const maxPanY = originalBox.h * 0.85;
+        return {
+          ...vb,
+          x: clamp(pointer.x - dx, -maxPanX, maxPanX),
+          y: clamp(pointer.y - dy, -maxPanY, maxPanY),
+        };
       });
     }
   };
@@ -716,9 +749,13 @@ export function TopicGraphView({
   const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     const pointer = pointerRef.current;
     if (!pointer || pointer.id !== e.pointerId) return;
-    if (!pointer.moved) {
-      if (pointer.person) toggle("person", pointer.person.id);
-      else select(null);
+    if (pointer.person) {
+      // Suppress the browser's follow-up click event for both person click
+      // (already toggled here) and person drag (should not toggle on drop).
+      suppressNextPersonClickRef.current = pointer.person.id;
+      if (!pointer.moved) toggle("person", pointer.person.id);
+    } else if (!pointer.moved) {
+      select(null);
     }
     pointerRef.current = null;
     setDragging(false);
@@ -1076,6 +1113,10 @@ export function TopicGraphView({
                     opacity={active ? 1 : 0.25}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (suppressNextPersonClickRef.current === person.id) {
+                        suppressNextPersonClickRef.current = null;
+                        return;
+                      }
                       toggle("person", person.id);
                     }}
                     onKeyDown={(e) => {
