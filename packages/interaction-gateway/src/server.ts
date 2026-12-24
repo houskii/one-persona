@@ -1611,7 +1611,11 @@ export class InteractionGatewayServer {
     const orch = this.requireOrchestrator();
     const body = await readJsonObject(ctx.req);
     const { query, quote, confirm, preview } = this.parseMrBody(body);
-    const kind = body.kind === "mr_status" ? "mr_status" : "mr_approve";
+    const rawKind = body.kind === undefined ? "mr_approve" : body.kind;
+    if (rawKind !== "mr_status" && rawKind !== "mr_approve") {
+      throw ApiError.invalidRequest("kind must be mr_status or mr_approve", { code: "invalid_kind" });
+    }
+    const kind = rawKind;
     const result = await orch.mrReview.run({
       kind,
       query,

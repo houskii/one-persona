@@ -312,6 +312,25 @@ describe("MR preview vs run confirmation gate", () => {
     }
   });
 
+  it("POST /ama/mr/run rejects invalid kind with 400 invalid_kind and zero executor calls", async () => {
+    const ctx = await setup();
+    try {
+      for (const badKind of ["mr_status_typo", "", "approve", 123, null]) {
+        const res = await apiFetch(ctx.env.url, "/api/v1/ama/mr/run", {
+          method: "POST",
+          headers: bearer(ctx.apiKeys.readApprove),
+          body: { query: MR_URL, kind: badKind, preview: false, confirm: true },
+        });
+        expect(res.status).toBe(400);
+        const err = (res.body as { ok: boolean; error?: { details?: { code?: string } } }).error;
+        expect(err?.details?.code).toBe("invalid_kind");
+      }
+      expect(ctx.mrCalls).toEqual([]);
+    } finally {
+      await closeAll(ctx);
+    }
+  });
+
   it("MR results/errors never echo raw CLI output over the wire", async () => {
     const stateDir = tempDir("gw-ama-secret-");
     const fake = new FakeContextd();
