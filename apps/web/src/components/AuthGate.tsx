@@ -1,8 +1,16 @@
 /**
  * Login gate: probes `GET /api/v1/auth/session` on mount (credentials: include)
- * and, when 401, shows the Liquid Glass login card supporting BOTH a passcode
+ * and, when 401, shows the login card supporting BOTH a passcode
  * (`POST /api/v1/auth/web/login { passcode }`) and a one-time pairing code
  * (`{ pairing_code }`).
+ *
+ * Passwordless loopback auto-login: when the gateway is started with
+ * `--allow-passwordless-loopback`, the 401 probe carries
+ * `details: { passwordless_loopback: true }` (loopback peers only). The gate
+ * then silently posts `{}` to `POST /api/v1/auth/web/login` (same-origin, so
+ * the gateway's Origin check applies) and enters the workbench directly —
+ * unless the user explicitly signed out, in which case the login card stays
+ * visible with a one-click "本机快捷进入" button.
  *
  * The returned `csrf_token` is stored strictly in React/module memory
  * (`api/session.ts`) — never `localStorage`, never in a URL, never in `<meta>`.
@@ -25,6 +33,12 @@ export interface AuthGateProps {
 
 type LoginMode = "passcode" | "pairing";
 
+interface LoginResponse {
+  csrf_token: string;
+  expires_at_ms: number;
+  scopes: SessionInfo["scopes"];
+}
+
 export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
   const [status, setStatus] = useState<"loading" | "authenticated" | "anonymous">("loading");
   const [session, setSession] = useState<SessionInfo | null>(null);
@@ -32,6 +46,14 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /**
+   * True once the gateway advertised `passwordless_loopback: true` for this
+   * loopback peer — the login card then offers the one-click quick-enter
+   * button (after an explicit sign-out, for example).
+   */
+  const [loopbackAdvertised, setLoopbackAdvertised] = useState(false);
+  /** Set on an explicit user sign-out so the probe does not silently re-enter. */
+  const signedOutManuallyRef = useRef(false);
   const mounted = useRef(true);
 
   const doFetch = useCallback<typeof fetch>(
@@ -51,22 +73,52 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
     [onSession],
   );
 
+  /** Exchange `{}` for a local web session (loopback passwordless). */
+  const silentLoopbackLogin = useCallback(async (): Promise<boolean> => {
+    const res = await apiRequestWith<typeof fetch, LoginResponse>(doFetch, "/api/v1/auth/web/login", {
+      method: "POST",
+      body: {},
+    });
+    if (!mounted.current) return false;
+    applySession({
+      client_type: "web",
+      scopes: res.scopes,
+      expires_at_ms: res.expires_at_ms,
+      csrf_token: res.csrf_token,
+    });
+    setValue("");
+    return true;
+  }, [applySession, doFetch]);
+
   const probe = useCallback(async () => {
     try {
-      const s = await apiRequestWith(doFetch, "/api/v1/auth/session");
+      const s = await apiRequestWith<typeof fetch, SessionInfo>(doFetch, "/api/v1/auth/session");
       if (!mounted.current) return;
       applySession(s);
     } catch (err) {
       if (!mounted.current) return;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setStatus("anonymous");
+        const loopback = err.status === 401 && err.details?.passwordless_loopback === true;
+        if (loopback) setLoopbackAdvertised(true);
+        // Seamless loopback auto-login: only when the gateway advertises it AND
+        // the user did not just explicitly sign out. Passcode/pairing mode
+        // (no advertisement) never attempts `{}` login.
+        if (loopback && !signedOutManuallyRef.current) {
+          try {
+            await silentLoopbackLogin();
+            if (mounted.current) return;
+          } catch {
+            // Auto-login failed: fall back to the login card (no extra error).
+          }
+        }
+        if (mounted.current) setStatus("anonymous");
       } else {
         // Network error — still show the login card so the user can retry.
         setStatus("anonymous");
-        setError("Unable to reach the gateway. Check that op-server is running.");
+        setError("无法连接网关，请确认 op-server 已启动。");
       }
     }
-  }, [applySession, doFetch]);
+  }, [applySession, doFetch, silentLoopbackLogin]);
 
   useEffect(() => {
     mounted.current = true;
@@ -80,17 +132,14 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
     e.preventDefault();
     const trimmed = value.trim();
     if (!trimmed) {
-      setError(mode === "passcode" ? "Enter your passcode." : "Enter your pairing code.");
+      setError(mode === "passcode" ? "请输入口令。" : "请输入一次性配对码。");
       return;
     }
     setBusy(true);
     setError(null);
     try {
       const body = mode === "passcode" ? { passcode: trimmed } : { pairing_code: trimmed };
-      const res = await apiRequestWith<
-        typeof fetch,
-        { csrf_token: string; expires_at_ms: number; scopes: SessionInfo["scopes"] }
-      >(doFetch, "/api/v1/auth/web/login", {
+      const res = await apiRequestWith<typeof fetch, LoginResponse>(doFetch, "/api/v1/auth/web/login", {
         method: "POST",
         body,
       });
@@ -112,7 +161,25 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
     }
   };
 
+  /** One-click re-entry after an explicit sign-out (loopback passwordless only). */
+  const quickEnter = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await silentLoopbackLogin();
+    } catch (err) {
+      if (!mounted.current) return;
+      if (err instanceof ApiError && err.status === 401) setError(copy.loginInvalid);
+      else setError(err instanceof Error ? err.message : copy.loginFailure);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+
   const handleSignedOut = useCallback(async () => {
+    // Mark the sign-out as explicit BEFORE the logout round-trip so a probe
+    // triggered while logging out never silently re-authenticates.
+    signedOutManuallyRef.current = true;
     try {
       await apiRequestWith(doFetch, "/api/v1/auth/web/logout", { method: "POST", body: {} });
     } catch {
@@ -128,7 +195,7 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
       <div className="wb-login-wrap" data-testid="auth-loading">
         <div className="wb-login-card">
           <div className="wb-login-mark" aria-hidden="true">P</div>
-          <p className="sub">Checking session…</p>
+          <p className="sub">{copy.loginChecking}</p>
         </div>
       </div>
     );
@@ -137,11 +204,11 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
   if (status === "anonymous" || !session) {
     return (
       <div className="wb-login-wrap" data-testid="login-gate">
-        <form className="wb-login-card" onSubmit={signIn} aria-label="Sign in">
+        <form className="wb-login-card" onSubmit={signIn} aria-label={copy.loginFormLabel}>
           <div className="wb-login-mark" aria-hidden="true">P</div>
           <h1>{copy.loginTitle}</h1>
           <p className="sub">{copy.loginSubtitle}</p>
-          <div className="wb-login-seg" role="tablist" aria-label="Sign-in method">
+          <div className="wb-login-seg" role="tablist" aria-label={copy.loginMethodLabel}>
             <button
               type="button"
               role="tab"
@@ -183,16 +250,25 @@ export function AuthGate({ onSession, children, fetchImpl }: AuthGateProps) {
               value={value}
               onChange={(e) => setValue(e.target.value)}
               placeholder={mode === "passcode" ? copy.loginPasscodePlaceholder : copy.loginPairingPlaceholder}
-              aria-label={mode === "passcode" ? "Passcode" : "One-time pairing code"}
+              aria-label={mode === "passcode" ? copy.loginPasscodeAria : copy.loginPairingAria}
             />
           </label>
           <button className="wb-btn primary" type="submit" disabled={busy} style={{ height: 38 }}>
-            {busy ? "Signing in…" : copy.loginSignIn}
+            {busy ? copy.loginSigningIn : copy.loginSignIn}
           </button>
-          <p className="wb-login-foot">
-            The session cookie is HttpOnly. Your CSRF token stays in memory only — it is never written to storage or
-            the URL.
-          </p>
+          {loopbackAdvertised ? (
+            <button
+              className="wb-btn"
+              type="button"
+              onClick={() => void quickEnter()}
+              disabled={busy}
+              data-testid="quick-enter-button"
+            >
+              {copy.loginQuickEnter}
+            </button>
+          ) : null}
+          {loopbackAdvertised ? <p className="wb-login-hint">{copy.loginQuickEnterHint}</p> : null}
+          <p className="wb-login-foot">{copy.loginFoot}</p>
         </form>
       </div>
     );
@@ -221,7 +297,11 @@ async function apiRequestWith<F extends typeof fetch = typeof fetch, T = Session
   }
   const res = await doFetch(path, init);
   const text = await res.text();
-  let env: { ok?: boolean; data?: T; error?: { code?: string; message?: string } } | null = null;
+  let env: {
+    ok?: boolean;
+    data?: T;
+    error?: { code?: string; message?: string; details?: Record<string, unknown> };
+  } | null = null;
   try {
     env = text ? JSON.parse(text) : null;
   } catch {
@@ -232,6 +312,7 @@ async function apiRequestWith<F extends typeof fetch = typeof fetch, T = Session
       res.status,
       env?.error?.code ?? (res.ok ? "invalid_response" : "http_error"),
       env?.error?.message ?? `HTTP ${res.status}`,
+      env?.error?.details,
     );
   }
   return env.data as T;

@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
-import { relativeTime } from "../lib/copy";
+import { copy, relativeTime } from "../lib/copy";
 import type { ApprovalRecord } from "../api/types";
 import { ApprovalModal, riskBadgeClass } from "./ApprovalModal";
 import { ApproveIcon, RefreshIcon } from "./Icons";
@@ -37,7 +37,7 @@ export function ApprovalsView({ onToast, refreshTick, externalApproval, onClearE
       const res = await api.approvals();
       setItems(res.items ?? []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load approvals");
+      setError(err instanceof Error ? err.message : copy.approvalsLoadFailed);
     } finally {
       setLoading(false);
     }
@@ -76,7 +76,7 @@ export function ApprovalsView({ onToast, refreshTick, externalApproval, onClearE
   };
 
   const onResolved = (id: string, outcome: "approved" | "rejected") => {
-    onToast(outcome === "approved" ? "Approved and executed." : "Rejected.");
+    onToast(outcome === "approved" ? copy.approvalsApprovedToast : copy.approvalsRejectedToast);
     if (externalApproval?.id === id) onClearExternalApproval();
     void load();
   };
@@ -85,14 +85,14 @@ export function ApprovalsView({ onToast, refreshTick, externalApproval, onClearE
     <div className="wb-view-scroll" data-testid="approvals-view">
       <div className="wb-view-head">
         <div>
-          <h1>Approvals &amp; Autopilot</h1>
+          <h1>{copy.approvalsTitle}</h1>
           <div className="sub">
-            {loading ? "Refreshing…" : `${pendingCount} pending · ${sorted.length} total`}
+            {loading ? copy.approvalsRefreshing : `${pendingCount} ${copy.approvalsSubtitlePending} · ${copy.approvalsSubtitleTotal} ${sorted.length}`}
           </div>
         </div>
         <div className="wb-graph-toolbar">
           <button type="button" className="wb-btn sm" onClick={() => void load()} disabled={loading}>
-            <RefreshIcon size={13} /> Refresh
+            <RefreshIcon size={13} /> {copy.approvalsRefresh}
           </button>
         </div>
       </div>
@@ -106,7 +106,7 @@ export function ApprovalsView({ onToast, refreshTick, externalApproval, onClearE
       {!loading && sorted.length === 0 ? (
         <div className="wb-island" style={{ padding: 40 }}>
           <div className="wb-empty">
-            No approvals yet. Sending from a writable conversation creates an L4 approval proposal here.
+            {copy.approvalsEmpty}
           </div>
         </div>
       ) : (
@@ -137,7 +137,7 @@ export function ApprovalsView({ onToast, refreshTick, externalApproval, onClearE
                   {a.source_id} · {relativeTime(a.updated_at_ms)}
                 </span>
                 <span className="wb-btn sm">
-                  <ApproveIcon size={12} /> Review
+                  <ApproveIcon size={12} /> {copy.approvalsReview}
                 </span>
               </div>
             </button>

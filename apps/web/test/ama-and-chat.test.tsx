@@ -300,7 +300,7 @@ describe("Agent Chat drawer", () => {
       fireEvent.click(screen.getByTestId("agent-chat-toggle"));
       await waitFor(() => screen.getByTestId("agent-chat-drawer"));
       await waitFor(() => screen.getByText("hello from agent"));
-      const draftBtn = screen.getByText("Use as draft").closest("button") as HTMLButtonElement;
+      const draftBtn = screen.getByText("填入草稿").closest("button") as HTMLButtonElement;
       expect(draftBtn.disabled).toBe(true);
       const composer = screen.getByTestId("composer-input") as HTMLTextAreaElement;
       expect(composer.disabled).toBe(true);
@@ -478,7 +478,7 @@ describe("Agent Chat drawer", () => {
         />,
       );
       await waitFor(() => expect(screen.queryByText("REPLY_FROM_CONVERSATION_A")).toBeNull());
-      expect(screen.queryAllByText("Use as draft").length).toBe(0);
+      expect(screen.queryAllByText("填入草稿").length).toBe(0);
       await waitFor(() => expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(""));
     } finally {
       restore();
@@ -546,7 +546,7 @@ describe("AMA & MR Review panel", () => {
     try {
       render(<ApprovalsView onToast={() => undefined} refreshTick={0} externalApproval={null} onClearExternalApproval={() => undefined} />);
       await waitFor(() => screen.getByTestId("ama-harness-llm-api"));
-      expect(screen.getByTestId("ama-harness-codex").textContent).toContain("unavailable");
+      expect(screen.getByTestId("ama-harness-codex").textContent).toContain("不可用");
       await waitFor(() => screen.getByTestId("ama-run-run_1"));
 
       // Stop the running run.

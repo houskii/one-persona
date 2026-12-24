@@ -3,6 +3,7 @@
  * allow only http/https; disallowed schemes (`javascript:`, `data:`, ...)
  * render as inert plain text.
  */
+import { copy } from "../lib/copy";
 import { safeHref } from "../lib/security";
 import { SafeLinkifiedText } from "./SafeText";
 
@@ -22,7 +23,7 @@ export function UntrustedUrlText({ url }: { url: string }) {
   const safe = safeHref(url);
   if (!safe) {
     return (
-      <span className="wb-blocked-link" title="Blocked unsafe link">
+      <span className="wb-blocked-link" title={copy.mediaBlockedLink}>
         {url}
       </span>
     );

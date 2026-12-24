@@ -100,10 +100,10 @@ describe("MediaAttachments rendering", () => {
     render(<MediaAttachments attachments={files} sourceId={SOURCE} />);
     const chips = screen.getAllByTestId("attachment-file");
     expect(chips.length).toBe(2);
-    expect(chips[0]!.textContent).toContain("FILE");
+    expect(chips[0]!.textContent).toContain("文件");
     expect(chips[0]!.textContent).toContain("report.pdf");
     expect(chips[0]!.textContent).toContain("2.0 KB");
-    expect(chips[1]!.textContent).toContain("AUDIO");
+    expect(chips[1]!.textContent).toContain("音频");
     expect(chips[1]!.textContent).toContain("voice.m4a");
   });
 });

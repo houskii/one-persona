@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api } from "../api/client";
+import { copy } from "../lib/copy";
 import type { AmaConfig, AmaHarnessInfo, AmaRule, AmaRuleMode, AmaRunRecord, MrReviewResult } from "../api/types";
 
 export interface AmaMrPanelProps {
@@ -55,7 +56,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
       setRuns(rs.items ?? []);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load AMA configuration");
+      setError(err instanceof Error ? err.message : copy.amaLoadFailed);
     }
   }, []);
 
@@ -70,7 +71,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
       const updated = await api.updateAmaConfig({ rules });
       setConfig(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update AMA rules");
+      setError(err instanceof Error ? err.message : copy.amaUpdateFailed);
     } finally {
       setBusy(false);
     }
@@ -83,9 +84,9 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
     try {
       const updated = await api.updateAmaConfig({ enabled: !config.enabled });
       setConfig(updated);
-      onToast(updated.enabled ? "AMA enabled." : "AMA disabled.");
+      onToast(updated.enabled ? copy.amaToggledOn : copy.amaToggledOff);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update AMA status");
+      setError(err instanceof Error ? err.message : copy.amaStatusFailed);
     } finally {
       setBusy(false);
     }
@@ -97,11 +98,11 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
     const name = draft.name.trim() || id;
     const trigger = draft.trigger_prefix.trim();
     if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
-      setError("Rule id must be 1-80 chars of letters, digits, underscore or dash.");
+      setError(copy.amaRuleIdError);
       return;
     }
     if (trigger === "" || /\s/.test(trigger)) {
-      setError("Trigger prefix must be a single token (no spaces).");
+      setError(copy.amaTriggerError);
       return;
     }
     const rule: AmaRule = {
@@ -113,7 +114,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
       mode: draft.mode,
     };
     if (config.rules.some((r) => r.id === id)) {
-      setError(`A rule with id "${id}" already exists.`);
+      setError(`${copy.amaRuleExists}（${id}）`);
       return;
     }
     await saveRules([...config.rules, rule]);
@@ -133,10 +134,10 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
   const stopRun = async (runId: string) => {
     try {
       await api.stopAmaRun(runId);
-      onToast("Stop requested.");
+      onToast(copy.amaStopRequested);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to stop run");
+      setError(err instanceof Error ? err.message : copy.amaStopFailed);
     }
   };
 
@@ -149,7 +150,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
     try {
       setMrResult(await api.mrPreview({ query }));
     } catch (err) {
-      setMrError(err instanceof Error ? err.message : "MR preview failed");
+      setMrError(err instanceof Error ? err.message : copy.amaMrPreviewFailed);
     } finally {
       setMrBusy(false);
     }
@@ -159,7 +160,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
     const query = mrQuery.trim();
     if (!query || mrBusy) return;
     if (!mrConfirm) {
-      setMrError("Check the confirmation box to run an MR approval.");
+      setMrError(copy.amaMrNeedConfirm);
       return;
     }
     setMrBusy(true);
@@ -168,7 +169,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
     try {
       setMrResult(await api.mrRun({ query, kind: "mr_approve", preview: false, confirm: true }));
     } catch (err) {
-      setMrError(err instanceof Error ? err.message : "MR approval failed");
+      setMrError(err instanceof Error ? err.message : copy.amaMrApproveFailed);
     } finally {
       setMrBusy(false);
     }
@@ -178,11 +179,11 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
     <div className="wb-island wb-ama-panel" data-testid="ama-panel">
       <div className="wb-view-head">
         <div>
-          <h2>AMA &amp; MR Review</h2>
-          <div className="sub">Rule-based Q&amp;A triggers, harnesses and MR status / approval checks.</div>
+          <h2>{copy.amaTitle}</h2>
+          <div className="sub">{copy.amaSubtitle}</div>
         </div>
         <button type="button" className="wb-btn sm" onClick={() => void load()} disabled={busy}>
-          Refresh
+          {copy.amaRefresh}
         </button>
       </div>
 
@@ -202,17 +203,17 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
               checked={config?.enabled ?? false}
               onChange={() => void toggleEnabled()}
               disabled={busy || !config}
-              aria-label="Enable AMA"
+              aria-label={copy.amaEnableAria}
               data-testid="ama-enabled-toggle"
             />
-            <span className="wb-tag">{config?.enabled ? "enabled" : "disabled"}</span>
+            <span className="wb-tag">{config?.enabled ? copy.amaEnabled : copy.amaDisabled}</span>
           </label>
         </div>
 
         <div className="wb-ama-rules" data-testid="ama-rules">
           {(config?.rules ?? []).length === 0 ? (
             <div className="wb-empty" style={{ padding: "6px 0" }}>
-              No trigger rules yet.
+              {copy.amaNoRules}
             </div>
           ) : null}
           {(config?.rules ?? []).map((rule) => (
@@ -223,7 +224,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
                   checked={rule.enabled}
                   onChange={() => void toggleRule(rule)}
                   disabled={busy}
-                  aria-label={`Enable rule ${rule.id}`}
+                  aria-label={`${copy.amaEnableAria} ${rule.id}`}
                   data-testid={`ama-rule-toggle-${rule.id}`}
                 />
                 <span className="wb-ama-rule-name">{rule.name}</span>
@@ -238,7 +239,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
                 disabled={busy}
                 data-testid={`ama-rule-remove-${rule.id}`}
               >
-                Remove
+                {copy.amaRemove}
               </button>
             </div>
           ))}
@@ -246,7 +247,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
 
         <div className="wb-form-row" data-testid="ama-rule-form">
           <label className="wb-field">
-            <span>Rule id</span>
+            <span>{copy.amaRuleId}</span>
             <input
               className="wb-input"
               value={draft.id}
@@ -256,7 +257,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             />
           </label>
           <label className="wb-field">
-            <span>Name</span>
+            <span>{copy.amaRuleName}</span>
             <input
               className="wb-input"
               value={draft.name}
@@ -266,7 +267,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             />
           </label>
           <label className="wb-field">
-            <span>Trigger</span>
+            <span>{copy.amaRuleTrigger}</span>
             <input
               className="wb-input"
               value={draft.trigger_prefix}
@@ -276,7 +277,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             />
           </label>
           <label className="wb-field">
-            <span>Harness</span>
+            <span>{copy.amaRuleHarness}</span>
             <input
               className="wb-input"
               value={draft.harness}
@@ -286,16 +287,16 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             />
           </label>
           <label className="wb-field">
-            <span>Mode</span>
+            <span>{copy.amaRuleMode}</span>
             <select
               className="wb-select"
               value={draft.mode}
               onChange={(e) => setDraft({ ...draft, mode: e.target.value as AmaRuleMode })}
               data-testid="ama-rule-mode"
             >
-              <option value="reply">reply</option>
-              <option value="mr_status">mr_status</option>
-              <option value="mr_approve">mr_approve</option>
+              <option value="reply">{copy.amaRuleModeReply}</option>
+              <option value="mr_status">{copy.amaRuleModeMrStatus}</option>
+              <option value="mr_approve">{copy.amaRuleModeMrApprove}</option>
             </select>
           </label>
           <button
@@ -305,23 +306,23 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             disabled={busy || !config}
             data-testid="ama-rule-add"
           >
-            Add rule
+            {copy.amaAddRule}
           </button>
         </div>
       </div>
 
       {/* ---- Harnesses ---- */}
       <div className="wb-card" data-testid="ama-harnesses-card">
-        <div className="wb-card-title">Detected harnesses</div>
+        <div className="wb-card-title">{copy.amaDetectedHarnesses}</div>
         {harnesses.length === 0 ? (
           <div className="wb-empty" style={{ padding: "6px 0" }}>
-            No harnesses registered.
+            {copy.amaNoHarnesses}
           </div>
         ) : (
           <div className="wb-topic-chips">
             {harnesses.map((h) => (
               <span key={h.id} className={`wb-tag ${h.available ? "ok" : "muted"}`} data-testid={`ama-harness-${h.id}`}>
-                {h.id} · {h.available ? "available" : "unavailable"}
+                {h.id} · {h.available ? copy.amaHarnessAvailable : copy.amaHarnessUnavailable}
               </span>
             ))}
           </div>
@@ -330,10 +331,10 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
 
       {/* ---- Recent runs ---- */}
       <div className="wb-card" data-testid="ama-runs-card">
-        <div className="wb-card-title">Recent runs</div>
+        <div className="wb-card-title">{copy.amaRecentRuns}</div>
         {runs.length === 0 ? (
           <div className="wb-empty" style={{ padding: "6px 0" }}>
-            No runs yet.
+            {copy.amaNoRuns}
           </div>
         ) : (
           <div className="wb-ama-runs">
@@ -352,7 +353,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
                       onClick={() => void stopRun(run.run_id)}
                       data-testid={`ama-run-stop-${run.run_id}`}
                     >
-                      Stop
+                      {copy.amaStop}
                     </button>
                   ) : null}
                 </div>
@@ -366,9 +367,9 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
 
       {/* ---- MR Status / Preview ---- */}
       <div className="wb-card" data-testid="mr-panel">
-        <div className="wb-card-title">MR Status / Preview</div>
+        <div className="wb-card-title">{copy.amaMrStatusPreview}</div>
         <div className="wb-field">
-          <span>MR link or query</span>
+          <span>{copy.amaMrLinkLabel}</span>
           <input
             className="wb-input"
             value={mrQuery}
@@ -384,7 +385,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             onChange={(e) => setMrConfirm(e.target.checked)}
             data-testid="mr-confirm-checkbox"
           />
-          <span>I confirm this approval should be submitted (required for Approve; read-only otherwise).</span>
+          <span>{copy.amaMrConfirm}</span>
         </label>
         <div className="wb-form-row">
           <button
@@ -394,7 +395,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             disabled={mrBusy || mrQuery.trim() === ""}
             data-testid="mr-preview-button"
           >
-            {mrBusy ? "Checking…" : "Preview (read-only)"}
+            {mrBusy ? copy.amaMrPreviewChecking : copy.amaMrPreviewButton}
           </button>
           <button
             type="button"
@@ -403,7 +404,7 @@ export function AmaMrPanel({ refreshTick, onToast }: AmaMrPanelProps) {
             disabled={mrBusy || mrQuery.trim() === "" || !mrConfirm}
             data-testid="mr-approve-button"
           >
-            Approve MR
+            {copy.amaMrApproveButton}
           </button>
         </div>
         {mrError ? (

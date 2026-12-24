@@ -304,6 +304,8 @@ export async function startTestGateway(opts: {
    */
   passcode?: string | null;
   allowPasswordlessLoopbackLogin?: boolean;
+  /** Reject POST /auth/web/login entirely (pairing-only deployments). */
+  disableWebLogin?: boolean;
 } = {}): Promise<GatewayTestEnv> {
   const stateDir = opts.stateDir ?? mkdtempSync(join(tmpdir(), "gw-test-"));
   const ownsDir = opts.stateDir === undefined;
@@ -324,6 +326,7 @@ export async function startTestGateway(opts: {
     ...(opts.streamHeartbeatMs !== undefined ? { streamHeartbeatMs: opts.streamHeartbeatMs } : {}),
     ...(passcode !== undefined ? { webLoginPasscode: passcode } : {}),
     ...(opts.allowPasswordlessLoopbackLogin ? { allowPasswordlessLoopbackLogin: true } : {}),
+    ...(opts.disableWebLogin ? { disableWebLogin: true } : {}),
     contextdTimeoutMs: 5_000,
   });
   const addr = await server.start();

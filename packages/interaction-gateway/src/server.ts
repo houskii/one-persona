@@ -567,8 +567,30 @@ export class InteractionGatewayServer {
     }
   }
 
+  /**
+   * True when the deployment explicitly opted into passwordless loopback web
+   * login AND this request came from the local loopback peer. Both conditions
+   * are required: the default (no opt-in) never advertises this, and a
+   * non-loopback peer never sees it even when the opt-in is on.
+   */
+  private loopbackPasswordlessAdvertised(req: IncomingMessage): boolean {
+    return (
+      this.options.allowPasswordlessLoopbackLogin === true &&
+      !this.options.disableWebLogin &&
+      this.isLoopbackPeer(req)
+    );
+  }
+
   private handleSession(ctx: HttpContext, principal: Principal | null): void {
-    if (!principal) throw ApiError.unauthorized();
+    if (!principal) {
+      // Unauthenticated probe. When (and ONLY when) passwordless loopback
+      // login is explicitly enabled for this loopback peer, advertise it in the
+      // 401 details so the web workbench can auto-login without a passcode.
+      if (this.loopbackPasswordlessAdvertised(ctx.req)) {
+        throw ApiError.unauthorized("authentication required", { passwordless_loopback: true });
+      }
+      throw ApiError.unauthorized();
+    }
     const data: Record<string, unknown> = {
       client_type: principal.client_type,
       scopes: principal.scopes,
@@ -625,20 +647,11 @@ export class InteractionGatewayServer {
     const providedPairing =
       typeof body.pairing_code === "string" && body.pairing_code.trim() !== "" ? body.pairing_code.trim() : "";
 
-    if (configuredPasscode !== undefined && configuredPasscode !== "") {
-      // Passcode-configured deployment: require the matching passcode. A valid
-      // one-time pairing code is also accepted as a credential (it carries the
-      // scopes the browser session gets).
-      const passcodeOk = providedPasscode !== "" && safeEqual(sha256Hex(providedPasscode), sha256Hex(configuredPasscode));
-      if (providedPairing === "") {
-        if (!passcodeOk) throw ApiError.unauthorized("invalid passcode");
-        const created = this.authStore.createWebSession(DEFAULT_USER_SCOPES);
-        this.sendLoginResponse(ctx, created);
-        return;
-      }
-      // A pairing code was presented: it alone is a valid credential here.
-    }
-
+    // Explicit credentials always take precedence: a wrong passcode or a bogus
+    // pairing code is rejected with 401 even when passwordless loopback login
+    // is enabled (no silent fallback to an anonymous local session). A valid
+    // one-time pairing code alone is a credential too (it carries the scopes
+    // the browser session gets).
     if (providedPairing !== "") {
       const exchanged = this.authStore.exchangePairingCode(providedPairing);
       if (!exchanged) throw ApiError.unauthorized("invalid or expired pairing code");
@@ -647,13 +660,35 @@ export class InteractionGatewayServer {
       return;
     }
 
-    // No passcode configured and no pairing code provided: passwordless login
-    // is ONLY possible when explicitly opted in AND the TCP peer is loopback
-    // AND (if present) the Origin is allowed.
-    if (this.options.allowPasswordlessLoopbackLogin === true && this.isLoopbackPeer(ctx.req)) {
+    if (providedPasscode !== "") {
+      // An explicit passcode is ALWAYS checked (whether or not one is
+      // configured): a wrong passcode never falls through to a passwordless
+      // local session.
+      const passcodeOk =
+        configuredPasscode !== undefined &&
+        configuredPasscode !== "" &&
+        safeEqual(sha256Hex(providedPasscode), sha256Hex(configuredPasscode));
+      if (!passcodeOk) throw ApiError.unauthorized("invalid passcode");
       const created = this.authStore.createWebSession(DEFAULT_USER_SCOPES);
       this.sendLoginResponse(ctx, created);
       return;
+    }
+
+    // No credential provided. Passwordless login is ONLY possible when
+    // explicitly opted in, web login is not disabled, the TCP peer is loopback
+    // AND (if present) the Origin is allowed (checked above). This takes
+    // precedence over a configured passcode: an explicit opt-in means the local
+    // browser may enter without presenting the passcode (a wrong explicit
+    // passcode was already rejected above).
+    if (this.loopbackPasswordlessAdvertised(ctx.req)) {
+      const created = this.authStore.createWebSession(DEFAULT_USER_SCOPES);
+      this.sendLoginResponse(ctx, created);
+      return;
+    }
+
+    if (configuredPasscode !== undefined && configuredPasscode !== "") {
+      // Passcode-configured deployment with no credential presented -> reject.
+      throw ApiError.unauthorized("invalid passcode");
     }
     throw ApiError.unauthorized("passcode or pairing_code is required");
   }

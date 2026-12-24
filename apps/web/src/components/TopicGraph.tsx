@@ -12,6 +12,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import type { GraphEdge, GraphNode, TopicGraph } from "../api/types";
+import { copy } from "../lib/copy";
 
 export interface TopicGraphProps {
   graph: TopicGraph;
@@ -27,9 +28,9 @@ const NODE_COLORS: Record<string, string> = {
 };
 
 const KIND_LABEL: Record<string, string> = {
-  person: "Person",
-  topic: "Topic",
-  conversation: "Conversation",
+  person: copy.topicGraphKindPerson,
+  topic: copy.topicGraphKindTopic,
+  conversation: copy.topicGraphKindConversation,
 };
 
 const WIDTH = 920;
@@ -149,7 +150,7 @@ export function TopicGraphView({ graph, selectedNodeId, onSelectNode, onFocusTop
     return (
       <div className="wb-graph-stage">
         <div className="wb-graph-empty">
-          The topic &amp; people graph is empty. Run the curator (Flush Curator Now) or wait for analysis to build it.
+          {copy.topicGraphEmpty}
         </div>
       </div>
     );
@@ -162,7 +163,7 @@ export function TopicGraphView({ graph, selectedNodeId, onSelectNode, onFocusTop
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         role="img"
-        aria-label="Topic and people cluster graph"
+        aria-label={copy.topicGraphAria}
         className={dragging ? "dragging" : ""}
         onWheel={onWheel}
         onPointerDown={onPointerDown}
@@ -255,14 +256,14 @@ export function TopicGraphView({ graph, selectedNodeId, onSelectNode, onFocusTop
       </svg>
 
       <div style={{ position: "absolute", left: 12, bottom: 12, display: "flex", gap: 5 }}>
-        <button type="button" className="wb-btn sm" onClick={() => setScale((s) => clampScale(s * 1.15))} aria-label="Zoom in">
+        <button type="button" className="wb-btn sm" onClick={() => setScale((s) => clampScale(s * 1.15))} aria-label={copy.topicGraphZoomIn}>
           +
         </button>
-        <button type="button" className="wb-btn sm" onClick={() => setScale((s) => clampScale(s * 0.87))} aria-label="Zoom out">
+        <button type="button" className="wb-btn sm" onClick={() => setScale((s) => clampScale(s * 0.87))} aria-label={copy.topicGraphZoomOut}>
           −
         </button>
-        <button type="button" className="wb-btn sm" onClick={reset} aria-label="Reset view">
-          Reset
+        <button type="button" className="wb-btn sm" onClick={reset} aria-label={copy.topicGraphResetAria}>
+          {copy.topicGraphReset}
         </button>
       </div>
 
@@ -271,24 +272,24 @@ export function TopicGraphView({ graph, selectedNodeId, onSelectNode, onFocusTop
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <span className="wb-legend-swatch" style={{ background: NODE_COLORS[activeNode.node.kind] ?? "var(--signal)" }} />
             <span className="wb-tag">{KIND_LABEL[activeNode.node.kind] ?? activeNode.node.kind}</span>
-            {activeNode.crossSource ? <span className="wb-tag ok">cross-source</span> : null}
+            {activeNode.crossSource ? <span className="wb-tag ok">{copy.topicGraphCrossSource}</span> : null}
           </div>
           <h3>{activeNode.node.label}</h3>
           <div className="wb-kv">
-            <span>Weight</span>
+            <span>{copy.topicGraphWeight}</span>
             <b>{activeNode.node.weight}</b>
           </div>
           <div className="wb-kv">
-            <span>Sources</span>
+            <span>{copy.topicGraphSources}</span>
             <b>{activeNode.node.sourceIds?.join(", ") || activeNode.node.sourceId || "—"}</b>
           </div>
           {activeNode.node.kind === "topic" && onFocusTopic ? (
             <button type="button" className="wb-btn sm" onClick={() => onFocusTopic(activeNode.node.label)}>
-              Filter memories by #{activeNode.node.label}
+              {copy.topicGraphFilterTopic} #{activeNode.node.label}
             </button>
           ) : null}
           <button type="button" className="wb-btn sm ghost" onClick={() => onSelectNode(null)}>
-            Clear selection
+            {copy.topicGraphClearSelection}
           </button>
         </div>
       ) : null}

@@ -229,7 +229,7 @@ describe("AnalysisPanel — backfill trigger + progress + cancel", () => {
       const { rerender } = render(<AnalysisPanel conversations={CONVERSATIONS} onToast={() => undefined} />);
       // Initial status from GET /analyses/backfill.
       await waitFor(() => expect(screen.getByTestId("backfill-status").textContent).toBe("running"));
-      expect(screen.getByTestId("backfill-batches").textContent).toContain("1 / 4 batches");
+      expect(screen.getByTestId("backfill-batches").textContent).toContain("1 / 4 批次");
 
       // An SSE backfill.progress frame advances the progress indicator.
       const frame: BackfillFrameEvent = {
@@ -237,7 +237,7 @@ describe("AnalysisPanel — backfill trigger + progress + cancel", () => {
         data: { job_id: "bf_live", id: "bf_live", status: "running", completed_batches: 3, total_batches: 4,  conversation_urn: "op://demo/conversation/conv-1" },
       };
       rerender(<AnalysisPanel conversations={CONVERSATIONS} onToast={() => undefined} backfillFrames={[frame]} />);
-      await waitFor(() => expect(screen.getByTestId("backfill-batches").textContent).toContain("3 / 4 batches"));
+      await waitFor(() => expect(screen.getByTestId("backfill-batches").textContent).toContain("3 / 4 批次"));
 
       // Cancel button is visible while running and POSTs the cancel route.
       const cancel = screen.getByTestId("backfill-cancel");
@@ -287,7 +287,7 @@ describe("AnalysisPanel — custom analysis + draft display + delete", () => {
       expect(draft.textContent).toContain("Hi Alice, thanks for reaching out!");
       expect(within(draft).getByTestId("custom-draft-copy")).toBeTruthy();
       // Draft is explicitly labelled as not sent (propose-only).
-      expect(draft.textContent).toContain("not sent");
+      expect(draft.textContent).toContain("未发送");
     } finally {
       restore();
       await gw.close();

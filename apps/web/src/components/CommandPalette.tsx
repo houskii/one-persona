@@ -4,6 +4,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { copy } from "../lib/copy";
 import { CloseIcon, CommandIcon } from "./Icons";
 
 export interface CommandItem {
@@ -50,15 +51,15 @@ export function CommandPalette({ items, onClose }: CommandPaletteProps) {
         className="wb-modal cmd"
         role="dialog"
         aria-modal="true"
-        aria-label="Quick command palette"
+        aria-label={copy.quickCommandsAria}
         data-testid="command-palette"
         style={{ animation: "none" }}
       >
         <div className="wb-modal-head">
           <h2>
-            <CommandIcon /> Quick commands
+            <CommandIcon /> {copy.quickCommandsTitle}
           </h2>
-          <button className="wb-icon-btn" type="button" onClick={onClose} aria-label="Close command palette">
+          <button className="wb-icon-btn" type="button" onClick={onClose} aria-label={copy.commandCloseAria}>
             <CloseIcon />
           </button>
         </div>
@@ -69,8 +70,8 @@ export function CommandPalette({ items, onClose }: CommandPaletteProps) {
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Type a command or channel…"
-              aria-label="Command input"
+              placeholder={copy.commandInputPlaceholder}
+              aria-label={copy.commandInputAria}
               data-testid="command-input"
               onKeyDown={(e) => {
                 if (e.key === "ArrowDown") {
@@ -88,10 +89,10 @@ export function CommandPalette({ items, onClose }: CommandPaletteProps) {
               }}
             />
           </div>
-          <div className="wb-cmd-list" role="listbox" aria-label="Commands">
+          <div className="wb-cmd-list" role="listbox" aria-label={copy.commandListAria}>
             {filtered.length === 0 ? (
               <div className="wb-empty" style={{ padding: "16px 8px" }}>
-                No matching commands.
+                {copy.commandEmpty}
               </div>
             ) : (
               filtered.map((item, i) => (

@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
+import { copy } from "../lib/copy";
 import type { AgentChatSession, AgentChatTurn } from "../api/types";
 
 export interface AgentChatDrawerProps {
@@ -107,7 +108,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
     } catch (err) {
       if (!isCurrent(gen)) return;
       if ((err as Error)?.name === "AbortError") return;
-      setError(err instanceof Error ? err.message : "Failed to load chat sessions");
+      setError(err instanceof Error ? err.message : copy.agentChatLoadFailed);
     } finally {
       if (isCurrent(gen)) setLoading(false);
     }
@@ -184,7 +185,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
     } catch (err) {
       if (!isCurrent(gen)) return;
       if ((err as Error)?.name === "AbortError") return;
-      setError(err instanceof Error ? err.message : "Agent Chat request failed");
+      setError(err instanceof Error ? err.message : copy.agentChatSendFailed);
     }
     if (isCurrent(gen)) setSending(false);
   };
@@ -203,7 +204,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
     } catch (err) {
       if (!isCurrent(gen)) return;
       if ((err as Error)?.name === "AbortError") return;
-      setError(err instanceof Error ? err.message : "Failed to delete session");
+      setError(err instanceof Error ? err.message : copy.agentChatDeleteFailed);
     }
   };
 
@@ -215,42 +216,42 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
 
   const useDraft = (turn: AgentChatTurn) => {
     if (!canWrite) {
-      onToast?.("This source is read-only — the draft cannot be applied.");
+      onToast?.(copy.agentChatDraftReadOnly);
       return;
     }
     if (!sessionMatchesConversation) {
-      onToast?.("This reply belongs to a different conversation — the draft cannot be applied.");
+      onToast?.(copy.agentChatDraftForeign);
       return;
     }
     onUseAsDraft(turn.content);
-    onToast?.("Copied to the composer draft — review before sending.");
+    onToast?.(copy.agentChatDraftApplied);
   };
 
   const turns: AgentChatTurn[] = sessionMatchesConversation ? active.turns : [];
 
   return (
-    <div className="wb-agentchat-drawer" data-testid="agent-chat-drawer" role="dialog" aria-label="Agent Chat">
+    <div className="wb-agentchat-drawer" data-testid="agent-chat-drawer" role="dialog" aria-label={copy.agentChatAria}>
       <div className="wb-agentchat-head">
         <div>
-          <h3>Agent Chat</h3>
+          <h3>{copy.agentChatTitle}</h3>
           <div className="wb-agentchat-sub" data-testid="agent-chat-conversation">
             {conversationTitle}
           </div>
         </div>
-        <button type="button" className="wb-icon-btn" onClick={onClose} aria-label="Close Agent Chat" data-testid="agent-chat-close">
+        <button type="button" className="wb-icon-btn" onClick={onClose} aria-label={copy.agentChatCloseAria} data-testid="agent-chat-close">
           ×
         </button>
       </div>
 
       <div className="wb-agentchat-sessions" data-testid="agent-chat-sessions">
         <div className="wb-agentchat-sessions-head">
-          <span>Sessions</span>
+          <span>{copy.agentChatSessions}</span>
           <button type="button" className="wb-btn sm ghost" onClick={startNew} data-testid="agent-chat-new">
-            + New
+            {copy.agentChatNew}
           </button>
         </div>
-        {loading && sessions.length === 0 ? <div className="wb-empty">Loading…</div> : null}
-        {!loading && sessions.length === 0 ? <div className="wb-empty">No chat sessions yet.</div> : null}
+        {loading && sessions.length === 0 ? <div className="wb-empty">{copy.workbenchLoading}</div> : null}
+        {!loading && sessions.length === 0 ? <div className="wb-empty">{copy.agentChatNoSessions}</div> : null}
         {sessions.map((s) => (
           <div key={s.id} className={`wb-agentchat-session${s.id === activeId ? " active" : ""}`}>
             <button
@@ -263,17 +264,17 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
               }}
               data-testid={`agent-chat-session-${s.id}`}
             >
-              <span className="wb-agentchat-session-title">{s.title || "Untitled"}</span>
+              <span className="wb-agentchat-session-title">{s.title || copy.agentChatUntitled}</span>
               <span className="wb-agentchat-session-meta">
-                {hhmm(s.updated_at_ms)} · {s.turns.length} turns
+                {hhmm(s.updated_at_ms)} · {s.turns.length} {copy.agentChatTurns}
               </span>
             </button>
             <button
               type="button"
               className="wb-icon-btn"
               onClick={() => void removeSession(s.id)}
-              aria-label="Delete session"
-              title="Delete session"
+              aria-label={copy.agentChatDeleteAria}
+              title={copy.agentChatDeleteTitle}
               data-testid={`agent-chat-delete-${s.id}`}
             >
               ×
@@ -290,12 +291,12 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
 
       <div className="wb-agentchat-turns" data-testid="agent-chat-turns">
         {turns.length === 0 ? (
-          <div className="wb-empty">Ask a question about this conversation to start a chat.</div>
+          <div className="wb-empty">{copy.agentChatNoTurns}</div>
         ) : (
           turns.map((t, idx) => (
             <div key={`${t.created_at_ms}-${idx}`} className={`wb-agentchat-turn ${t.role}`} data-testid={`agent-chat-turn-${t.role}`}>
               <div className="wb-agentchat-turn-meta">
-                <span>{t.role === "user" ? "You" : "Assistant"}</span>
+                <span>{t.role === "user" ? copy.agentChatUser : copy.agentChatAssistant}</span>
                 {t.role === "assistant" && t.harness ? <span className="wb-tag muted">{t.harness}</span> : null}
               </div>
               <div className="wb-agentchat-turn-text">{t.content}</div>
@@ -307,14 +308,14 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
                   disabled={!canUseDraft}
                   title={
                     !canWrite
-                      ? "Composer is locked (read-only)"
+                      ? copy.agentChatUseDraftReadOnlyTitle
                       : !sessionMatchesConversation
-                        ? "This reply belongs to a different conversation"
-                        : "Copy this reply into the composer draft"
+                        ? copy.agentChatUseDraftForeignTitle
+                        : copy.agentChatUseDraftTitle
                   }
                   data-testid={`agent-chat-use-draft-${idx}`}
                 >
-                  Use as draft
+                  {copy.agentChatUseDraft}
                 </button>
               ) : null}
             </div>
@@ -327,8 +328,8 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
           className="wb-textarea"
           value={message}
           onChange={(e) => setMessage(e.target.value)}
-          placeholder="Ask about this conversation…"
-          aria-label="Agent Chat message"
+          placeholder={copy.agentChatInputPlaceholder}
+          aria-label={copy.agentChatInputAria}
           data-testid="agent-chat-input"
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -344,7 +345,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
           disabled={sending || message.trim().length === 0}
           data-testid="agent-chat-send"
         >
-          {sending ? "Thinking…" : "Send"}
+          {sending ? copy.agentChatSending : copy.agentChatSend}
         </button>
       </div>
     </div>

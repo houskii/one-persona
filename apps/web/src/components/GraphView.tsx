@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
-import { relativeTime } from "../lib/copy";
+import { copy, relativeTime } from "../lib/copy";
 import type { ContextItem, Conversation, GraphNode, TopicGraph } from "../api/types";
 import { AnalysisPanel, type BackfillFrameEvent } from "./AnalysisPanel";
 import { BoltIcon, RefreshIcon } from "./Icons";
@@ -57,7 +57,7 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
       const g = await api.graph();
       setGraph({ nodes: g.nodes ?? [], edges: g.edges ?? [], updatedAtMs: g.updatedAtMs, version: g.version });
     } catch (err) {
-      setGraphError(err instanceof Error ? err.message : "Failed to load graph");
+      setGraphError(err instanceof Error ? err.message : copy.graphLoadFailed);
     } finally {
       setGraphLoading(false);
     }
@@ -74,7 +74,7 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
       });
       setMemories(page.items);
     } catch (err) {
-      setMemError(err instanceof Error ? err.message : "Failed to load memories");
+      setMemError(err instanceof Error ? err.message : copy.graphMemoriesLoadFailed);
       setMemories([]);
     } finally {
       setMemLoading(false);
@@ -113,10 +113,10 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
     setFlushing(true);
     try {
       await api.curatorFlush();
-      onToast("Curator flush requested.");
+      onToast(copy.graphCuratorDone);
       await Promise.all([loadGraph(), loadMemories()]);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Curator flush failed");
+      onToast(err instanceof Error ? err.message : copy.graphCuratorFailed);
     } finally {
       setFlushing(false);
     }
@@ -145,17 +145,19 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
     <div className="wb-graph-layout" data-testid="graph-view">
       <div className="wb-graph-top">
         <div>
-          <h1>Intelligence &amp; Graph</h1>
+          <h1>{copy.graphTitle}</h1>
           <div className="wb-graph-sub">
-            {graphLoading ? "Refreshing…" : `${graph.nodes.length} nodes · ${graph.edges.length} edges · ${sourceCount} source${sourceCount === 1 ? "" : "s"} · ${crossSourceCount} cross-source topic${crossSourceCount === 1 ? "" : "s"}`}
+            {graphLoading
+              ? copy.graphRefreshing
+              : `${graph.nodes.length} ${copy.graphSubtitleNodes} · ${graph.edges.length} ${copy.graphSubtitleEdges} · ${sourceCount} ${copy.graphSubtitleSources} · ${crossSourceCount} ${copy.graphSubtitleCrossSource}`}
           </div>
         </div>
         <div className="wb-graph-toolbar">
           <button type="button" className="wb-btn sm" onClick={() => void loadGraph()} disabled={graphLoading} data-testid="graph-refresh">
-            <RefreshIcon size={13} /> Refresh
+            <RefreshIcon size={13} /> {copy.graphRefresh}
           </button>
           <button type="button" className="wb-btn sm primary" onClick={() => void flushCurator()} disabled={flushing} data-testid="curator-flush">
-            <BoltIcon size={13} /> {flushing ? "Flushing…" : "Flush Curator Now"}
+            <BoltIcon size={13} /> {flushing ? copy.graphFlushing : copy.graphFlushCurator}
           </button>
         </div>
       </div>
@@ -174,39 +176,39 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
           />
           <div className="wb-graph-legend">
             <span className="wb-legend-item">
-              <span className="wb-legend-swatch" style={{ background: "#0ea5e9" }} /> Person
+              <span className="wb-legend-swatch" style={{ background: "#0ea5e9" }} /> {copy.graphLegendPerson}
             </span>
             <span className="wb-legend-item">
-              <span className="wb-legend-swatch" style={{ background: "#8b5cf6" }} /> Topic
+              <span className="wb-legend-swatch" style={{ background: "#8b5cf6" }} /> {copy.graphLegendTopic}
             </span>
             <span className="wb-legend-item">
-              <span className="wb-legend-swatch" style={{ background: "#10b981" }} /> Conversation
+              <span className="wb-legend-swatch" style={{ background: "#10b981" }} /> {copy.graphLegendConversation}
             </span>
             <span className="wb-legend-item">
               <span
                 className="wb-legend-swatch"
                 style={{ border: "2px dashed #8b5cf6", background: "transparent", width: 12, height: 12 }}
               />{" "}
-              Cross-source topic
+              {copy.graphLegendCrossSource}
             </span>
           </div>
         </div>
 
         <div className="wb-graph-panel" style={{ minHeight: 480 }}>
           <div className="wb-side-head">
-            <h2>Memory Digests</h2>
+            <h2>{copy.graphMemoryDigests}</h2>
             <button type="button" className="wb-btn sm ghost" onClick={() => void loadMemories()} disabled={memLoading}>
-              Refresh
+              {copy.graphRefresh}
             </button>
           </div>
           <div className="wb-side-tools">
             <input
               className="wb-input"
               type="search"
-              placeholder="Search memories…"
+              placeholder={copy.graphMemorySearchPlaceholder}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              aria-label="Search memories"
+              aria-label={copy.graphMemorySearchAria}
               data-testid="memory-search"
             />
             <select
@@ -214,19 +216,19 @@ export function GraphView({ onToast, refreshTick, onSelectNode, focusTopic, back
               style={{ width: 108 }}
               value={kind}
               onChange={(e) => setKind(e.target.value as MemoryKind)}
-              aria-label="Memory kind filter"
+              aria-label={copy.graphMemoryKindAria}
               data-testid="memory-kind"
             >
-              <option value="all">All</option>
-              <option value="summary">Summary</option>
-              <option value="decision">Decision</option>
-              <option value="todo">Todo</option>
+              <option value="all">{copy.graphMemoryKindAll}</option>
+              <option value="summary">{copy.graphMemoryKindSummary}</option>
+              <option value="decision">{copy.graphMemoryKindDecision}</option>
+              <option value="todo">{copy.graphMemoryKindTodo}</option>
             </select>
           </div>
           {memError ? <div className="wb-login-error" role="alert">{memError}</div> : null}
           <div className="wb-memory-list" data-testid="memory-list">
             {!memLoading && filteredMemories.length === 0 ? (
-              <div className="wb-empty">No memory digests match.</div>
+              <div className="wb-empty">{copy.graphMemoryEmpty}</div>
             ) : null}
             {filteredMemories.map((m) => (
               <article className="wb-memory-card" key={m.urn} data-testid="memory-card">

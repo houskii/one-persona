@@ -33,8 +33,8 @@ export class ApiError extends Error {
     this.details = details;
   }
 
-  static unauthorized(message = "authentication required"): ApiError {
-    return new ApiError(401, GATEWAY_ERROR_CODES.unauthorized, message);
+  static unauthorized(message = "authentication required", details?: Record<string, unknown>): ApiError {
+    return new ApiError(401, GATEWAY_ERROR_CODES.unauthorized, message, details);
   }
 
   static forbidden(message = "forbidden"): ApiError {

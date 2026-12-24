@@ -16,6 +16,7 @@
  */
 import { useEffect, useState } from "react";
 import type { AttachmentRef } from "../api/types";
+import { copy } from "../lib/copy";
 
 const IMAGE_KINDS = new Set(["image", "sticker"]);
 const SAFE_MEDIA_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -55,7 +56,15 @@ export function formatBytes(bytes: number | undefined | null): string {
 }
 
 function kindBadge(kind: string): string {
-  return kind.toUpperCase();
+  const labels: Record<string, string> = {
+    file: copy.mediaKindFile,
+    audio: copy.mediaKindAudio,
+    video: copy.mediaKindVideo,
+    image: copy.mediaKindImage,
+    sticker: copy.mediaKindSticker,
+    other: copy.mediaKindOther,
+  };
+  return labels[kind] ?? kind.toUpperCase();
 }
 
 function ImageThumb({ attachment, sourceId, onExpand }: { attachment: AttachmentRef; sourceId: string; onExpand: (a: AttachmentRef) => void }) {
@@ -64,7 +73,7 @@ function ImageThumb({ attachment, sourceId, onExpand }: { attachment: Attachment
   if (broken) {
     return (
       <span className="wb-attachment-image-fallback" data-testid="attachment-image-fallback">
-        🖼 {attachment.name ?? "image unavailable"}
+        🖼 {attachment.name ?? copy.mediaImageUnavailable}
       </span>
     );
   }
@@ -73,12 +82,12 @@ function ImageThumb({ attachment, sourceId, onExpand }: { attachment: Attachment
       type="button"
       className="wb-attachment-image"
       data-testid="attachment-image"
-      aria-label={attachment.name ?? "image attachment"}
+      aria-label={attachment.name ?? copy.mediaImageAttachment}
       onClick={() => onExpand(attachment)}
     >
       <img
         src={url}
-        alt={attachment.name ?? "image attachment"}
+        alt={attachment.name ?? copy.mediaImageAttachment}
         loading="lazy"
         onError={() => setBroken(true)}
         width={attachment.width ? Math.min(attachment.width, 240) : undefined}
@@ -131,13 +140,13 @@ export function MediaAttachments({ attachments, sourceId }: MediaAttachmentsProp
           className="wb-image-modal"
           role="dialog"
           aria-modal="true"
-          aria-label={expanded.name ?? "image preview"}
+          aria-label={expanded.name ?? copy.mediaImagePreview}
           data-testid="image-preview-modal"
           onClick={() => setExpanded(null)}
         >
           <div className="wb-image-modal-body" onClick={(e) => e.stopPropagation()}>
-            <img src={mediaUrl(expanded.urn!, sourceId)} alt={expanded.name ?? "image preview"} data-testid="image-preview-full" />
-            <button type="button" className="wb-image-modal-close" onClick={() => setExpanded(null)} aria-label="Close preview">
+            <img src={mediaUrl(expanded.urn!, sourceId)} alt={expanded.name ?? copy.mediaImagePreview} data-testid="image-preview-full" />
+            <button type="button" className="wb-image-modal-close" onClick={() => setExpanded(null)} aria-label={copy.mediaClosePreview}>
               ✕
             </button>
           </div>

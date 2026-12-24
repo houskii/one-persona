@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { api } from "../api/client";
-import { fullTime, relativeTime } from "../lib/copy";
+import { copy, fullTime, relativeTime } from "../lib/copy";
 import type {
   ApiKeyInfo,
   PluginInfo,
@@ -40,7 +40,7 @@ function policyLabel(source: SourceInfo): string {
   if (!p) return "—";
   const mode = p.default ?? "deny";
   const transport = p.transport ? ` · ${p.transport}` : "";
-  return `${mode}${transport}${source.write_enabled === false ? " · disabled" : ""}`;
+  return `${mode}${transport}${source.write_enabled === false ? ` · ${copy.ccPolicyDisabled}` : ""}`;
 }
 
 export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewProps) {
@@ -83,7 +83,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       setPlugins(p.items ?? []);
       setSources(s.items ?? []);
     } catch (err) {
-      setCoreError(err instanceof Error ? err.message : "Failed to load plugins");
+      setCoreError(err instanceof Error ? err.message : copy.ccLoadPluginsFailed);
     }
   }, []);
 
@@ -94,7 +94,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       setHistory(h.items ?? []);
       setJobError(null);
     } catch (err) {
-      setJobError(err instanceof Error ? err.message : "Failed to load scheduler");
+      setJobError(err instanceof Error ? err.message : copy.ccLoadSchedulerFailed);
     }
   }, []);
 
@@ -105,7 +105,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       setDeliveries(d.items ?? []);
       setWhError(null);
     } catch (err) {
-      setWhError(err instanceof Error ? err.message : "Failed to load webhooks");
+      setWhError(err instanceof Error ? err.message : copy.ccLoadWebhooksFailed);
     }
   }, []);
 
@@ -117,7 +117,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     } catch (err) {
       // The key list requires action:policy; surface quietly in the card.
       setKeys([]);
-      setAuthError(err instanceof Error ? err.message : "Failed to load API keys");
+      setAuthError(err instanceof Error ? err.message : copy.ccLoadKeysFailed);
     }
   }, []);
 
@@ -135,17 +135,17 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     try {
       const schedule =
         jobKind === "interval" ? { intervalMs: Math.max(1, Number(jobInterval) || 60) * 1000 } : { cron: jobCron.trim() };
-      if (jobKind === "cron" && !schedule.cron) throw new Error("Cron expression is required");
+      if (jobKind === "cron" && !schedule.cron) throw new Error(copy.ccCronRequired);
       await api.createJob({
         ...(jobName.trim() ? { name: jobName.trim() } : {}),
         schedule,
         action: jobAction,
       });
       setJobName("");
-      onToast("Scheduled job created.");
+      onToast(copy.ccJobCreated);
       await loadScheduler();
     } catch (err) {
-      setJobError(err instanceof Error ? err.message : "Failed to create job");
+      setJobError(err instanceof Error ? err.message : copy.ccJobCreateFailed);
     }
   };
 
@@ -155,7 +155,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       await api.updateJob(job.id, { enabled: !(job.enabled !== false) });
       await loadScheduler();
     } catch (err) {
-      setJobError(err instanceof Error ? err.message : "Failed to update job");
+      setJobError(err instanceof Error ? err.message : copy.ccJobToggleFailed);
     } finally {
       setBusyJobId(null);
     }
@@ -165,10 +165,10 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     setBusyJobId(job.id);
     try {
       await api.triggerJob(job.id);
-      onToast(`Triggered ${job.name ?? job.id}.`);
+      onToast(`${copy.ccJobTriggered} ${job.name ?? job.id}`);
       await loadScheduler();
     } catch (err) {
-      setJobError(err instanceof Error ? err.message : "Failed to trigger job");
+      setJobError(err instanceof Error ? err.message : copy.ccJobTriggerFailed);
     } finally {
       setBusyJobId(null);
     }
@@ -178,10 +178,10 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     setBusyJobId(job.id);
     try {
       await api.deleteJob(job.id);
-      onToast("Job deleted.");
+      onToast(copy.ccJobDeleted);
       await loadScheduler();
     } catch (err) {
-      setJobError(err instanceof Error ? err.message : "Failed to delete job");
+      setJobError(err instanceof Error ? err.message : copy.ccJobDeleteFailed);
     } finally {
       setBusyJobId(null);
     }
@@ -193,17 +193,17 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     setWhError(null);
     try {
       const url = whUrl.trim();
-      if (!url) throw new Error("Webhook URL is required");
+      if (!url) throw new Error(copy.ccWebhookUrlRequired);
       const eventTypes = whEvents
         .split(/[,\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
       await api.createWebhook({ url, ...(eventTypes.length ? { eventTypes } : {}) });
       setWhUrl("");
-      onToast("Webhook subscription added.");
+      onToast(copy.ccWebhookAdded);
       await loadWebhooks();
     } catch (err) {
-      setWhError(err instanceof Error ? err.message : "Failed to add webhook");
+      setWhError(err instanceof Error ? err.message : copy.ccWebhookAddFailed);
     }
   };
 
@@ -212,7 +212,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       await api.deleteWebhook(id);
       await loadWebhooks();
     } catch (err) {
-      setWhError(err instanceof Error ? err.message : "Failed to remove webhook");
+      setWhError(err instanceof Error ? err.message : copy.ccWebhookRemoveFailed);
     }
   };
 
@@ -224,7 +224,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       const res = await api.createPairingCode({ label: "web workbench mobile pairing" });
       setPairing({ pairing_code: res.pairing_code, expires_at_ms: res.expires_at_ms });
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Failed to create pairing code");
+      setAuthError(err instanceof Error ? err.message : copy.ccPairingFailed);
     } finally {
       setAuthLoading(false);
     }
@@ -234,14 +234,14 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     e.preventDefault();
     setAuthError(null);
     try {
-      if (!keyName.trim()) throw new Error("Key name is required");
-      if (keyScopes.length === 0) throw new Error("Select at least one scope");
+      if (!keyName.trim()) throw new Error(copy.ccKeyNameRequired);
+      if (keyScopes.length === 0) throw new Error(copy.ccScopeRequired);
       const res = await api.createApiKey({ name: keyName.trim(), scopes: keyScopes });
       setNewKey(res.key);
       setKeyName("");
       await loadKeys();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Failed to create API key");
+      setAuthError(err instanceof Error ? err.message : copy.ccKeyCreateFailed);
     }
   };
 
@@ -250,7 +250,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
       await api.revokeApiKey(id);
       await loadKeys();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Failed to revoke key");
+      setAuthError(err instanceof Error ? err.message : copy.ccKeyRevokeFailed);
     }
   };
 
@@ -262,8 +262,8 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
     <div className="wb-view-scroll" data-testid="control-center">
       <div className="wb-view-head">
         <div>
-          <h1>Plugins &amp; Schedules</h1>
-          <div className="sub">Sources, plugin health, scheduled jobs, webhooks, mobile pairing and scoped API keys.</div>
+          <h1>{copy.ccTitle}</h1>
+          <div className="sub">{copy.ccSubtitle}</div>
         </div>
         <div className="wb-graph-toolbar">
           <button
@@ -276,7 +276,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
               void loadKeys();
             }}
           >
-            <RefreshIcon size={13} /> Refresh all
+            <RefreshIcon size={13} /> {copy.ccRefreshAll}
           </button>
         </div>
       </div>
@@ -285,26 +285,26 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
         {/* ---------------- Plugins & sources ---------------- */}
         <section className="wb-control-card wide" aria-labelledby="cc-plugins">
           <h2 id="cc-plugins">
-            Plugins &amp; Sources <span className="wb-tag">{plugins.length} plugins · {sources.length} sources</span>
+            {copy.ccPluginsTitle} <span className="wb-tag">{plugins.length} {copy.ccPluginsCount} · {sources.length} {copy.ccSourcesCount}</span>
           </h2>
           {coreError ? <div className="wb-login-error" role="alert">{coreError}</div> : null}
           <div className="wb-table-wrap">
             <table className="wb-table" data-testid="plugins-table">
               <thead>
                 <tr>
-                  <th>Source</th>
-                  <th>Read driver</th>
-                  <th>Write driver</th>
-                  <th>Write policy</th>
-                  <th>Health</th>
-                  <th>Role</th>
+                  <th>{copy.ccColSource}</th>
+                  <th>{copy.ccColReadDriver}</th>
+                  <th>{copy.ccColWriteDriver}</th>
+                  <th>{copy.ccColWritePolicy}</th>
+                  <th>{copy.ccColHealth}</th>
+                  <th>{copy.ccColRole}</th>
                 </tr>
               </thead>
               <tbody>
                 {sources.length === 0 ? (
                   <tr>
                     <td colSpan={6} style={{ color: "var(--ink-3)" }}>
-                      No sources bound.
+                      {copy.ccNoSources}
                     </td>
                   </tr>
                 ) : (
@@ -348,10 +348,10 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
               <table className="wb-table" data-testid="plugin-health-table">
                 <thead>
                   <tr>
-                    <th>Plugin</th>
-                    <th>Role</th>
-                    <th>Running</th>
-                    <th>Health</th>
+                    <th>{copy.ccColPlugin}</th>
+                    <th>{copy.ccColRole}</th>
+                    <th>{copy.ccColRunning}</th>
+                    <th>{copy.ccColHealth}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -363,7 +363,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                       <td>
                         <span className="wb-tag">{p.manifest?.role ?? "—"}</span>
                       </td>
-                      <td>{p.running ? "yes" : "no"}</td>
+                      <td>{p.running ? copy.ccRunningYes : copy.ccRunningNo}</td>
                       <td>
                         <span className={`wb-tag ${healthTone(p.health?.status ?? p.state)}`}>
                           {p.health?.status ?? p.state ?? "unknown"}
@@ -380,34 +380,34 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
         {/* ---------------- Scheduler ---------------- */}
         <section className="wb-control-card wide" aria-labelledby="cc-scheduler">
           <h2 id="cc-scheduler">
-            Scheduler <span className="wb-tag">{jobs.length} jobs</span>
+            {copy.ccSchedulerTitle} <span className="wb-tag">{jobs.length} {copy.ccJobsCount}</span>
           </h2>
           {jobError ? <div className="wb-login-error" role="alert">{jobError}</div> : null}
           <form className="wb-form-row" onSubmit={createJob} data-testid="job-form">
             <label className="wb-field">
-              <span>Name</span>
-              <input className="wb-input" value={jobName} onChange={(e) => setJobName(e.target.value)} placeholder="Curator flush (5m)" />
+              <span>{copy.ccJobName}</span>
+              <input className="wb-input" value={jobName} onChange={(e) => setJobName(e.target.value)} placeholder={copy.ccJobNamePlaceholder} />
             </label>
             <label className="wb-field" style={{ flex: "0 1 110px" }}>
-              <span>Kind</span>
+              <span>{copy.ccJobKind}</span>
               <select className="wb-select" value={jobKind} onChange={(e) => setJobKind(e.target.value as "interval" | "cron")}>
-                <option value="interval">Interval</option>
-                <option value="cron">Cron</option>
+                <option value="interval">{copy.ccKindInterval}</option>
+                <option value="cron">{copy.ccKindCron}</option>
               </select>
             </label>
             {jobKind === "interval" ? (
               <label className="wb-field" style={{ flex: "0 1 130px" }}>
-                <span>Interval (seconds)</span>
+                <span>{copy.ccJobInterval}</span>
                 <input className="wb-input" type="number" min={1} value={jobInterval} onChange={(e) => setJobInterval(e.target.value)} />
               </label>
             ) : (
               <label className="wb-field" style={{ flex: "0 1 160px" }}>
-                <span>Cron</span>
+                <span>{copy.ccJobCron}</span>
                 <input className="wb-input" value={jobCron} onChange={(e) => setJobCron(e.target.value)} placeholder="*/5 * * * *" />
               </label>
             )}
             <label className="wb-field" style={{ flex: "0 1 170px" }}>
-              <span>Action</span>
+              <span>{copy.ccJobAction}</span>
               <select className="wb-select" value={jobAction} onChange={(e) => setJobAction(e.target.value)}>
                 <option value="curator_flush">curator_flush</option>
                 <option value="curator_analyze">curator_analyze</option>
@@ -416,18 +416,18 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
               </select>
             </label>
             <button type="submit" className="wb-btn primary" data-testid="job-create">
-              Add job
+              {copy.ccJobAdd}
             </button>
           </form>
           <div className="wb-table-wrap">
             <table className="wb-table" data-testid="jobs-table">
               <thead>
                 <tr>
-                  <th>Job</th>
-                  <th>Schedule</th>
-                  <th>Action</th>
-                  <th>Enabled</th>
-                  <th>Next / Last run</th>
+                  <th>{copy.ccColJob}</th>
+                  <th>{copy.ccColSchedule}</th>
+                  <th>{copy.ccColAction}</th>
+                  <th>{copy.ccColEnabled}</th>
+                  <th>{copy.ccColNextLastRun}</th>
                   <th />
                 </tr>
               </thead>
@@ -435,7 +435,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                 {jobs.length === 0 ? (
                   <tr>
                     <td colSpan={6} style={{ color: "var(--ink-3)" }}>
-                      No scheduled jobs.
+                      {copy.ccNoJobs}
                     </td>
                   </tr>
                 ) : (
@@ -451,14 +451,14 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                         {job.schedule?.cron ? (
                           <code>{job.schedule.cron}</code>
                         ) : (
-                          <span>{Math.round((job.schedule?.intervalMs ?? 0) / 1000)}s</span>
+                          <span>{Math.round((job.schedule?.intervalMs ?? 0) / 1000)} 秒</span>
                         )}
                       </td>
                       <td>
                         <span className="wb-tag signal">{job.action ?? "—"}</span>
                       </td>
                       <td>
-                        <span className={`wb-tag ${job.enabled !== false ? "ok" : "muted"}`}>{job.enabled !== false ? "on" : "off"}</span>
+                        <span className={`wb-tag ${job.enabled !== false ? "ok" : "muted"}`}>{job.enabled !== false ? copy.ccJobOn : copy.ccJobOff}</span>
                       </td>
                       <td>
                         {job.nextRunAtMs ? relativeTime(job.nextRunAtMs) : "—"}
@@ -467,13 +467,13 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                       <td>
                         <span className="wb-table-actions">
                           <button type="button" className="wb-btn sm" onClick={() => void toggleJob(job)} disabled={busyJobId === job.id}>
-                            {job.enabled !== false ? "Disable" : "Enable"}
+                            {job.enabled !== false ? copy.ccJobDisable : copy.ccJobEnable}
                           </button>
                           <button type="button" className="wb-btn sm" onClick={() => void triggerJob(job)} disabled={busyJobId === job.id}>
-                            Trigger
+                            {copy.ccJobTrigger}
                           </button>
                           <button type="button" className="wb-btn sm danger" onClick={() => void deleteJob(job)} disabled={busyJobId === job.id}>
-                            Delete
+                            {copy.ccJobDelete}
                           </button>
                         </span>
                       </td>
@@ -485,16 +485,16 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
           </div>
           <details className="wb-memory-item">
             <summary style={{ cursor: "pointer", fontWeight: 650, color: "var(--ink)" }}>
-              Run history ({history.length})
+              {copy.ccRunHistory}（{history.length}）
             </summary>
             <div className="wb-table-wrap" style={{ marginTop: 8 }}>
               <table className="wb-table" data-testid="history-table">
                 <thead>
                   <tr>
-                    <th>Job</th>
-                    <th>Status</th>
-                    <th>Started</th>
-                    <th>Finished</th>
+                    <th>{copy.ccColJob}</th>
+                    <th>{copy.ccColStatus}</th>
+                    <th>{copy.ccColStarted}</th>
+                    <th>{copy.ccColFinished}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -521,26 +521,26 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
         {/* ---------------- Webhooks ---------------- */}
         <section className="wb-control-card" aria-labelledby="cc-webhooks">
           <h2 id="cc-webhooks">
-            Webhooks <span className="wb-tag">{webhooks.length} subscriptions</span>
+            {copy.ccWebhooksTitle} <span className="wb-tag">{webhooks.length} {copy.ccWebhooksCount}</span>
           </h2>
           {whError ? <div className="wb-login-error" role="alert">{whError}</div> : null}
           <form className="wb-form-row" onSubmit={addWebhook} data-testid="webhook-form">
             <label className="wb-field" style={{ flex: "1 1 180px" }}>
-              <span>URL</span>
+              <span>{copy.ccWebhookUrl}</span>
               <input className="wb-input" value={whUrl} onChange={(e) => setWhUrl(e.target.value)} placeholder="https://example.com/hook" />
             </label>
             <label className="wb-field" style={{ flex: "1 1 140px" }}>
-              <span>Event types (comma separated)</span>
+              <span>{copy.ccWebhookEventTypes}</span>
               <input className="wb-input" value={whEvents} onChange={(e) => setWhEvents(e.target.value)} />
             </label>
             <button type="submit" className="wb-btn primary" data-testid="webhook-add">
-              Add
+              {copy.ccWebhookAdd}
             </button>
           </form>
           <div className="wb-inline-list" data-testid="webhook-list">
             {webhooks.length === 0 ? (
               <div className="wb-empty" style={{ padding: "8px 0" }}>
-                No webhook subscriptions.
+                {copy.ccNoWebhooks}
               </div>
             ) : (
               webhooks.map((w) => (
@@ -548,11 +548,11 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{w.url}</strong>
                     <span style={{ display: "block", fontSize: 11, color: "var(--ink-3)" }}>
-                      {(w.eventTypes ?? []).join(", ") || "all events"} · {w.enabled !== false ? "enabled" : "disabled"}
+                      {(w.eventTypes ?? []).join(", ") || copy.ccWebhookAllEvents} · {w.enabled !== false ? copy.ccWebhookEnabled : copy.ccWebhookDisabled}
                     </span>
                   </div>
                   <button type="button" className="wb-btn sm danger" onClick={() => void removeWebhook(w.id)} data-testid={`webhook-remove-${w.id}`}>
-                    Remove
+                    {copy.ccWebhookRemove}
                   </button>
                 </div>
               ))
@@ -560,16 +560,16 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
           </div>
           <details className="wb-memory-item">
             <summary style={{ cursor: "pointer", fontWeight: 650, color: "var(--ink)" }}>
-              Recent deliveries ({deliveries.length})
+              {copy.ccRecentDeliveries}（{deliveries.length}）
             </summary>
             <div className="wb-table-wrap" style={{ marginTop: 8 }}>
               <table className="wb-table" data-testid="deliveries-table">
                 <thead>
                   <tr>
-                    <th>Subscription</th>
-                    <th>Event</th>
-                    <th>Status</th>
-                    <th>Attempts</th>
+                    <th>{copy.ccColSubscription}</th>
+                    <th>{copy.ccColEvent}</th>
+                    <th>{copy.ccColStatus}</th>
+                    <th>{copy.ccColAttempts}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -595,16 +595,16 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
 
         {/* ---------------- Mobile pairing & API keys ---------------- */}
         <section className="wb-control-card" aria-labelledby="cc-auth">
-          <h2 id="cc-auth">Mobile Pairing &amp; API Keys</h2>
+          <h2 id="cc-auth">{copy.ccPairingTitle}</h2>
           {authError ? <div className="wb-login-error" role="alert">{authError}</div> : null}
 
           <div className="wb-card" style={{ padding: "11px 12px" }}>
-            <div className="wb-card-title">Mobile pairing</div>
+            <div className="wb-card-title">{copy.ccMobilePairing}</div>
             <div style={{ fontSize: 11.5, color: "var(--ink-3)", lineHeight: 1.5 }}>
-              Mint a one-time pairing code for the mobile app. The code expires quickly and is single-use.
+              {copy.ccMobilePairingDesc}
             </div>
             <button type="button" className="wb-btn primary" onClick={() => void mintPairing()} disabled={authLoading} data-testid="mint-pairing">
-              {authLoading ? "Minting…" : "Generate pairing code"}
+              {authLoading ? copy.ccMinting : copy.ccMintPairing}
             </button>
             {pairing ? (
               <>
@@ -612,21 +612,21 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                   {pairing.pairing_code}
                 </div>
                 <div style={{ fontSize: 11, color: "var(--ink-3)", textAlign: "center" }}>
-                  Expires {relativeTime(pairing.expires_at_ms).replace(" ago", " from now")}
+                  {relativeTime(pairing.expires_at_ms)} {copy.ccPairingExpires}
                 </div>
               </>
             ) : null}
           </div>
 
           <div className="wb-card" style={{ padding: "11px 12px" }}>
-            <div className="wb-card-title">Scoped API keys</div>
+            <div className="wb-card-title">{copy.ccScopedKeys}</div>
             <form className="wb-form-row" onSubmit={createKey} data-testid="key-form">
               <label className="wb-field" style={{ flex: "1 1 160px" }}>
-                <span>Name</span>
+                <span>{copy.ccKeyName}</span>
                 <input className="wb-input" value={keyName} onChange={(e) => setKeyName(e.target.value)} placeholder="headless-reader" />
               </label>
               <button type="submit" className="wb-btn primary" data-testid="create-key">
-                Create key
+                {copy.ccCreateKey}
               </button>
             </form>
             <div className="wb-scope-checks">
@@ -640,7 +640,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
             {newKey ? (
               <div>
                 <div style={{ fontSize: 11.5, color: "var(--warn)", fontWeight: 650, marginBottom: 4 }}>
-                  Copy this key now — it is shown only once.
+                  {copy.ccCopyKeyOnce}
                 </div>
                 <div className="wb-secret-once" data-testid="new-api-key">
                   {newKey}
@@ -652,7 +652,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                 <div key={k.id} className="wb-memory-item" style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <strong>
-                      {k.name} {k.revoked_at_ms ? <span className="wb-tag muted">revoked</span> : null}
+                      {k.name} {k.revoked_at_ms ? <span className="wb-tag muted">{copy.ccRevoked}</span> : null}
                     </strong>
                     <span style={{ display: "block", fontSize: 11, color: "var(--ink-3)" }}>
                       <code>{k.prefix ?? k.id}</code> · {k.scopes.join(", ")}
@@ -665,7 +665,7 @@ export function ControlCenterView({ onToast, refreshTick }: ControlCenterViewPro
                     disabled={!!k.revoked_at_ms}
                     data-testid={`revoke-key-${k.id}`}
                   >
-                    Revoke
+                    {copy.ccRevoke}
                   </button>
                 </div>
               ))}

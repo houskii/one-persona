@@ -872,6 +872,200 @@ describe("interaction-gateway auth (three client classes)", () => {
         await optedIn.close();
       }
     });
+
+    it("GET /auth/session advertises passwordless_loopback ONLY for loopback peers when explicitly enabled", async () => {
+      // Opted in: loopback 401 carries details.passwordless_loopback === true.
+      const optedIn = await startTestGateway({ passcode: null, allowPasswordlessLoopbackLogin: true });
+      try {
+        const probe = await apiFetch(optedIn.url, "/api/v1/auth/session");
+        expect(probe.status).toBe(401);
+        const err = (probe.body as { error: { code: string; details?: Record<string, unknown> } }).error;
+        expect(err.code).toBe("unauthorized");
+        expect(err.details).toEqual({ passwordless_loopback: true });
+
+        // Same-origin Origin on {} login succeeds and sets the HttpOnly cookie.
+        const login = await apiFetch(optedIn.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: `http://127.0.0.1:${optedIn.port}` },
+          body: {},
+        });
+        expect(login.status).toBe(200);
+        const data = (login.body as { data: { csrf_token: string; expires_at_ms: number; scopes: string[] } }).data;
+        expect(data.csrf_token).toMatch(/^opc_/);
+        expect(data.expires_at_ms).toBeGreaterThan(Date.now());
+        expect(data.scopes).toContain("context:read");
+        const setCookie = (login.headers.getSetCookie?.() ?? []).join(";");
+        expect(setCookie).toMatch(/op_session=/);
+        expect(setCookie).toMatch(/HttpOnly/i);
+        expect(setCookie).toMatch(/SameSite=Lax/i);
+
+        // Wrong Origin on {} login -> 403 even on loopback.
+        const evil = await apiFetch(optedIn.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: "https://evil.example" },
+          body: {},
+        });
+        expect(evil.status).toBe(403);
+        // Origin: null is not an allowed origin either.
+        const nullOrigin = await apiFetch(optedIn.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          headers: { Origin: "null" },
+          body: {},
+        });
+        expect(nullOrigin.status).toBe(403);
+      } finally {
+        await optedIn.close();
+      }
+    });
+
+    it("GET /auth/session NEVER advertises passwordless_loopback when the opt-in is off or web login is disabled", async () => {
+      // Default gateway (passcode configured): no advertisement.
+      const withPasscode = await startTestGateway();
+      try {
+        const probe = await apiFetch(withPasscode.url, "/api/v1/auth/session");
+        expect(probe.status).toBe(401);
+        const err = (probe.body as { error: { details?: Record<string, unknown> } }).error;
+        expect(err.details?.passwordless_loopback).not.toBe(true);
+        expect(err.details).toBeUndefined();
+      } finally {
+        await withPasscode.close();
+      }
+
+      // No passcode configured, no opt-in: still no advertisement, {} -> 401.
+      const noPasscode = await startTestGateway({ passcode: null });
+      try {
+        const probe = await apiFetch(noPasscode.url, "/api/v1/auth/session");
+        expect(probe.status).toBe(401);
+        const err = (probe.body as { error: { details?: Record<string, unknown> } }).error;
+        expect(err.details).toBeUndefined();
+        const login = await apiFetch(noPasscode.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+        expect(login.status).toBe(401);
+      } finally {
+        await noPasscode.close();
+      }
+
+      // Opted in BUT web login disabled: NEVER advertised, login -> 403.
+      const disabled = await startTestGateway({ passcode: null, allowPasswordlessLoopbackLogin: true, disableWebLogin: true });
+      try {
+        const probe = await apiFetch(disabled.url, "/api/v1/auth/session");
+        expect(probe.status).toBe(401);
+        const err = (probe.body as { error: { details?: Record<string, unknown> } }).error;
+        expect(err.details).toBeUndefined();
+        const login = await apiFetch(disabled.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+        expect(login.status).toBe(403);
+      } finally {
+        await disabled.close();
+      }
+    });
+
+    it("passwordless loopback login: empty {} works even when a passcode is also configured, but a WRONG passcode still 401s", async () => {
+      const both = await startTestGateway({ allowPasswordlessLoopbackLogin: true });
+      try {
+        // Passcode configured AND opt-in enabled: empty {} is accepted on loopback.
+        const probe = await apiFetch(both.url, "/api/v1/auth/session");
+        expect(probe.status).toBe(401);
+        expect((probe.body as { error: { details?: Record<string, unknown> } }).error.details).toEqual({
+          passwordless_loopback: true,
+        });
+        const empty = await apiFetch(both.url, "/api/v1/auth/web/login", { method: "POST", body: {} });
+        expect(empty.status).toBe(200);
+        expect((empty.body as { data: { csrf_token: string } }).data.csrf_token).toMatch(/^opc_/);
+
+        // A wrong explicit passcode is rejected (no fallback to passwordless).
+        const wrong = await apiFetch(both.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { passcode: "definitely-wrong" },
+        });
+        expect(wrong.status).toBe(401);
+        // A bogus pairing code is rejected too.
+        const bogus = await apiFetch(both.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { pairing_code: "ZZZZZ-ZZZZZ" },
+        });
+        expect(bogus.status).toBe(401);
+        // The correct passcode still works.
+        const right = await apiFetch(both.url, "/api/v1/auth/web/login", {
+          method: "POST",
+          body: { passcode: both.passcode },
+        });
+        expect(right.status).toBe(200);
+      } finally {
+        await both.close();
+      }
+    });
+
+    it("passwordless loopback login: a NON-loopback peer is never advertised and is rejected with 401", async () => {
+      // Build a request whose TCP peer is a LAN address (never loopback) and
+      // exercise the handler's peer gating directly against a real gateway.
+      const gw = await startTestGateway({ passcode: null, allowPasswordlessLoopbackLogin: true });
+      try {
+        const srv = gw.server as unknown as {
+          isLoopbackPeer(req: unknown): boolean;
+          handleWebLogin(ctx: unknown): Promise<void>;
+          handleSession(ctx: unknown, principal: null): void;
+        };
+        const fakeReq = (headers: Record<string, string> = {}) =>
+          ({ socket: { remoteAddress: "10.0.0.5" }, headers }) as unknown;
+
+        // handleSession: unauthenticated non-loopback peer -> 401 WITHOUT details.
+        let thrown: unknown = null;
+        try {
+          srv.handleSession(
+            { req: fakeReq({ host: new URL(gw.url).host, origin: gw.url }), res: {}, url: new URL(gw.url), method: "GET", params: {}, query: new URLSearchParams() } as never,
+            null,
+          );
+        } catch (e) {
+          thrown = e;
+        }
+        expect(thrown).toBeTruthy();
+        const details = (thrown as { details?: Record<string, unknown> }).details;
+        expect(details?.passwordless_loopback).not.toBe(true);
+
+        // handleWebLogin: non-loopback peer with empty {} -> 401 and no cookie.
+        const resLog: Array<{ status: number; body: unknown; headers: Record<string, string> }> = [];
+        const res = {
+          writeHead: (status: number, headers: Record<string, string>) => {
+            resLog.push({ status, body: null, headers });
+            return res;
+          },
+          end: (body?: string) => {
+            const last = resLog[resLog.length - 1]!;
+            last.body = body ? JSON.parse(body) : null;
+            return res;
+          },
+          setHeader: () => res,
+          getHeader: () => undefined,
+          headersSent: false,
+          writableEnded: false,
+        };
+        let loginErr: unknown = null;
+        try {
+          await srv.handleWebLogin({
+            req: {
+              socket: { remoteAddress: "10.0.0.5" },
+              headers: { host: new URL(gw.url).host, origin: gw.url },
+              on: (ev: string, cb: (c?: Buffer) => void) => {
+                if (ev === "data") cb(Buffer.from("{}"));
+                if (ev === "end") cb();
+              },
+            },
+            res,
+            url: new URL(`${gw.url}/api/v1/auth/web/login`),
+            method: "POST",
+            params: {},
+            query: new URLSearchParams(),
+          } as never);
+        } catch (e) {
+          loginErr = e;
+        }
+        expect(loginErr).toBeTruthy();
+        expect((loginErr as { status?: number }).status).toBe(401);
+        // Nothing was written: no session cookie leaked for a non-loopback peer.
+        expect(resLog.length).toBe(0);
+      } finally {
+        await gw.close();
+      }
+    });
   });
 
   // =========================================================================

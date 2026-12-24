@@ -10,7 +10,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
-import { fullTime } from "../lib/copy";
+import { copy, fullTime } from "../lib/copy";
 import type { ApprovalRecord } from "../api/types";
 import { ApproveIcon, CloseIcon, ShieldIcon } from "./Icons";
 
@@ -20,7 +20,11 @@ export interface ApprovalModalProps {
   onResolved?: (id: string, outcome: "approved" | "rejected") => void;
 }
 
-const RISK_LABEL: Record<string, string> = { low: "Low risk", medium: "Medium risk", high: "High risk" };
+const RISK_LABEL: Record<string, string> = {
+  low: copy.approvalRiskLow,
+  medium: copy.approvalRiskMedium,
+  high: copy.approvalRiskHigh,
+};
 
 export function riskBadgeClass(risk: string): string {
   if (risk === "high") return "wb-risk high";
@@ -34,7 +38,7 @@ export function needsAntiMisclickGuard(a: Pick<ApprovalRecord, "risk_level" | "t
 }
 
 function targetTitle(a: ApprovalRecord): string {
-  return a.preview?.target?.title ?? a.preview?.target?.conversation_urn ?? "Unknown target";
+  return a.preview?.target?.title ?? a.preview?.target?.conversation_urn ?? copy.approvalUnknownTarget;
 }
 
 function messageText(a: ApprovalRecord): string | undefined {
@@ -76,7 +80,7 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
       onResolved?.(live.id, "approved");
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Approval failed");
+      setError(err instanceof Error ? err.message : copy.approvalFailed);
     } finally {
       setBusy(null);
     }
@@ -90,14 +94,14 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
       onResolved?.(live.id, "rejected");
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Rejection failed");
+      setError(err instanceof Error ? err.message : copy.approvalRejectFailed);
     } finally {
       setBusy(null);
     }
   };
 
   const previewText = messageText(live);
-  const summary = live.preview?.summary ?? `${live.action} on ${targetTitle(live)}`;
+  const summary = live.preview?.summary ?? `${live.action} → ${targetTitle(live)}`;
 
   return (
     <div className="wb-modal-backdrop" role="presentation" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -110,9 +114,9 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
       >
         <div className="wb-modal-head">
           <h2 id="approval-modal-title">
-            <ShieldIcon /> Approval required
+            <ShieldIcon /> {copy.approvalRequired}
           </h2>
-          <button className="wb-icon-btn" type="button" onClick={onClose} aria-label="Close approval dialog">
+          <button className="wb-icon-btn" type="button" onClick={onClose} aria-label={copy.approvalCloseAria}>
             <CloseIcon />
           </button>
         </div>
@@ -127,9 +131,9 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
             <span className={riskBadgeClass(live.risk_level)} data-testid="approval-risk">
               {RISK_LABEL[live.risk_level] ?? live.risk_level}
             </span>
-            <span className="wb-tag">transport: {live.transport}</span>
-            <span className="wb-tag signal">state: {live.state}</span>
-            <span className="wb-tag muted">source: {live.source_id}</span>
+            <span className="wb-tag">{copy.approvalTransportLabel}：{live.transport}</span>
+            <span className="wb-tag signal">{copy.approvalStateLabel}：{live.state}</span>
+            <span className="wb-tag muted">{copy.approvalSourceLabel}：{live.source_id}</span>
           </div>
 
           <div className="wb-preview-block" data-testid="approval-summary">
@@ -138,19 +142,19 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
 
           <div className="wb-card" style={{ padding: "10px 12px" }}>
             <div className="wb-kv">
-              <span>Target</span>
+              <span>{copy.approvalTarget}</span>
               <b>{targetTitle(live)}</b>
             </div>
             <div className="wb-kv">
-              <span>Action</span>
+              <span>{copy.approvalAction}</span>
               <b>{live.action}</b>
             </div>
             <div className="wb-kv">
-              <span>Idempotency key</span>
+              <span>{copy.approvalIdempotencyKey}</span>
               <b>{live.idempotency_key}</b>
             </div>
             <div className="wb-kv">
-              <span>Requested by</span>
+              <span>{copy.approvalRequestedBy}</span>
               <b>{live.requested_by}</b>
             </div>
           </div>
@@ -158,7 +162,7 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
           {previewText ? (
             <div>
               <div className="wb-card-title" style={{ marginBottom: 4 }}>
-                Message preview
+                {copy.approvalMessagePreview}
               </div>
               <div className="wb-preview-block" data-testid="approval-message-preview">
                 {previewText}
@@ -183,10 +187,8 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
                 data-testid="approval-confirm-checkbox"
               />
               <span>
-                {live.transport === "gui"
-                  ? "I understand this action drives a GUI client and cannot be automatically undone."
-                  : "I understand this is a high-risk outbound action and want to execute it anyway."}{" "}
-                I have reviewed the target, content and warnings.
+                {live.transport === "gui" ? copy.approvalGuardGui : copy.approvalGuardHigh}{" "}
+                {copy.approvalGuardReviewed}
               </span>
             </label>
           ) : null}
@@ -194,7 +196,7 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
           {(live.history ?? []).length > 0 ? (
             <div>
               <div className="wb-card-title" style={{ marginBottom: 4 }}>
-                History
+                {copy.approvalHistory}
               </div>
               <ul className="wb-history-list">
                 {(live.history ?? []).map((ev, i) => (
@@ -211,10 +213,10 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
 
         <div className="wb-modal-foot">
           <button className="wb-btn" type="button" onClick={onClose} disabled={busy !== null}>
-            Cancel
+            {copy.approvalCancel}
           </button>
           <button className="wb-btn danger" type="button" onClick={() => void reject()} disabled={busy !== null}>
-            {busy === "reject" ? "Rejecting…" : "Reject"}
+            {busy === "reject" ? copy.approvalRejecting : copy.approvalReject}
           </button>
           <button
             className="wb-btn primary"
@@ -223,7 +225,7 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
             disabled={!canApprove}
             data-testid="approve-button"
           >
-            <ApproveIcon /> {busy === "approve" ? "Executing…" : "Approve & Execute"}
+            <ApproveIcon /> {busy === "approve" ? copy.approvalApproving : copy.approvalApprove}
           </button>
         </div>
       </div>

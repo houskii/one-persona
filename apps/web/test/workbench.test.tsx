@@ -226,11 +226,11 @@ describe("Read-only source lock", () => {
       );
       // Read-only banner is visible.
       const banner = await waitFor(() => screen.getByTestId("readonly-banner"));
-      expect(banner.textContent).toContain("Read-only source — outbound sending is disabled by L4 policy");
+      expect(banner.textContent).toContain("只读频道（当前源未开启写入）");
 
       const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
       expect(input.disabled).toBe(true);
-      expect(input.getAttribute("placeholder")).toContain("read-only");
+      expect(input.getAttribute("placeholder")).toContain("只读频道");
       const send = screen.getByTestId("send-button") as HTMLButtonElement;
       expect(send.disabled).toBe(true);
 
@@ -310,7 +310,7 @@ describe("Read-only source lock", () => {
         />,
       );
       await waitFor(() => screen.getByTestId("readonly-badge"));
-      expect(screen.getByTestId("readonly-badge").textContent).toContain("read-only");
+      expect(screen.getByTestId("readonly-badge").textContent).toContain("只读");
     } finally {
       restore();
       await gw.close();
@@ -410,7 +410,7 @@ describe("Writable source send flow", () => {
     try {
       render(<ApprovalModal approval={approval} onClose={() => undefined} />);
       const modal = screen.getByTestId("approval-modal");
-      expect(modal.textContent).toContain("Approval required");
+      expect(modal.textContent).toContain("发送审批确认");
       expect(within(modal).getByTestId("approval-summary").textContent).toContain("Send message to Danger group");
       expect(within(modal).getByTestId("approval-message-preview").textContent).toContain("Danger");
       expect(within(modal).getByTestId("approval-warnings").textContent).toContain("GUI transport");
@@ -568,13 +568,13 @@ describe("Unified 3-column layout + channel switching", () => {
       );
       const island = await waitFor(() => screen.getByTestId("dynamic-island"));
       expect(island).toBeTruthy();
-      expect(screen.getByTestId("stream-status").textContent).toBe("Connecting");
+      expect(screen.getByTestId("stream-status").textContent).toBe("连接中");
       // Click the island opens the health popover.
       await act(async () => {
         fireEvent.click(island);
       });
       expect(screen.getByTestId("health-popover")).toBeTruthy();
-      expect(screen.getByTestId("health-stream").textContent).toBe("Connecting");
+      expect(screen.getByTestId("health-stream").textContent).toBe("连接中");
     } finally {
       restore();
       await gw.close();
@@ -621,7 +621,7 @@ describe("Unified 3-column layout + channel switching", () => {
       });
       await waitFor(() => expect(screen.getByTestId("composer-error")).toBeTruthy());
       expect(openedApprovals).toHaveLength(0);
-      expect(screen.getByTestId("composer-error").textContent).toContain("Approvals tab");
+      expect(screen.getByTestId("composer-error").textContent).toContain("审批与自动化");
     } finally {
       setCsrfToken(null);
       restore();
@@ -719,7 +719,7 @@ describe("Unified 3-column layout + channel switching", () => {
           createStreamClient={() => null}
         />,
       );
-      const btn = await waitFor(() => screen.getByRole("button", { name: /sign out/i }));
+      const btn = await waitFor(() => screen.getByRole("button", { name: /退出登录/ }));
       fireEvent.click(btn);
       expect(csrfDuringSignOut).toBe("opc_logout_csrf");
     } finally {

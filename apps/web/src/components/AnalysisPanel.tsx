@@ -18,7 +18,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
-import { relativeTime } from "../lib/copy";
+import { copy, relativeTime } from "../lib/copy";
 import type {
   AnalysisRecord,
   BackfillJob,
@@ -108,7 +108,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
       setAnalyses(a.items ?? []);
       setCustoms(c.items ?? []);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to load analyses");
+      onToast(err instanceof Error ? err.message : copy.analysisLoadFailed);
     } finally {
       setLoading(false);
     }
@@ -180,7 +180,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
 
   const startBackfill = async () => {
     if (!conversationUrn) {
-      onToast("Select a conversation first.");
+      onToast(copy.analysisSelectConversation);
       return;
     }
     setStarting(true);
@@ -194,7 +194,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
         skip_analyzed: skipAnalyzed,
       });
       setJob(started);
-      onToast("Backfill started.");
+      onToast(copy.analysisBackfillStarted);
       // Poll until the job reaches a terminal state (SSE frames make this fast,
       // but the poll covers missed frames).
       const poll = setInterval(async () => {
@@ -213,7 +213,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
       // Safety: never leak the interval beyond 60s.
       setTimeout(() => clearInterval(poll), 60_000);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to start backfill");
+      onToast(err instanceof Error ? err.message : copy.analysisStartFailed);
     } finally {
       setStarting(false);
     }
@@ -224,20 +224,20 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
     try {
       const res = await api.cancelBackfill(job.id);
       if (res.job) setJob(res.job);
-      onToast("Backfill cancelled.");
+      onToast(copy.analysisBackfillCancelled);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to cancel backfill");
+      onToast(err instanceof Error ? err.message : copy.analysisCancelFailed);
     }
   };
 
   const runCustom = async () => {
     const trimmed = instruction.trim();
     if (!conversationUrn) {
-      onToast("Select a conversation first.");
+      onToast(copy.analysisSelectConversation);
       return;
     }
     if (!trimmed) {
-      onToast("Enter an analysis instruction.");
+      onToast(copy.analysisEnterInstruction);
       return;
     }
     setRunningCustom(true);
@@ -250,10 +250,10 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
         want_reply: wantReply,
       });
       setCustomResult(record);
-      onToast("Custom analysis complete.");
+      onToast(copy.analysisCustomDone);
       await loadSaved();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Custom analysis failed");
+      onToast(err instanceof Error ? err.message : copy.analysisCustomFailed);
     } finally {
       setRunningCustom(false);
     }
@@ -264,9 +264,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
     try {
       await api.deleteAnalysis(id);
       setAnalyses((prev) => prev.filter((a) => a.id !== id));
-      onToast("Analysis deleted.");
+      onToast(copy.analysisDeleted);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to delete analysis");
+      onToast(err instanceof Error ? err.message : copy.analysisDeleteFailed);
     } finally {
       setDeletingId(null);
     }
@@ -278,9 +278,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
       await api.deleteCustomAnalysis(id);
       setCustoms((prev) => prev.filter((c) => c.id !== id));
       if (customResult?.id === id) setCustomResult(null);
-      onToast("Custom analysis deleted.");
+      onToast(copy.analysisCustomDeleted);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to delete custom analysis");
+      onToast(err instanceof Error ? err.message : copy.analysisCustomDeleteFailed);
     } finally {
       setDeletingId(null);
     }
@@ -288,16 +288,16 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
 
   const copyDraft = async (text: string) => {
     const ok = await copyText(text);
-    onToast(ok ? "Reply draft copied." : "Copy failed — select the text to copy.");
+    onToast(ok ? copy.analysisCopied : copy.analysisCopyFailed);
   };
 
   const jobActive = isActive(job);
   const pct = job && job.total_batches > 0 ? Math.min(100, Math.round((job.completed_batches / job.total_batches) * 100)) : 0;
 
   return (
-    <section className="wb-analysis-panel" data-testid="analysis-panel" aria-label="Historical Backfill and Custom Analysis">
+    <section className="wb-analysis-panel" data-testid="analysis-panel" aria-label={copy.analysisTitle}>
       <div className="wb-side-head">
-        <h2>Historical Backfill &amp; Custom Analysis</h2>
+        <h2>{copy.analysisTitle}</h2>
         <button
           type="button"
           className="wb-btn sm ghost"
@@ -305,22 +305,22 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
           disabled={loading}
           data-testid="analysis-refresh"
         >
-          Refresh
+          {copy.analysisRefresh}
         </button>
       </div>
 
       <div className="wb-analysis-form" data-testid="backfill-form">
         <div className="wb-analysis-row">
           <label className="wb-analysis-field">
-            <span>Conversation</span>
+            <span>{copy.analysisConversation}</span>
             <select
               className="wb-select"
               value={conversationUrn}
               onChange={(e) => setConversationUrn(e.target.value)}
-              aria-label="Backfill conversation"
+              aria-label={copy.analysisConversationAria}
               data-testid="backfill-conversation"
             >
-              {conversations.length === 0 ? <option value="">No conversations</option> : null}
+              {conversations.length === 0 ? <option value="">{copy.analysisNoConversations}</option> : null}
               {conversations.map((c) => (
                 <option key={c.urn} value={c.urn}>
                   {c.title || c.native_id}
@@ -329,17 +329,17 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             </select>
           </label>
           <label className="wb-analysis-field">
-            <span>Time range</span>
+            <span>{copy.analysisTimeRange}</span>
             <select
               className="wb-select"
               value={range}
               onChange={(e) => setRange(e.target.value as RangeKey)}
-              aria-label="Backfill time range"
+              aria-label={copy.analysisTimeRangeAria}
               data-testid="backfill-range"
             >
-              <option value="24h">Last 24 hours</option>
-              <option value="7d">Last 7 days</option>
-              <option value="30d">Last 30 days</option>
+              <option value="24h">{copy.analysisLast24h}</option>
+              <option value="7d">{copy.analysisLast7d}</option>
+              <option value="30d">{copy.analysisLast30d}</option>
             </select>
           </label>
         </div>
@@ -350,7 +350,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             onChange={(e) => setSkipAnalyzed(e.target.checked)}
             data-testid="backfill-skip-analyzed"
           />
-          <span>Skip already analyzed</span>
+          <span>{copy.analysisSkipAnalyzed}</span>
         </label>
         <div className="wb-analysis-actions">
           <button
@@ -360,7 +360,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             disabled={starting || !conversationUrn || jobActive}
             data-testid="backfill-start"
           >
-            <BoltIcon size={13} /> {starting ? "Starting…" : "Start Backfill"}
+            <BoltIcon size={13} /> {starting ? copy.analysisStarting : copy.analysisStart}
           </button>
           {jobActive ? (
             <button
@@ -369,7 +369,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
               onClick={() => void cancelBackfill()}
               data-testid="backfill-cancel"
             >
-              Cancel
+              {copy.analysisCancel}
             </button>
           ) : null}
         </div>
@@ -381,14 +381,14 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
                 {job.status}
               </span>
               <span className="wb-analysis-count" data-testid="backfill-batches">
-                {job.completed_batches} / {job.total_batches} batches
+                {job.completed_batches} / {job.total_batches} {copy.analysisBatches}
               </span>
               <span className="wb-analysis-count" data-testid="backfill-messages">
-                {job.total_messages} messages
+                {job.total_messages} {copy.analysisMessages}
               </span>
               {job.skipped > 0 ? (
                 <span className="wb-analysis-count" data-testid="backfill-skipped">
-                  {job.skipped} skipped
+                  {job.skipped} {copy.analysisSkipped}
                 </span>
               ) : null}
             </div>
@@ -405,27 +405,27 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
       </div>
 
       <div className="wb-analysis-form" data-testid="custom-form">
-        <div className="wb-analysis-subhead">Custom Analysis</div>
+        <div className="wb-analysis-subhead">{copy.analysisCustomTitle}</div>
         <label className="wb-analysis-field">
-          <span>Instruction</span>
+          <span>{copy.analysisInstruction}</span>
           <textarea
             className="wb-textarea"
             rows={3}
-            placeholder="e.g. Summarize the open questions and draft a reply"
+            placeholder={copy.analysisInstructionPlaceholder}
             value={instruction}
             onChange={(e) => setInstruction(e.target.value)}
-            aria-label="Custom analysis instruction"
+            aria-label={copy.analysisInstructionAria}
             data-testid="custom-instruction"
           />
         </label>
         <div className="wb-analysis-row">
           <label className="wb-analysis-field">
-            <span>Message count</span>
+            <span>{copy.analysisMessageCount}</span>
             <select
               className="wb-select"
               value={count}
               onChange={(e) => setCount(Number(e.target.value))}
-              aria-label="Custom analysis message count"
+              aria-label={copy.analysisMessageCountAria}
               data-testid="custom-count"
             >
               {COUNT_OPTIONS.map((n) => (
@@ -442,7 +442,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
               onChange={(e) => setWantReply(e.target.checked)}
               data-testid="custom-want-reply"
             />
-            <span>Suggest reply draft</span>
+            <span>{copy.analysisSuggestReply}</span>
           </label>
         </div>
         <div className="wb-analysis-actions">
@@ -453,14 +453,14 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             disabled={runningCustom || !conversationUrn}
             data-testid="custom-run"
           >
-            {runningCustom ? "Analyzing…" : "Run Analysis"}
+            {runningCustom ? copy.analysisRunning : copy.analysisRun}
           </button>
         </div>
 
         {customResult ? (
           <article className="wb-analysis-card" data-testid="custom-result">
             <div className="wb-memory-head">
-              <span className="wb-tag signal">custom</span>
+              <span className="wb-tag signal">{copy.tagCustom}</span>
               <strong>{customResult.instruction}</strong>
             </div>
             <div className="wb-memory-text">
@@ -469,14 +469,14 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             {customResult.suggested_reply ? (
               <div className="wb-analysis-draft" data-testid="custom-draft">
                 <div className="wb-analysis-draft-head">
-                  <span className="wb-tag warn">draft · not sent</span>
+                  <span className="wb-tag warn">{copy.analysisDraftNotSent}</span>
                   <button
                     type="button"
                     className="wb-btn sm ghost"
                     onClick={() => void copyDraft(customResult.suggested_reply ?? "")}
                     data-testid="custom-draft-copy"
                   >
-                    <CopyIcon size={12} /> Copy
+                    <CopyIcon size={12} /> {copy.analysisCopy}
                   </button>
                 </div>
                 <div className="wb-memory-text" data-testid="custom-draft-text">
@@ -489,9 +489,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
       </div>
 
       <div className="wb-analysis-saved" data-testid="saved-analyses">
-        <div className="wb-analysis-subhead">Saved Analyses</div>
+        <div className="wb-analysis-subhead">{copy.analysisSavedTitle}</div>
         {!loading && analyses.length === 0 && customs.length === 0 ? (
-          <div className="wb-empty">No saved backfill or custom analyses yet.</div>
+          <div className="wb-empty">{copy.analysisEmptySaved}</div>
         ) : null}
         {analyses.map((a) => (
           <article key={a.id} className="wb-analysis-card" data-testid="analysis-card">
@@ -506,9 +506,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
                 onClick={() => void deleteAnalysis(a.id)}
                 disabled={deletingId === a.id}
                 data-testid="analysis-delete"
-                aria-label={`Delete analysis ${a.id}`}
+                aria-label={`${copy.analysisDeleteAria} ${a.id}`}
               >
-                <TrashIcon size={12} /> Delete
+                <TrashIcon size={12} /> {copy.analysisDelete}
               </button>
             </div>
             <div className="wb-memory-text">
@@ -516,7 +516,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             </div>
             <div className="wb-memory-meta">
               <span>{a.source_id}</span>
-              <span>{a.message_count} messages</span>
+              <span>{a.message_count} {copy.analysisMessages}</span>
               <span>{relativeTime(a.created_at_ms)}</span>
               {a.topics.slice(0, 4).map((t) => (
                 <span key={t}>#{t}</span>
@@ -527,7 +527,7 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
         {customs.map((c) => (
           <article key={c.id} className="wb-analysis-card" data-testid="custom-analysis-card">
             <div className="wb-memory-head">
-              <span className="wb-tag signal">custom</span>
+              <span className="wb-tag signal">{copy.tagCustom}</span>
               <strong>{c.instruction}</strong>
               <button
                 type="button"
@@ -535,9 +535,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
                 onClick={() => void deleteCustom(c.id)}
                 disabled={deletingId === c.id}
                 data-testid="custom-delete"
-                aria-label={`Delete custom analysis ${c.id}`}
+                aria-label={`${copy.analysisCustomDeleteAria} ${c.id}`}
               >
-                <TrashIcon size={12} /> Delete
+                <TrashIcon size={12} /> {copy.analysisDelete}
               </button>
             </div>
             <div className="wb-memory-text">
@@ -545,12 +545,12 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             </div>
             {c.suggested_reply ? (
               <div className="wb-analysis-draft">
-                <span className="wb-tag warn">draft · not sent</span>
+                <span className="wb-tag warn">{copy.analysisDraftNotSent}</span>
                 <div className="wb-memory-text" data-testid="custom-analysis-draft">{c.suggested_reply}</div>
               </div>
             ) : null}
             <div className="wb-memory-meta">
-              <span>{c.message_count} messages</span>
+              <span>{c.message_count} {copy.analysisMessages}</span>
               <span>{relativeTime(c.created_at_ms)}</span>
             </div>
           </article>

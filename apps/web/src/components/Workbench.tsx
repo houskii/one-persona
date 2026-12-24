@@ -14,7 +14,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api, ApiError } from "../api/client";
-import { dayLabel, fullTime, hhmm } from "../lib/copy";
+import { copy, dayLabel, fullTime, hhmm, sourceLabel } from "../lib/copy";
 import { initialOf } from "../lib/security";
 import type { ApprovalRecord, ContextItem, Conversation, Message } from "../api/types";
 import { LockIcon, PinIcon, SendIcon, SparkIcon } from "./Icons";
@@ -48,10 +48,6 @@ function avatarTone(seed: string): string {
   return AVATAR_TONES[h % AVATAR_TONES.length] ?? "";
 }
 
-function sourceLabel(sourceId: string): string {
-  return sourceId.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
 export function isConversationWritable(conv: Conversation | null | undefined): boolean {
   if (!conv) return false;
   return conv.capabilities?.can_write === true && conv.capabilities?.write_mode !== "none";
@@ -60,9 +56,9 @@ export function isConversationWritable(conv: Conversation | null | undefined): b
 export function writeModeLabel(conv: Conversation | null | undefined): string {
   if (!conv) return "—";
   const mode = conv.capabilities?.write_mode ?? "none";
-  if (mode === "none" || !conv.capabilities?.can_write) return "read-only";
-  if (mode === "confirm") return "confirm before send";
-  if (mode === "whitelist") return "whitelist";
+  if (mode === "none" || !conv.capabilities?.can_write) return copy.workbenchReadOnlyTag;
+  if (mode === "confirm") return copy.workbenchWritableConfirm;
+  if (mode === "whitelist") return copy.workbenchWritableWhitelist;
   return mode;
 }
 
@@ -126,7 +122,7 @@ export function Workbench(props: WorkbenchProps) {
       setConversations(page.items);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      setConvError(err instanceof Error ? err.message : "Failed to load conversations");
+      setConvError(err instanceof Error ? err.message : copy.workbenchLoadConversationsFailed);
     } finally {
       setConvLoading(false);
     }
@@ -183,7 +179,7 @@ export function Workbench(props: WorkbenchProps) {
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) return;
-        setMsgError(err instanceof Error ? err.message : "Failed to load messages");
+        setMsgError(err instanceof Error ? err.message : copy.workbenchLoadMessagesFailed);
       } finally {
         setMsgLoading(false);
       }
@@ -269,7 +265,7 @@ export function Workbench(props: WorkbenchProps) {
     if (!selectedConversation) return;
     // Hard client-side lock: never issue actions/request for a read-only source.
     if (!canWrite) {
-      setSendError("This source is read-only — outbound sending is disabled by L4 policy.");
+      setSendError(copy.workbenchReadOnlyError);
       return;
     }
     const text = draft.trim();
@@ -292,29 +288,27 @@ export function Workbench(props: WorkbenchProps) {
           try {
             const approval = await api.approval(result.approval_id);
             onApprovalRequired(approval);
-            onToast("Approval requested — review the confirmation dialog.");
+            onToast(copy.workbenchApprovalRequested);
           } catch {
             // Fail closed: NEVER synthesize a downgraded medium/http approval
             // record, which could bypass high-risk or GUI confirmation guards.
-            setSendError(
-              `Approval ${result.approval_id} was created, but its preview could not be loaded. Open the Approvals tab to review it safely.`,
-            );
-            onToast("Approval created — open the Approvals tab to review.");
+            setSendError(`${copy.workbenchApprovalCreatedMissing}（${result.approval_id}）`);
+            onToast(copy.workbenchApprovalCreated);
           }
         } else {
-          onToast("Approval requested — open the Approvals tab to review.");
+          onToast(copy.workbenchApprovalCreated);
         }
       } else if (result.outcome === "accepted") {
         setDraft("");
-        onToast("Message accepted by the source.");
+        onToast(copy.workbenchMessageAccepted);
         void loadMessages(selectedConversation.urn, selectedConversation.source_id, true);
       } else if (result.outcome === "denied") {
-        setSendError(result.error?.message ?? "Denied by L4 policy.");
+        setSendError(result.error?.message ?? copy.workbenchDeniedByPolicy);
       } else {
-        setSendError(result.error?.message ?? "The gateway rejected the request.");
+        setSendError(result.error?.message ?? copy.workbenchGatewayRejected);
       }
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : "Failed to request the action");
+      setSendError(err instanceof Error ? err.message : copy.workbenchActionFailed);
     } finally {
       setSending(false);
     }
@@ -328,8 +322,8 @@ export function Workbench(props: WorkbenchProps) {
     setAskReply(null);
     try {
       const ctx = selectedConversation
-        ? `Conversation: ${selectedConversation.title} (${selectedConversation.urn})`
-        : "General workbench question";
+        ? `${copy.workbenchAskContextPrefix}：${selectedConversation.title}（${selectedConversation.urn}）`
+        : copy.askContextGeneral;
       const res = await api.runAgent({
         agent,
         prompt: `${ctx}\n\n${prompt}`,
@@ -337,7 +331,7 @@ export function Workbench(props: WorkbenchProps) {
       const out = res.output ?? res.text;
       setAskReply(typeof out === "string" ? out : JSON.stringify(out ?? res));
     } catch (err) {
-      setAskError(err instanceof Error ? err.message : "Agent request failed");
+      setAskError(err instanceof Error ? err.message : copy.workbenchAgentFailed);
     } finally {
       setAskBusy(false);
     }
@@ -367,25 +361,25 @@ export function Workbench(props: WorkbenchProps) {
       {/* ---------------- Left island: conversation roster ---------------- */}
       <aside
         className={`wb-side-shell left${leftCollapsed ? " collapsed" : ""}`}
-        aria-label="Conversation roster"
+        aria-label={copy.channelRosterAria}
         data-testid="roster-island"
       >
         <div className="wb-side-inner">
           <div className="wb-island">
             <div className="wb-roster-head">
               <div className="wb-roster-title-row">
-                <h1>Messages</h1>
+                <h1>{copy.workbenchMessagesTitle}</h1>
                 <button
                   type="button"
                   className="wb-icon-btn"
                   onClick={onToggleLeft}
-                  title="Collapse roster"
-                  aria-label="Collapse roster"
+                  title={copy.channelCollapseRoster}
+                  aria-label={copy.channelCollapseRoster}
                 >
                   ‹
                 </button>
               </div>
-              <div className="wb-scope" role="group" aria-label="Conversation kind filter">
+              <div className="wb-scope" role="group" aria-label={copy.channelKindFilterAria}>
                 {(["all", "dm", "group"] as KindFilter[]).map((k) => (
                   <button
                     key={k}
@@ -394,7 +388,7 @@ export function Workbench(props: WorkbenchProps) {
                     onClick={() => setKindFilter(k)}
                     data-testid={`kind-filter-${k}`}
                   >
-                    {k === "all" ? "All" : k === "dm" ? "DM" : "Group"}
+                    {k === "all" ? copy.channelAll : k === "dm" ? copy.channelDm : copy.channelGroup}
                     <span className="count">{k === "all" ? conversations.length : ""}</span>
                   </button>
                 ))}
@@ -402,20 +396,20 @@ export function Workbench(props: WorkbenchProps) {
               <div className="wb-searchbox">
                 <input
                   type="search"
-                  placeholder={`Search conversations${channel !== "all" ? ` in ${sourceLabel(channel)}` : ""}…`}
+                  placeholder={channel !== "all" ? `${copy.workbenchSearchPlaceholder.replace("…", "")}（${sourceLabel(channel)}）…` : copy.workbenchSearchPlaceholder}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  aria-label="Search conversations"
+                  aria-label={copy.workbenchSearchAria}
                   data-testid="conversation-search"
                 />
               </div>
             </div>
 
-            <div className="wb-chat-list" role="listbox" aria-label="Conversations">
+            <div className="wb-chat-list" role="listbox" aria-label={copy.channelRosterAria}>
               {convError ? <div className="wb-empty">{convError}</div> : null}
               {!convError && !convLoading && conversations.length === 0 ? (
                 <div className="wb-empty">
-                  No conversations{channel !== "all" ? ` in ${sourceLabel(channel)}` : ""}.
+                  {channel !== "all" ? `${sourceLabel(channel)} ${copy.workbenchNoConversations}` : copy.workbenchNoConversations}
                 </div>
               ) : null}
               {conversations.map((conv) => {
@@ -440,7 +434,7 @@ export function Workbench(props: WorkbenchProps) {
                       <span className="wb-chat-top">
                         <span className="wb-chat-title">{conv.title}</span>
                         {conv.pinned ? (
-                          <span className="wb-tag pinned" title="Pinned">
+                          <span className="wb-tag pinned" title={copy.workbenchPinned}>
                             <PinIcon size={10} />
                           </span>
                         ) : null}
@@ -457,8 +451,8 @@ export function Workbench(props: WorkbenchProps) {
                       <span className="wb-chat-sub" style={{ marginTop: 4 }}>
                         <span className="wb-tag">{sourceLabel(conv.source_id)}</span>
                         {!writable ? (
-                          <span className="wb-tag warn" title="Read-only source" data-testid="readonly-badge">
-                            <LockIcon size={10} /> read-only
+                          <span className="wb-tag warn" title={copy.readOnlyBanner} data-testid="readonly-badge">
+                            <LockIcon size={10} /> {copy.workbenchReadOnlyTag}
                           </span>
                         ) : null}
                       </span>
@@ -469,17 +463,17 @@ export function Workbench(props: WorkbenchProps) {
             </div>
             <div className="wb-roster-foot">
               <span>
-                {conversations.length} conversation{conversations.length === 1 ? "" : "s"}
+                {conversations.length} {copy.workbenchRosterFoot}
                 {channel !== "all" ? ` · ${sourceLabel(channel)}` : ""}
               </span>
-              {convLoading ? <span>Syncing…</span> : null}
+              {convLoading ? <span>{copy.workbenchSyncing}</span> : null}
             </div>
           </div>
         </div>
       </aside>
 
       {/* ---------------- Center island: thread + composer ---------------- */}
-      <section className="wb-island wb-thread" aria-label="Message timeline" data-testid="thread-island">
+      <section className="wb-island wb-thread" aria-label={copy.workbenchMessagesTitle} data-testid="thread-island">
         {selectedConversation ? (
           <>
             <header className="wb-thread-head">
@@ -502,18 +496,18 @@ export function Workbench(props: WorkbenchProps) {
                   className={`wb-btn sm${chatOpen ? " primary" : ""}`}
                   onClick={() => setChatOpen((v) => !v)}
                   aria-expanded={chatOpen}
-                  title="Open Agent Chat"
+                  title={copy.workbenchAgentChatOpenTitle}
                   data-testid="agent-chat-toggle"
                 >
-                  Agent Chat
+                  {copy.workbenchAgentChat}
                 </button>
                 {onToggleRight ? (
                   <button
                     type="button"
                     className="wb-icon-btn"
                     onClick={onToggleRight}
-                    title="Toggle context sidebar"
-                    aria-label="Toggle context sidebar"
+                    title={copy.workbenchToggleSidebar}
+                    aria-label={copy.workbenchToggleSidebar}
                   >
                     ›
                   </button>
@@ -539,13 +533,13 @@ export function Workbench(props: WorkbenchProps) {
                       }
                       data-testid="load-older"
                     >
-                      {msgLoading ? "Loading…" : "Load older"}
+                      {msgLoading ? copy.workbenchLoading : copy.workbenchLoadOlder}
                     </button>
                   </div>
                 ) : null}
                 {msgError ? <div className="wb-empty">{msgError}</div> : null}
                 {!msgError && !msgLoading && messages.length === 0 ? (
-                  <div className="wb-empty">No messages in this conversation yet.</div>
+                  <div className="wb-empty">{copy.workbenchNoMessages}</div>
                 ) : null}
                 {renderedMessages.map((item, idx) => {
                   if (item.type === "divider") {
@@ -574,7 +568,7 @@ export function Workbench(props: WorkbenchProps) {
                       ) : null}
                       <div className="wb-msg-body">
                         <div className="wb-msg-meta">
-                          {!m.is_mine ? <span className="who">{m.sender.name || "Unknown"}</span> : null}
+                          {!m.is_mine ? <span className="who">{m.sender.name || copy.workbenchUnknownSender}</span> : null}
                           <span className="num">{hhmm(m.timestamp_ms)}</span>
                           {m.content_type !== "text" ? (
                             <span className="wb-tag" data-testid="content-type-badge">
@@ -630,7 +624,7 @@ export function Workbench(props: WorkbenchProps) {
             <div className="wb-composer">
               {!canWrite ? (
                 <div className="wb-readonly-banner" role="status" data-testid="readonly-banner">
-                  Read-only source — outbound sending is disabled by L4 policy
+                  {copy.readOnlyBanner}
                 </div>
               ) : null}
               {sendError ? (
@@ -644,11 +638,11 @@ export function Workbench(props: WorkbenchProps) {
                   onChange={(e) => setDraft(e.target.value)}
                   placeholder={
                     canWrite
-                      ? "Write a message. Sending creates an approval proposal first…"
-                      : "This source is read-only. Outbound sending is disabled by L4 policy."
+                      ? copy.workbenchComposerPlaceholderWritable
+                      : copy.workbenchComposerPlaceholderReadOnly
                   }
                   disabled={!canWrite || sending}
-                  aria-label="Message draft"
+                  aria-label={copy.workbenchComposerAria}
                   data-testid="composer-input"
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -660,8 +654,8 @@ export function Workbench(props: WorkbenchProps) {
                 <div className="wb-composer-foot">
                   <span data-testid="composer-hint">
                     {canWrite
-                      ? "⌘↵ send · creates an L4 approval proposal"
-                      : "Locked — write_mode: none"}
+                      ? copy.workbenchComposerHintWritable
+                      : copy.workbenchComposerHintReadOnly}
                   </span>
                   <button
                     type="button"
@@ -670,7 +664,7 @@ export function Workbench(props: WorkbenchProps) {
                     onClick={() => void submit()}
                     data-testid="send-button"
                   >
-                    <SendIcon size={13} /> {sending ? "Proposing…" : "Send"}
+                    <SendIcon size={13} /> {sending ? copy.workbenchProposing : copy.workbenchSubmit}
                   </button>
                 </div>
               </div>
@@ -678,8 +672,8 @@ export function Workbench(props: WorkbenchProps) {
           </>
         ) : (
           <div className="wb-empty" style={{ margin: "auto", padding: 40 }}>
-            Select a conversation to open the unified timeline.
-            {convLoading ? <div style={{ marginTop: 8 }}>Loading…</div> : null}
+            {copy.workbenchSelectConversation}
+            {convLoading ? <div style={{ marginTop: 8 }}>{copy.workbenchLoading}</div> : null}
           </div>
         )}
       </section>
@@ -687,20 +681,20 @@ export function Workbench(props: WorkbenchProps) {
       {/* ---------------- Right island: context & intelligence ---------------- */}
       <aside
         className={`wb-side-shell right${rightCollapsed ? " collapsed" : ""}`}
-        aria-label="Conversation context"
+        aria-label={copy.workbenchContextTitle}
         data-testid="context-island"
       >
         <div className="wb-side-inner">
           <div className="wb-island wb-context">
             <div className="wb-context-head">
-              <h3>Context &amp; Intelligence</h3>
+              <h3>{copy.workbenchContextTitle}</h3>
               {onToggleRight ? (
                 <button
                   type="button"
                   className="wb-icon-btn"
                   onClick={onToggleRight}
-                  title="Collapse context sidebar"
-                  aria-label="Collapse context sidebar"
+                  title={copy.workbenchCollapseSidebar}
+                  aria-label={copy.workbenchCollapseSidebar}
                 >
                   ›
                 </button>
@@ -709,23 +703,23 @@ export function Workbench(props: WorkbenchProps) {
 
             {selectedConversation ? (
               <div className="wb-card">
-                <div className="wb-card-title">Conversation metadata</div>
+                <div className="wb-card-title">{copy.workbenchContextMeta}</div>
                 <div className="wb-kv">
                   <span>URN</span>
                   <b title={selectedConversation.urn}>{selectedConversation.urn}</b>
                 </div>
                 <div className="wb-kv">
-                  <span>Source</span>
+                  <span>{copy.workbenchContextSource}</span>
                   <b>{selectedConversation.source_id}</b>
                 </div>
                 <div className="wb-kv">
-                  <span>Write mode</span>
+                  <span>{copy.workbenchContextWriteMode}</span>
                   <b data-testid="context-write-mode">{writeModeLabel(selectedConversation)}</b>
                 </div>
                 <div className="wb-kv">
-                  <span>Capabilities</span>
+                  <span>{copy.workbenchContextCapabilities}</span>
                   <b>
-                    read {String(selectedConversation.capabilities?.can_read)} · write{" "}
+                    {copy.workbenchContextCapabilitiesRead} {String(selectedConversation.capabilities?.can_read)} · {copy.workbenchContextCapabilitiesWrite}{" "}
                     {String(selectedConversation.capabilities?.can_write)}
                   </b>
                 </div>
@@ -733,10 +727,10 @@ export function Workbench(props: WorkbenchProps) {
             ) : null}
 
             <div className="wb-card">
-              <div className="wb-card-title">Related memories</div>
+              <div className="wb-card-title">{copy.workbenchContextRelatedMemories}</div>
               {relatedMemories.length === 0 ? (
                 <div className="wb-empty" style={{ padding: "8px 0" }}>
-                  No memories yet.
+                  {copy.workbenchContextNoMemories}
                 </div>
               ) : (
                 relatedMemories.map((m) => (
@@ -750,7 +744,7 @@ export function Workbench(props: WorkbenchProps) {
 
             {topicChips.length > 0 ? (
               <div className="wb-card">
-                <div className="wb-card-title">Topics</div>
+                <div className="wb-card-title">{copy.workbenchContextTopics}</div>
                 <div className="wb-topic-chips">
                   {topicChips.map((t) => (
                     <button
@@ -758,7 +752,7 @@ export function Workbench(props: WorkbenchProps) {
                       type="button"
                       className="wb-topic-chip"
                       onClick={() => {
-                        setAskPrompt(`Tell me about the topic "${t}" in this conversation.`);
+                        setAskPrompt(`请介绍本会话中的话题「${t}」。`);
                         setAskOpen(true);
                       }}
                     >
@@ -771,7 +765,7 @@ export function Workbench(props: WorkbenchProps) {
 
             <div className="wb-card">
               <div className="wb-card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <SparkIcon /> Ask Agent
+                <SparkIcon /> {copy.workbenchContextAskAgent}
                 <button
                   type="button"
                   className="wb-btn sm ghost"
@@ -780,14 +774,14 @@ export function Workbench(props: WorkbenchProps) {
                   aria-expanded={askOpen}
                   data-testid="ask-agent-toggle"
                 >
-                  {askOpen ? "Hide" : "Open"}
+                  {askOpen ? copy.workbenchContextAskHide : copy.workbenchContextAskOpen}
                 </button>
               </div>
               {askOpen ? (
                 <>
                   <div className="wb-form-row">
                     <label className="wb-field" style={{ flex: "1 1 100px" }}>
-                      <span>Agent</span>
+                      <span>{copy.workbenchContextAgent}</span>
                       <select className="wb-select" value={agent} onChange={(e) => setAgent(e.target.value)}>
                         <option value="llm-api">llm-api</option>
                         <option value="codex">codex</option>
@@ -801,8 +795,8 @@ export function Workbench(props: WorkbenchProps) {
                     className="wb-textarea"
                     value={askPrompt}
                     onChange={(e) => setAskPrompt(e.target.value)}
-                    placeholder="Ask the agent about this conversation…"
-                    aria-label="Ask agent prompt"
+                    placeholder={copy.workbenchContextAskPlaceholder}
+                    aria-label={copy.workbenchContextAskPlaceholder}
                     data-testid="ask-agent-input"
                   />
                   <button
@@ -812,7 +806,7 @@ export function Workbench(props: WorkbenchProps) {
                     disabled={askBusy || askPrompt.trim().length === 0}
                     data-testid="ask-agent-submit"
                   >
-                    {askBusy ? "Running…" : "Run Agent"}
+                    {askBusy ? copy.workbenchContextAskRunning : copy.workbenchContextAskRun}
                   </button>
                   {askError ? (
                     <div className="wb-agent-error" role="alert">
@@ -830,7 +824,7 @@ export function Workbench(props: WorkbenchProps) {
 
             {sources.length > 0 && channel === "all" ? (
               <div className="wb-card">
-                <div className="wb-card-title">Sources in scope</div>
+                <div className="wb-card-title">{copy.workbenchContextSourcesInScope}</div>
                 <div className="wb-topic-chips">
                   {sources.map((s) => (
                     <span key={s} className="wb-tag">

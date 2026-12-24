@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import { StreamClient, type StreamStatus } from "../api/stream";
-import { copy } from "../lib/copy";
+import { copy, sourceLabel, sourceSubLabel } from "../lib/copy";
 import { initialOf } from "../lib/security";
 import type { ApprovalRecord, HealthResponse, SessionInfo, SourceInfo } from "../api/types";
 import { ApprovalsView } from "./ApprovalsView";
@@ -59,10 +59,6 @@ function preferredTheme(): "light" | "dark" {
     /* ignore */
   }
   return "light";
-}
-
-function sourceLabel(sourceId: string): string {
-  return sourceId.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 function sourceTone(sourceId: string): string {
@@ -199,7 +195,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
       },
       onUnauthorized: () => {
         // Session expired mid-stream: the next API call will 401; surface a toast.
-        showToast("Session expired — sign in again to resume live updates.");
+        showToast(copy.sessionExpiredToast);
       },
       onFrame: (frame) => {
         const topic = frame.topic;
@@ -207,7 +203,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
         if (topic === "approval" || payload.event_type === "approval.requested" || payload.event_type === "approval.approved" || payload.event_type === "approval.rejected") {
           void loadApprovals();
           bumpRefresh();
-          if (payload.event_type === "approval.requested") showToast("New approval requested.");
+          if (payload.event_type === "approval.requested") showToast(copy.newApprovalToast);
         } else if (topic === "context") {
           // A new message/conversation event: refresh conversations + messages.
           bumpRefresh();
@@ -280,13 +276,13 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
   const channelOptions = useMemo(() => {
     const ids = new Set<string>(sources.map((s) => s.source_id));
     const all: Array<{ id: string; label: string; sub: string }> = [
-      { id: "all", label: copy.allChannels, sub: `${ids.size} source${ids.size === 1 ? "" : "s"} unified` },
+      { id: "all", label: copy.allChannels, sub: `已聚合 ${ids.size} 个数据源` },
     ];
     for (const id of [...ids].sort()) {
       all.push({
         id,
         label: sourceLabel(id),
-        sub: id === "wechat" ? "WeChat · read-only by default" : `${sourceLabel(id)} channel`,
+        sub: sourceSubLabel(id),
       });
     }
     return all;
@@ -296,36 +292,36 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
 
   const commands: CommandItem[] = useMemo(() => {
     const base: CommandItem[] = [
-      { id: "space-messages", label: "Go to Messages", hint: "space", run: () => setTab("messages") },
-      { id: "space-graph", label: "Go to Intelligence & Graph", hint: "space", run: () => setTab("graph") },
-      { id: "space-approvals", label: "Go to Approvals & Autopilot", hint: "space", run: () => setTab("approvals") },
-      { id: "space-control", label: "Go to Plugins & Schedules", hint: "space", run: () => setTab("control") },
+      { id: "space-messages", label: copy.cmdGoMessages, hint: copy.cmdHintSpace, run: () => setTab("messages") },
+      { id: "space-graph", label: copy.cmdGoGraph, hint: copy.cmdHintSpace, run: () => setTab("graph") },
+      { id: "space-approvals", label: copy.cmdGoApprovals, hint: copy.cmdHintSpace, run: () => setTab("approvals") },
+      { id: "space-control", label: copy.cmdGoControl, hint: copy.cmdHintSpace, run: () => setTab("control") },
       {
         id: "theme-toggle",
-        label: theme === "light" ? "Switch to Dark Liquid Glass" : "Switch to Light Liquid Glass",
-        hint: "theme",
+        label: theme === "light" ? copy.cmdThemeDark : copy.cmdThemeLight,
+        hint: copy.cmdHintTheme,
         run: () => setTheme((t) => (t === "light" ? "dark" : "light")),
       },
       {
         id: "curator-flush",
-        label: "Flush Curator Now",
-        hint: "action",
+        label: copy.cmdCuratorFlush,
+        hint: copy.cmdHintAction,
         run: () => {
           void api
             .curatorFlush()
             .then(() => {
-              showToast("Curator flush requested.");
+              showToast(copy.cmdCuratorFlushToast);
               bumpRefresh();
             })
-            .catch((e) => showToast(e instanceof Error ? e.message : "Curator flush failed"));
+            .catch((e) => showToast(e instanceof Error ? e.message : copy.cmdCuratorFlushFailed));
         },
       },
     ];
     for (const opt of channelOptions) {
       base.push({
         id: `channel-${opt.id}`,
-        label: `Channel: ${opt.label}`,
-        hint: "filter",
+        label: `${copy.cmdChannelPrefix}：${opt.label}`,
+        hint: copy.cmdHintFilter,
         run: () => {
           setChannel(opt.id);
           setSelectedUrn(null);
@@ -367,7 +363,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                 aria-expanded={channelMenuOpen}
                 onClick={() => setChannelMenuOpen((v) => !v)}
                 data-testid="channel-switcher"
-                title="Switch IM channel"
+                title={copy.channelSwitchTitle}
               >
                 <span className="wb-brand-mark" aria-hidden="true">
                   P
@@ -381,8 +377,8 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                 </span>
               </button>
               {channelMenuOpen ? (
-                <div className="wb-channel-popover" role="menu" aria-label="IM channels" data-testid="channel-menu">
-                  <div className="wb-popover-title">IM Channels</div>
+                <div className="wb-channel-popover" role="menu" aria-label={copy.channelMenuTitle} data-testid="channel-menu">
+                  <div className="wb-popover-title">{copy.channelMenuTitle}</div>
                   {channelOptions.map((opt) => (
                     <button
                       key={opt.id}
@@ -404,13 +400,13 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                         <span className="wb-ch-title">{opt.label}</span>
                         <span className="wb-ch-sub">{opt.sub}</span>
                       </span>
-                      {channel === opt.id ? <span className="wb-tag signal">active</span> : null}
+                      {channel === opt.id ? <span className="wb-tag signal">当前</span> : null}
                     </button>
                   ))}
                 </div>
               ) : null}
             </div>
-            <div className="wb-tabs" role="tablist" aria-label="Spaces">
+            <div className="wb-tabs" role="tablist" aria-label={copy.spacesAria}>
               {tabs.map((t) => (
                 <button
                   key={t.id}
@@ -437,19 +433,19 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                 onClick={() => setHealthOpen((v) => !v)}
                 aria-haspopup="dialog"
                 aria-expanded={healthOpen}
-                title="System health"
+                title={copy.systemHealthTitle}
                 data-testid="dynamic-island"
               >
                 <span className={`wb-demo ${isConnected ? "connected" : streamStatus === "reconnecting" ? "reconnecting" : ""}`} data-testid="stream-status">
                   {statusLabel}
                 </span>
                 <span className="wb-island-sep" />
-                <span className="wb-island-stat" title="Active sources">
-                  sources <b>{sourceCount}</b>
+                <span className="wb-island-stat" title={copy.islandSources}>
+                  {copy.islandSources} <b>{sourceCount}</b>
                 </span>
                 <span className="wb-island-sep" />
-                <span className="wb-island-stat" title="Plugin health">
-                  plugins <b>{okPluginCount}/{pluginDots.length}</b>
+                <span className="wb-island-stat" title={copy.islandPlugins}>
+                  {copy.islandPlugins} <b>{okPluginCount}/{pluginDots.length}</b>
                   <span className="wb-island-dots" aria-hidden="true">
                     {pluginDots.slice(0, 6).map((d) => (
                       <span key={d.id} className={`wb-island-dot ${healthDotClass(d.status)}`} title={`${d.id}: ${d.status}`} />
@@ -460,36 +456,36 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                   <>
                     <span className="wb-island-sep" />
                     <span className="wb-island-pending" data-testid="pending-approval-badge">
-                      {pendingApprovals.length} pending
+                      {pendingApprovals.length} {copy.islandPendingApprovals}
                     </span>
                   </>
                 ) : null}
               </button>
 
               {healthOpen ? (
-                <div className="wb-health-popover" role="dialog" aria-label="System health" data-testid="health-popover">
-                  <h3>System health</h3>
+                <div className="wb-health-popover" role="dialog" aria-label={copy.systemHealthAria} data-testid="health-popover">
+                  <h3>{copy.systemHealthTitle}</h3>
                   <div className="wb-health-row">
-                    <span>Stream</span>
+                    <span>{copy.islandStream}</span>
                     <b data-testid="health-stream">{statusLabel}</b>
                   </div>
                   <div className="wb-health-row">
-                    <span>Sources</span>
+                    <span>{copy.islandSources}</span>
                     <b>{sourceCount}</b>
                   </div>
                   <div className="wb-health-row">
-                    <span>Plugins healthy</span>
+                    <span>{copy.islandPlugins}</span>
                     <b>
                       {okPluginCount}/{pluginDots.length}
                     </b>
                   </div>
                   <div className="wb-health-row">
-                    <span>Pending approvals</span>
+                    <span>{copy.islandPendingApprovals}</span>
                     <b>{pendingApprovals.length}</b>
                   </div>
                   {health?.last_seq !== undefined ? (
                     <div className="wb-health-row">
-                      <span>Context seq</span>
+                      <span>{copy.islandContextSeq}</span>
                       <b className="num">{health.last_seq}</b>
                     </div>
                   ) : null}
@@ -510,7 +506,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
                       setTab("approvals");
                     }}
                   >
-                    Open approvals
+                    {copy.islandOpenApprovals}
                   </button>
                 </div>
               ) : null}
@@ -522,7 +518,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
               type="button"
               className="wb-chrome-btn"
               onClick={() => setPaletteOpen(true)}
-              title="Quick commands"
+              title={copy.quickCommandsTitle}
               data-testid="palette-trigger"
             >
               <CommandIcon size={13} /> <span className="wb-kbd">⌘K</span>
@@ -544,7 +540,7 @@ export function AppShell({ session, onSignedOut, createStreamClient }: AppShellP
               title={copy.signOut}
               data-testid="signout-button"
             >
-              <ShieldIcon size={13} /> {session?.client_type === "web" ? "Web session" : "Session"} · {copy.signOut}
+              <ShieldIcon size={13} /> {session?.client_type === "web" ? copy.sessionWeb : copy.sessionWeb} · {copy.signOut}
             </button>
           </div>
         </header>
