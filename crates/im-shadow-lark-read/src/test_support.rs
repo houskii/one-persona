@@ -271,6 +271,7 @@ impl FixtureAccount {
             keys_path: Some(self.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         }
     }
 

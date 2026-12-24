@@ -32,6 +32,7 @@ import {
   type JsonRpcId,
   type Message,
   type Page,
+  type ReadMediaFetchResponse,
 } from "./protocol-types.js";
 
 export interface ContextdClientOptions {
@@ -267,12 +268,24 @@ export class ContextdClient {
     };
   }
 
-  async fetchMedia(params: { source_id?: string; media_ref: string; max_bytes?: number }): Promise<{ mime_type: string; data_base64?: string; local_path?: string }> {
-    return ReadMediaFetchResponseSchema.parse(await this.call("read.media.fetch", params)) as {
-      mime_type: string;
-      data_base64?: string;
-      local_path?: string;
-    };
+  /**
+   * `read.media.fetch` — fetch cached image/sticker bytes or an emoji sprite
+   * crop for a media URN. Accepts `media_urn` (the canonical `op://<source>/media/...`
+   * reference returned in `Message.attachments[]`) or the legacy `media_ref` alias.
+   */
+  async fetchMedia(params: {
+    source_id?: string;
+    media_urn?: string;
+    media_ref?: string;
+    max_bytes?: number;
+  }): Promise<ReadMediaFetchResponse> {
+    const ref = params.media_urn ?? params.media_ref;
+    if (!ref) throw new Error("fetchMedia requires media_urn or media_ref");
+    const wire: Record<string, unknown> = { media_ref: ref };
+    if (params.source_id) wire.source_id = params.source_id;
+    if (params.max_bytes !== undefined) wire.max_bytes = params.max_bytes;
+    const parsed = ReadMediaFetchResponseSchema.parse(await this.call("read.media.fetch", wire));
+    return parsed as ReadMediaFetchResponse;
   }
 
   async queryItems(params: {

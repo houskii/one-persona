@@ -6,7 +6,11 @@
 //! `read.actors.search`, plus outbound `event.emit` (`message.created`)
 //! notifications from the background poller.
 
+mod attachments;
 mod driver;
+mod emoji;
+mod media;
+mod message_cards;
 #[cfg(test)]
 mod test_support;
 
@@ -196,6 +200,10 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
             let resp = run_read(shared, id, "read.actors.search", |d| d.search_actors(&params)).await;
             (Some(resp), true)
         }
+        "read.media.fetch" => {
+            let resp = run_media_fetch(shared, id, &params).await;
+            (Some(resp), true)
+        }
         other => (
             Some(rpc_error(
                 id,
@@ -240,6 +248,29 @@ where
     match f(&guard) {
         Ok(value) => rpc_result(id, value),
         Err(err) => rpc_error(id, err.rpc_code(), format!("{method}: {err}")),
+    }
+}
+
+/// `read.media.fetch` does not need the SQLite mirrors refreshed: it serves
+/// local image/sticker files and emoji sprite crops from the account resources.
+async fn run_media_fetch(shared: &Arc<SharedState>, id: Value, params: &Value) -> Value {
+    let Some(driver) = shared.driver.lock().await.clone() else {
+        let msg = shared
+            .last_init_error
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| "lark read driver is not ready".into());
+        return rpc_error(
+            id,
+            json_rpc_error_codes::AUTH_REQUIRED,
+            format!("read.media.fetch: {msg}"),
+        );
+    };
+    let guard = driver.lock().await;
+    match guard.fetch_media(params) {
+        Ok(value) => rpc_result(id, value),
+        Err(err) => rpc_error(id, err.rpc_code(), format!("read.media.fetch: {err}")),
     }
 }
 

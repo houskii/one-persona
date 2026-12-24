@@ -110,6 +110,10 @@ pub enum AttachmentKind {
 pub struct AttachmentRef {
     pub id: String,
     pub kind: AttachmentKind,
+    /// Canonical media URN (`op://<source>/media/<bucket>/<key>`) fetched via
+    /// `read.media.fetch`; omitted when the attachment is not fetchable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

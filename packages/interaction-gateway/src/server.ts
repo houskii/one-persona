@@ -119,6 +119,14 @@ export const DEFAULT_USER_SCOPES: readonly TokenScope[] = [
   "action:policy",
 ];
 
+/** Safe-image MIME allowlist for `GET /api/v1/media?format=raw` (never SVG/HTML). */
+export const SAFE_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
 type Handler = (ctx: HttpContext, principal: Principal | null) => Promise<void> | void;
 
 interface InternalRoute extends RouteSpec {
@@ -348,6 +356,7 @@ export class InteractionGatewayServer {
     this.route("GET", "/api/v1/conversations/:urn/messages", (ctx, p) => this.handleMessages(ctx, p));
     this.route("GET", "/api/v1/actors/search", (ctx, p) => this.handleActorsSearch(ctx, p));
     this.route("GET", "/api/v1/graph", (ctx, p) => this.handleGraph(ctx, p));
+    this.route("GET", "/api/v1/media", (ctx, p) => this.handleMedia(ctx, p));
 
     // ---- Memory ----------------------------------------------------------
     this.route("GET", "/api/v1/memories", (ctx, p) => this.handleListMemories(ctx, p));
@@ -861,6 +870,65 @@ export class InteractionGatewayServer {
     } catch (err) {
       throw mapUpstreamError(err);
     }
+  }
+
+  /**
+   * `GET /api/v1/media?media_urn=...&source_id=...&format=raw|json`
+   *
+   * Requires `context:read`. Proxies `read.media.fetch` from `op-contextd`
+   * and serves the bytes as a raw image response (default) or as a
+   * `SuccessEnvelope` carrying the validated `ReadMediaFetchResponse`.
+   *
+   * Raw mode enforces a strict safe-image MIME allowlist: `image/svg+xml`,
+   * `text/html` and any executable/script type are rejected with 415.
+   */
+  private async handleMedia(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    const mediaUrn = qs(ctx.query, "media_urn");
+    if (!mediaUrn || mediaUrn.trim() === "") {
+      throw ApiError.invalidRequest("media_urn is required");
+    }
+    const format = (qs(ctx.query, "format") ?? "raw").trim().toLowerCase();
+    if (format !== "raw" && format !== "json") {
+      throw ApiError.invalidRequest("format must be raw or json");
+    }
+    const sourceId = qs(ctx.query, "source_id");
+    let media: { mime_type: string; data_base64?: string; local_path?: string };
+    try {
+      media = await this.contextd.fetchMedia({
+        media_urn: mediaUrn,
+        ...(sourceId ? { source_id: sourceId } : {}),
+      });
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+    const mime = (media.mime_type ?? "").trim().toLowerCase();
+    if (format === "json") {
+      sendSuccess(ctx.res, media);
+      return;
+    }
+    // Raw mode: strict safe-image allowlist.
+    if (!SAFE_IMAGE_MIMES.has(mime)) {
+      throw new ApiError(415, GATEWAY_ERROR_CODES.invalidRequest, "unsupported media mime type", {
+        mime_type: mime || "unknown",
+      });
+    }
+    if (typeof media.data_base64 !== "string") {
+      throw new ApiError(404, GATEWAY_ERROR_CODES.notFound, "media has no inline data");
+    }
+    const decoded = Buffer.from(media.data_base64, "base64");
+    if (decoded.length === 0) {
+      throw new ApiError(404, GATEWAY_ERROR_CODES.notFound, "media has no inline data");
+    }
+    if (ctx.res.headersSent || ctx.res.writableEnded) return;
+    ctx.res.writeHead(200, {
+      "Content-Type": mime,
+      "Content-Length": String(decoded.length),
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Cache-Control": "private, max-age=3600",
+    });
+    ctx.res.end(decoded);
   }
 
   private handleGraph(ctx: HttpContext, principal: Principal | null): void {

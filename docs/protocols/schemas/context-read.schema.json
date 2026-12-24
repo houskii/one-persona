@@ -528,6 +528,10 @@
             "other"
           ]
         },
+        "urn": {
+          "type": "string",
+          "minLength": 1
+        },
         "name": {
           "type": "string"
         },

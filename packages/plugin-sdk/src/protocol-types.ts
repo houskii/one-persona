@@ -27,6 +27,7 @@ export {
   type JsonRpcId,
   type Message,
   type Page,
+  type ReadMediaFetchResponse,
 } from "@one-persona/protocol";
 
 export type { Conversation as ContextReadConversation } from "@one-persona/protocol";

@@ -636,3 +636,84 @@ a { color: var(--signal); text-decoration: underline; text-decoration-color: var
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* ---------- Rich media attachments (Phase 6A) ---------- */
+.wb-attachment-images { display: flex; flex-wrap: wrap; gap: 6px; }
+.wb-attachment-image {
+  padding: 0; border: 1px solid var(--glass-border); border-radius: 12px; overflow: hidden;
+  background: var(--glass-soft); line-height: 0; cursor: zoom-in;
+  transition: transform 0.2s var(--spring), box-shadow 0.2s ease;
+}
+.wb-attachment-image:hover { transform: translateY(-1px); box-shadow: 0 8px 18px -8px var(--signal-ring); }
+.wb-attachment-image img { display: block; max-width: 240px; max-height: 180px; object-fit: cover; }
+.wb-attachment-image-fallback {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 240px; padding: 8px 11px;
+  border: 1px dashed var(--hairline); border-radius: 12px; background: var(--glass-soft);
+  color: var(--ink-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.wb-attachment-files { display: flex; flex-wrap: wrap; gap: 6px; }
+.wb-attachment-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 6px 11px; border: 1px solid var(--glass-border); border-radius: 12px;
+  background: var(--glass-elev); color: var(--ink); font-size: 12px; box-shadow: var(--shadow-card);
+}
+.wb-attachment-kind {
+  flex: none; padding: 1px 6px; border-radius: 6px; background: var(--signal-soft); color: var(--signal);
+  font-size: 10px; font-weight: 720; letter-spacing: 0.03em;
+}
+.wb-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; font-weight: 600; }
+.wb-attachment-size { flex: none; color: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.wb-image-modal {
+  position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center;
+  padding: 5vmin; background: rgba(8, 12, 24, 0.72); backdrop-filter: blur(6px);
+}
+.wb-image-modal-body { position: relative; max-width: 90vw; max-height: 90vh; }
+.wb-image-modal-body img { display: block; max-width: 90vw; max-height: 86vh; border-radius: 14px; box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.7); background: var(--glass-elev); }
+.wb-image-modal-close {
+  position: absolute; top: -14px; right: -14px; width: 30px; height: 30px; border: 0; border-radius: 999px;
+  background: var(--glass-elev); color: var(--ink); font-size: 13px; box-shadow: var(--shadow-card);
+}
+
+/* ---------- Structured interactive message cards (Phase 6A) ---------- */
+.wb-bubble-card { padding: 0; border: 0; background: transparent; box-shadow: none; white-space: normal; }
+.wb-interactive-card {
+  display: flex; flex-direction: column; gap: 8px; max-width: 100%;
+  padding: 12px 14px; border: 1px solid var(--glass-border); border-radius: 14px;
+  background: var(--glass-elev); box-shadow: var(--shadow-card); color: var(--ink);
+  font-size: 13px; line-height: 1.55; white-space: normal;
+}
+.wb-card-header { display: flex; flex-direction: column; gap: 2px; }
+.wb-card-title { font-size: 13.5px; font-weight: 720; color: var(--ink); }
+.wb-card-subtitle { font-size: 12px; color: var(--ink-3); }
+.wb-card-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.wb-card-blocks { display: flex; flex-direction: column; gap: 7px; }
+.wb-card-block { min-width: 0; }
+.wb-card-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.wb-card-text.note { color: var(--ink-2); font-size: 12px; }
+.wb-card-run.heading { font-weight: 720; }
+.wb-card-run.bold { font-weight: 720; }
+.wb-card-run.code { font-family: var(--mono); font-size: 12px; background: var(--glass-soft); padding: 1px 5px; border-radius: 5px; }
+.wb-card-run.tag { display: inline-block; padding: 0 6px; border-radius: 6px; background: var(--signal-soft); color: var(--signal); font-size: 11px; font-weight: 650; }
+.wb-card-run.at { color: var(--signal); font-weight: 650; }
+.wb-card-run.muted { color: var(--ink-3); }
+.wb-card-run.link { color: var(--signal); text-decoration: underline; text-decoration-color: var(--signal-ring); text-underline-offset: 2px; }
+.wb-card-table-wrap { overflow-x: auto; }
+.wb-card-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.wb-card-table th, .wb-card-table td { border: 1px solid var(--hairline); padding: 5px 8px; text-align: left; vertical-align: top; }
+.wb-card-table th { background: var(--glass-soft); font-weight: 680; color: var(--ink-2); white-space: nowrap; }
+.wb-card-columns { display: flex; gap: 8px; align-items: flex-start; }
+.wb-card-column { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.wb-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.wb-card-button {
+  display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 14px;
+  border-radius: 999px; background: var(--signal); color: #fff; font-size: 12px; font-weight: 680;
+  text-decoration: none; box-shadow: 0 8px 16px -10px var(--signal-ring);
+}
+.wb-card-button.inert { background: var(--glass-soft); color: var(--ink-3); box-shadow: none; cursor: not-allowed; }
+.wb-card-panel { border: 1px solid var(--hairline); border-radius: 10px; padding: 6px 10px; }
+.wb-card-panel summary { cursor: pointer; font-weight: 650; color: var(--ink-2); }
+.wb-card-code-lang { display: block; font-size: 10px; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.wb-card-code pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--glass-soft); overflow-x: auto; font-size: 12px; }
+.wb-card-code code { font-family: var(--mono); }
+.wb-card-hr { border: 0; border-top: 1px solid var(--hairline); margin: 2px 0; }
+.wb-card-placeholder { color: var(--ink-3); font-size: 12px; }

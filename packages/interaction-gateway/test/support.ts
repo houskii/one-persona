@@ -31,6 +31,8 @@ export interface FakeContextdState {
   actions: Array<{ name: string; description: string; transport: string; risk_level: string; args_schema: Record<string, unknown> }>;
   seq: number;
   calls: string[];
+  /** `read.media.fetch` responses keyed by media_urn (tests). */
+  media: Map<string, { mime_type: string; data_base64?: string; local_path?: string }>;
 }
 
 /** In-memory ContextdClient fake — satisfies the gateway's structural usage. */
@@ -47,6 +49,7 @@ export class FakeContextd {
       actions: state?.actions ?? [],
       seq: state?.seq ?? 0,
       calls: state?.calls ?? [],
+      media: state?.media ?? new Map(),
     };
     if (!this.state.messages.has("conv-1")) {
       this.state.messages.set("conv-1", [makeMessage("demo", "conv-1", "m-1")]);
@@ -97,6 +100,12 @@ export class FakeContextd {
       }
       case "read.actors.search":
         return { items: [] };
+      case "read.media.fetch": {
+        const urn = String(params.media_urn ?? params.media_ref ?? "");
+        const found = this.state.media.get(urn);
+        if (!found) throw Object.assign(new Error("media not found"), { code: -32602 });
+        return found;
+      }
       case "read.items.query":
         return { items: [], next_cursor: null, has_more: false };
       case "read.events.pull": {
@@ -196,6 +205,13 @@ export class FakeContextd {
   }
   async searchActors(_params: Record<string, unknown>) {
     return { items: [] as Array<Record<string, unknown>> };
+  }
+  async fetchMedia(params: Record<string, unknown>) {
+    return (await this.callImpl("read.media.fetch", params)) as {
+      mime_type: string;
+      data_base64?: string;
+      local_path?: string;
+    };
   }
   async queryMemory(params: Record<string, unknown> = {}) {
     return (await this.callImpl("memory.query", params)) as { items: ContextItem[]; next_cursor: string | null; has_more: boolean };

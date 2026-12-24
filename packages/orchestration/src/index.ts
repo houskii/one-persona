@@ -21,6 +21,7 @@ export * from "./agents/llm-api.js";
 export * from "./agents/agent-pool.js";
 export * from "./consumer/event-pump.js";
 export * from "./consumer/normalize.js";
+export * from "./media/vision-ocr.js";
 export * from "./scenarios/cron.js";
 export * from "./scenarios/curator.js";
 export * from "./scenarios/scheduler.js";

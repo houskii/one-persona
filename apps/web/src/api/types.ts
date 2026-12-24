@@ -74,6 +74,8 @@ export interface ActorRef {
 export interface AttachmentRef {
   id: string;
   kind: "image" | "file" | "audio" | "video" | "sticker" | "other" | string;
+  /** Canonical media URN (`op://<source>/media/<bucket>/<key>`) for `/api/v1/media`. */
+  urn?: string;
   name?: string;
   mime_type?: string;
   size_bytes?: number;
@@ -97,6 +99,83 @@ export interface Message {
   attachments?: AttachmentRef[];
   status: "normal" | "edited" | "recalled" | "deleted" | string;
   ext?: Record<string, Record<string, unknown>>;
+}
+
+/** Text run inside a structured interactive card block (`ext.<source>.card`). */
+export interface CardRun {
+  text: string;
+  style?: "bold" | "code" | "tag" | "at" | "link" | "heading" | "muted" | string;
+  color?: string;
+  url?: string;
+}
+
+export interface CardTextBlock {
+  type: "text";
+  runs: CardRun[];
+  note?: boolean;
+}
+
+export interface CardTableBlock {
+  type: "table";
+  header: string[];
+  rows: CardRun[][][];
+}
+
+export interface CardColumnsBlock {
+  type: "columns";
+  columns: CardBlock[][];
+}
+
+export interface CardButton {
+  text: string;
+  url: string;
+}
+
+export interface CardActionsBlock {
+  type: "actions";
+  buttons: CardButton[];
+}
+
+export interface CardPanelBlock {
+  type: "panel";
+  title: CardRun[];
+  blocks: CardBlock[];
+}
+
+export interface CardCodeBlock {
+  type: "code";
+  text: string;
+  language?: string;
+}
+
+export interface CardHrBlock {
+  type: "hr";
+}
+
+export interface CardPlaceholderBlock {
+  type: "placeholder";
+  text: string;
+}
+
+export type CardBlock =
+  | CardTextBlock
+  | CardTableBlock
+  | CardColumnsBlock
+  | CardActionsBlock
+  | CardPanelBlock
+  | CardCodeBlock
+  | CardHrBlock
+  | CardPlaceholderBlock;
+
+/** Structured card view stored under `ext.<source>.card` for type-13 cards. */
+export interface InteractiveCardView {
+  label?: string;
+  title?: string;
+  subtitle?: string;
+  template?: string | null;
+  tags?: Array<{ text: string; color?: string }>;
+  summary?: string;
+  blocks?: CardBlock[];
 }
 
 export interface Page<T> {

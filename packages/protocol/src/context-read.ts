@@ -51,6 +51,8 @@ export type AttachmentKind = z.infer<typeof AttachmentKindSchema>;
 export const AttachmentRefSchema = z.object({
   id: z.string().min(1),
   kind: AttachmentKindSchema,
+  /** Canonical media URN (`op://<source>/media/<bucket>/<key>`) for `read.media.fetch`. */
+  urn: z.string().min(1).optional(),
   name: z.string().optional(),
   mime_type: z.string().optional(),
   size_bytes: z.number().int().nonnegative().optional(),

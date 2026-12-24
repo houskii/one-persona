@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol_wire::{
-    ActorRef, ContextEvent, ContextEventType, Conversation, ConversationCapabilities, ConversationKind,
+    ActorRef, AttachmentRef, ContextEvent, ContextEventType, Conversation, ConversationCapabilities, ConversationKind,
     ExtBag, JsonObject, Message, MessageContentType, MessageStatus, Urn, WriteMode,
 };
 use rusqlite::types::Value as SqlValue;
@@ -40,6 +40,10 @@ pub struct DriverConfig {
     pub keys_path: Option<String>,
     pub poll_interval_ms: Option<u64>,
     pub my_user_id: Option<String>,
+    /// Optional override for `<account_dir>/resources` (tests).
+    pub resources_dir: Option<String>,
+    /// Optional override for the app emoji sprite assets dir (tests).
+    pub emoji_assets_dir: Option<String>,
 }
 
 impl DriverConfig {
@@ -89,6 +93,13 @@ pub struct MessageRow {
     pub rich_blocks_json: Option<String>,
     pub card_json: Option<String>,
     pub raw_json: Option<String>,
+    /// Raw `messages.content` value (text JSON or protobuf-wire blob) used to
+    /// extract attachments and structured cards without re-reading SQLite.
+    #[allow(dead_code)]
+    pub content_raw: SqlValue,
+    /// Numeric/string `messages.type_` code (5 image, 10 sticker, 3 file, 13 card…).
+    #[allow(dead_code)]
+    pub type_code: SqlValue,
     /// `ext.lark` extras (msg_type, root_id, segments …).
     pub ext: JsonObject,
 }
@@ -1219,6 +1230,24 @@ impl LarkDriver {
                 ns.insert("raw".into(), v);
             }
         }
+        // Structured interactive card: store the bounded card view under
+        // `ext.lark.card` and synthesize a plain-text fallback when the
+        // decoded raw text is empty.
+        let mut text = row.text.clone();
+        if let Some(card) = build_card_for_row(row) {
+            // Synthesize the plain-text fallback when the decoded message text
+            // is empty or is just the raw card JSON blob: store the structured
+            // view under `ext.lark.card` and a clean summary in `content.text`.
+            let card_text = crate::message_cards::card_text(&card, 8000);
+            let trimmed = text.trim();
+            let raw_is_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+            if !card_text.is_empty() && (trimmed.is_empty() || raw_is_json) {
+                text = card_text;
+            }
+            ns.insert("card".into(), card);
+        }
+        // Canonical attachments extracted from the raw content payload.
+        let attachments = extract_attachments_for_row(row);
         ext.insert(SOURCE_ID.to_string(), ns);
 
         let sender_name = row
@@ -1265,10 +1294,10 @@ impl LarkDriver {
             is_mine,
             timestamp_ms: row.ts_ms,
             content_type: Self::content_type(&row.msg_type),
-            text: row.text.clone(),
+            text,
             reply_to_urn,
             thread_urn,
-            attachments: None,
+            attachments: if attachments.is_empty() { None } else { Some(attachments) },
             status: Self::status(&row.status),
             ext: Some(ext),
         }
@@ -1439,6 +1468,77 @@ impl LarkDriver {
         Ok(json!({ "items": items }))
     }
 
+    /// `read.media.fetch` — serve cached images/stickers or an emoji sprite
+    /// crop for the active account. Returns a `ReadMediaFetchResponse`
+    /// (`mime_type`, `size_bytes`, `data_base64`).
+    pub fn fetch_media(&self, params: &Value) -> Result<Value, DriverError> {
+        let media_urn = params
+            .get("media_urn")
+            .or_else(|| params.get("media_ref"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DriverError::InvalidParams("media_urn is required".into()))?;
+        let max_bytes = params
+            .get("max_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).max(1));
+        let target = crate::media::parse_media_urn(media_urn)
+            .ok_or_else(|| DriverError::InvalidParams(format!("unsupported media_urn: {media_urn}")))?;
+        let resolved = match target {
+            crate::media::MediaTarget::Images(key) => {
+                let roots = self.media_roots();
+                roots.resolve(&key, false, &[], false)
+            }
+            crate::media::MediaTarget::Stickers(key) => {
+                let roots = self.media_roots();
+                roots.resolve(&key, true, &[], false)
+            }
+            crate::media::MediaTarget::Emoji(key) => {
+                let assets = self
+                    .config
+                    .emoji_assets_dir
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .or_else(crate::media::default_emoji_assets_dir);
+                match assets.and_then(|dir| crate::media::load_emoji_sprite(&dir)) {
+                    Some(sprite) => crate::media::crop_emoji_image(&sprite, &key),
+                    None => Err(crate::media::MediaError::EmojiImageUnavailable),
+                }
+            }
+        };
+        let resolved = match resolved {
+            Ok(media) => media,
+            Err(err) => {
+                let code = media_error_to_driver(err);
+                return Err(code);
+            }
+        };
+        if let Some(limit) = max_bytes {
+            if resolved.data.len() > limit {
+                return Err(DriverError::InvalidParams("media exceeds max_bytes".into()));
+            }
+        }
+        let response = protocol_wire::ReadMediaFetchResponse {
+            mime_type: resolved.mime_type.clone(),
+            data_base64: Some(resolved.data_base64()),
+            local_path: None,
+        };
+        let mut value = serde_json::to_value(&response)
+            .map_err(|e| DriverError::InvalidParams(format!("serialize media response: {e}")))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("size_bytes".into(), json!(resolved.size_bytes()));
+        }
+        Ok(value)
+    }
+
+    fn media_roots(&self) -> crate::media::MediaRoots {
+        match &self.config.resources_dir {
+            Some(dir) => crate::media::MediaRoots { resources_dir: PathBuf::from(dir) },
+            None => crate::media::MediaRoots::for_account(&self.account_dir),
+        }
+    }
+
     // -- polling / events --------------------------------------------------
 
     /// Check for newly committed messages since the last poll using a
@@ -1536,6 +1636,75 @@ impl LarkDriver {
     }
 }
 
+fn media_error_to_driver(err: crate::media::MediaError) -> DriverError {
+    match err {
+        crate::media::MediaError::InvalidKey => DriverError::InvalidParams("invalid media key".into()),
+        crate::media::MediaError::PathRejected => DriverError::InvalidParams("media path rejected".into()),
+        crate::media::MediaError::TooLarge => DriverError::InvalidParams("media exceeds size limit".into()),
+        crate::media::MediaError::UnsupportedImage => DriverError::InvalidParams("unsupported image type".into()),
+        crate::media::MediaError::Unavailable => DriverError::NotFound("image unavailable".into()),
+        crate::media::MediaError::NotCached => DriverError::NotFound("image not cached locally".into()),
+        crate::media::MediaError::UnknownEmoji => DriverError::NotFound("unknown emoji".into()),
+        crate::media::MediaError::EmojiImageUnavailable => {
+            DriverError::NotFound("emoji image unavailable".into())
+        }
+        crate::media::MediaError::Io(_) => DriverError::NotFound("image unavailable".into()),
+    }
+}
+
+/// Numeric/string message kind code (`messages.type_`).
+fn type_code_i64(raw: &SqlValue) -> i64 {
+    match raw {
+        SqlValue::Integer(i) => *i,
+        SqlValue::Text(t) => t.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Build the bounded card view for a type-13 message row. Returns `None` for
+/// non-card rows or when no card document can be parsed.
+fn build_card_for_row(row: &MessageRow) -> Option<Value> {
+    let code = type_code_i64(&row.type_code);
+    let is_card = code == 13 || row.msg_type == "card";
+    if !is_card {
+        return None;
+    }
+    let content_value = match &row.content_raw {
+        SqlValue::Text(t) => serde_json::from_str::<Value>(t).ok(),
+        SqlValue::Blob(b) => std::str::from_utf8(b)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok()),
+        _ => None,
+    };
+    let content = content_value.unwrap_or_else(|| json!({}));
+    crate::message_cards::card_view(&content)
+}
+
+/// Extract canonical attachments from a row's raw content payload.
+fn extract_attachments_for_row(row: &MessageRow) -> Vec<AttachmentRef> {
+    let mut out: Vec<AttachmentRef> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    match &row.content_raw {
+        SqlValue::Text(t) => {
+            if let Ok(value) = serde_json::from_str::<Value>(t) {
+                crate::attachments::extract_attachments_from_json(&value, &mut out, &mut seen);
+            }
+        }
+        SqlValue::Blob(b) => {
+            // Try JSON first (fixtures store JSON blobs), then protobuf wire.
+            if let Ok(text) = std::str::from_utf8(b) {
+                if let Ok(value) = serde_json::from_str::<Value>(text) {
+                    crate::attachments::extract_attachments_from_json(&value, &mut out, &mut seen);
+                    return out;
+                }
+            }
+            crate::attachments::extract_attachments_from_blob(&row.msg_type, b, &mut out, &mut seen);
+        }
+        _ => {}
+    }
+    out
+}
+
 fn map_sql_err(e: rusqlite::Error) -> DriverError {
     DriverError::Database(e)
 }
@@ -1564,6 +1733,8 @@ fn map_message_row_unwrapped(r: &rusqlite::Row<'_>) -> MessageRow {
         rich_blocks_json: None,
         card_json: None,
         raw_json: None,
+        content_raw: SqlValue::Null,
+        type_code: SqlValue::Null,
         ext: JsonObject::new(),
     })
 }
@@ -1632,6 +1803,8 @@ fn map_message_row_inner(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> 
         rich_blocks_json: None,
         card_json: None,
         raw_json: None,
+        content_raw: content_col,
+        type_code: type_col,
         ext,
     })
 }
@@ -1786,6 +1959,7 @@ mod tests {
             keys_path: Some(fx.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         };
         let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
         let msg = driver
@@ -1805,6 +1979,7 @@ mod tests {
             keys_path: Some(fx.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         };
         let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
         // limit=2 -> newest 2 of the 5 messages (m-5, m-4), NOT the oldest.
@@ -1831,6 +2006,7 @@ mod tests {
             keys_path: Some(fx.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         };
         let res = resolve_account(&cfg).unwrap();
         assert_eq!(res.account_dir, fx.account_dir);
@@ -1888,6 +2064,7 @@ mod tests {
             keys_path: Some(fx.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         };
         let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
 
@@ -1959,6 +2136,7 @@ mod tests {
             keys_path: Some(fx.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         };
         let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
 
@@ -2018,6 +2196,259 @@ mod tests {
     }
 
     #[test]
+    fn media_fetch_serves_png_jpeg_webp_and_gif_happy_paths() {
+        let fx = fixture_account("media-happy");
+        let resources = fx.account_dir.join("resources");
+        let images = resources.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nPNGDATA";
+        let jpg = b"\xff\xd8\xff\xe0JPEGDATA";
+        let webp = b"RIFF\0\0\0\0WEBPVP8 DATA";
+        let gif = b"GIF89aGIFDATA";
+        std::fs::write(images.join("PngKey123.png"), png).unwrap();
+        std::fs::write(images.join("JpgKey123.jpg"), jpg).unwrap();
+        std::fs::write(images.join("WebpKey123.webp"), webp).unwrap();
+        std::fs::write(images.join("GifKey123.gif"), gif).unwrap();
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: Some(resources.display().to_string()),
+            emoji_assets_dir: None,
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+        for (key, mime, bytes) in [
+            ("PngKey123", "image/png", &png[..]),
+            ("JpgKey123", "image/jpeg", &jpg[..]),
+            ("WebpKey123", "image/webp", &webp[..]),
+            ("GifKey123", "image/gif", &gif[..]),
+        ] {
+            let resp = driver
+                .fetch_media(&json!({"media_urn": format!("op://lark/media/images/{key}")}))
+                .unwrap();
+            assert_eq!(resp["mime_type"], mime);
+            assert_eq!(resp["size_bytes"], bytes.len());
+            let decoded = crate::media::base64_encode(bytes);
+            assert_eq!(resp["data_base64"], decoded);
+            let parsed: protocol_wire::ReadMediaFetchResponse = serde_json::from_value(resp).unwrap();
+            parsed.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn media_fetch_rejects_symlink_directory_and_target_file() {
+        let fx = fixture_account("media-symlink");
+        let resources = fx.account_dir.join("resources");
+        let images = resources.join("images");
+        let outside = fx.account_dir.join("outside");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nSECRET";
+        // Symlinked target file inside a normal images dir -> rejected.
+        std::fs::write(outside.join("real.png"), png).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("real.png"), images.join("SymKey123.png")).unwrap();
+        // Symlinked directory: `images` replaced by a symlink to outside.
+        let images2 = resources.join("stickers");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("real.png"), images2).unwrap();
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: Some(resources.display().to_string()),
+            emoji_assets_dir: None,
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+        // Target symlink rejected.
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/images/SymKey123"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::NotFound(_)), "symlink target must be rejected: {err:?}");
+        // Symlinked sticker directory rejected.
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/stickers/StkKey123"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::NotFound(_) | DriverError::InvalidParams(_)), "symlink dir must be rejected: {err:?}");
+        #[cfg(unix)]
+        {
+            // A symlinked `images` directory itself is rejected.
+            let res2 = fx.account_dir.join("resources2");
+            std::fs::create_dir_all(&res2).unwrap();
+            std::os::unix::fs::symlink(&outside, res2.join("images")).unwrap();
+            let mut cfg2 = driver.config.clone();
+            cfg2.resources_dir = Some(res2.display().to_string());
+            let d2 = LarkDriver::open(cfg2, fx.workspace.join("w2")).unwrap();
+            let err = d2
+                .fetch_media(&json!({"media_urn": "op://lark/media/images/real"}))
+                .unwrap_err();
+            assert!(matches!(err, DriverError::InvalidParams(_) | DriverError::NotFound(_)), "symlink dir: {err:?}");
+        }
+        let _ = images2;
+    }
+
+    #[test]
+    fn media_fetch_rejects_traversal_bad_keys_and_oversize() {
+        let fx = fixture_account("media-bad");
+        let resources = fx.account_dir.join("resources");
+        let images = resources.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        // > 10 MiB image (valid PNG header followed by filler).
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(crate::media::IMAGE_LIMIT + 1, 0x41);
+        std::fs::write(images.join("BigKey123.png"), &big).unwrap();
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: Some(resources.display().to_string()),
+            emoji_assets_dir: None,
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+        // Oversize rejected.
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/images/BigKey123"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::NotFound(_) | DriverError::InvalidParams(_)), "oversize: {err:?}");
+        // Traversal-shaped key rejected.
+        for bad in ["../etc/passwd", "..%2fetc", "abc", "has space", "a/b"] {
+            let err = driver
+                .fetch_media(&json!({"media_urn": format!("op://lark/media/images/{bad}")}))
+                .unwrap_err();
+            assert!(matches!(err, DriverError::InvalidParams(_)), "bad key {bad}: {err:?}");
+        }
+        // Missing media_urn -> invalid params.
+        let err = driver.fetch_media(&json!({})).unwrap_err();
+        assert!(matches!(err, DriverError::InvalidParams(_)));
+        // Unknown media kind -> invalid params.
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/conversation/c1"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::InvalidParams(_)));
+    }
+
+    #[test]
+    fn media_fetch_rejects_non_image_magic_bytes() {
+        let fx = fixture_account("media-magic");
+        let resources = fx.account_dir.join("resources");
+        let images = resources.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("SvgKey123.png"), b"<svg xmlns=\"http://www.w3.org/2000/svg\">x</svg>").unwrap();
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: Some(resources.display().to_string()),
+            emoji_assets_dir: None,
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/images/SvgKey123"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::NotFound(_)), "svg is not a supported image: {err:?}");
+    }
+
+    #[test]
+    fn media_fetch_emoji_without_assets_is_a_clean_error() {
+        let fx = fixture_account("media-emoji");
+        let resources = fx.account_dir.join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: Some(resources.display().to_string()),
+            emoji_assets_dir: Some(resources.join("no-such-assets").display().to_string()),
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/emoji/emoji_smile.png"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::NotFound(_)), "emoji assets missing: {err:?}");
+        // Invalid emoji key shape is rejected.
+        let err = driver
+            .fetch_media(&json!({"media_urn": "op://lark/media/emoji/not-a-png"}))
+            .unwrap_err();
+        assert!(matches!(err, DriverError::NotFound(_)), "bad emoji key: {err:?}");
+    }
+
+    #[test]
+    fn media_fetch_extracts_attachments_and_card_views_from_messages() {
+        let fx = fixture_account("media-msg");
+        // Card message (type 13) with a JSON content blob carrying a card document.
+        let card_content = json!({
+            "cardContent": {
+                "jsonBody": json!({
+                    "header": {"title": {"tag": "plain_text", "property": {"content": "Build finished"}}},
+                    "body": {"elements": [
+                        {"tag": "markdown", "property": {"elements": [{"tag": "plain_text", "property": {"content": "All green"}}]}},
+                        {"tag": "button", "property": {"text": {"tag": "plain_text", "property": {"content": "Open"}}, "url": "https://example.com/run"}},
+                        {"tag": "button", "property": {"text": {"tag": "plain_text", "property": {"content": "Bad"}}, "url": "javascript:alert(1)"}}
+                    ]}
+                }).to_string()
+            }
+        });
+        fx.append_blob_message("m-card", "c-pin", "u-bob", 13, card_content.to_string().as_bytes(), 1735000200000);
+        // Image message (type 5) with a JSON content blob carrying an image key.
+        let image_content = json!({"image": {"key": "ImgKey12345", "origin": {"width": 100, "height": 50}}});
+        fx.append_blob_message("m-img", "c-pin", "u-bob", 5, image_content.to_string().as_bytes(), 1735000300000);
+        // File message (type 7).
+        let file_content = json!({"file": {"name": "report.pdf", "size": 2048}});
+        fx.append_blob_message("m-file", "c-pin", "u-bob", 7, file_content.to_string().as_bytes(), 1735000400000);
+
+        let cfg = DriverConfig {
+            source_dir: Some(fx.account_dir.display().to_string()),
+            keys_path: Some(fx.keys_path.display().to_string()),
+            poll_interval_ms: Some(50),
+            my_user_id: Some("u-me".into()),
+            resources_dir: None,
+            emoji_assets_dir: None,
+        };
+        let driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
+
+        let card = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-card"}))
+            .unwrap();
+        let ext = &card["message"]["ext"]["lark"];
+        let view = &ext["card"];
+        assert_eq!(view["title"], "Build finished", "card view: {view}");
+        let blocks = view["blocks"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "actions");
+        assert_eq!(blocks[1]["buttons"][0]["url"], "https://example.com/run");
+        assert_eq!(blocks[1]["buttons"][1]["url"], "");
+        // Plain-text fallback synthesized for content.text.
+        let text = card["message"]["text"].as_str().unwrap();
+        assert!(text.contains("Build finished"), "fallback text: {text}");
+        assert!(text.contains("Open (https://example.com/run)"), "fallback text: {text}");
+
+        let img = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-img"}))
+            .unwrap();
+        let atts = img["message"]["attachments"].as_array().unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0]["kind"], "image");
+        assert_eq!(atts[0]["id"], "ImgKey12345");
+        assert_eq!(atts[0]["urn"], "op://lark/media/images/ImgKey12345");
+        assert_eq!(atts[0]["fetchable"], true);
+
+        let file = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-file"}))
+            .unwrap();
+        let atts = file["message"]["attachments"].as_array().unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0]["kind"], "file");
+        assert_eq!(atts[0]["name"], "report.pdf");
+        assert_eq!(atts[0]["size_bytes"], 2048);
+        assert_eq!(atts[0]["fetchable"], false);
+    }
+
+    #[test]
     fn poller_emits_message_created_only_after_baseline() {
         let fx = fixture_account("poll");
         let cfg = DriverConfig {
@@ -2025,6 +2456,7 @@ mod tests {
             keys_path: Some(fx.keys_path.display().to_string()),
             poll_interval_ms: Some(50),
             my_user_id: Some("u-me".into()),
+            ..Default::default()
         };
         let mut driver = LarkDriver::open(cfg, fx.workspace.clone()).unwrap();
         assert!(driver.poll_new_messages().unwrap().is_empty());

@@ -729,3 +729,86 @@ describe("Unified 3-column layout + channel switching", () => {
     }
   });
 });
+
+describe("Phase 6A rich media attachments + interactive cards in message bubbles", () => {
+  it("renders image thumbnails, a file chip and a structured card inside the bubble", async () => {
+    const conv = makeConversation({ urn: "op://demo/conversation/c-media", native_id: "c-media", title: "Media Chat" });
+    const card = {
+      label: "卡片",
+      title: "Deploy finished",
+      subtitle: "prod",
+      template: "green",
+      tags: [{ text: "OK", color: "green" }],
+      summary: "",
+      blocks: [
+        {
+          type: "text",
+          runs: [
+            { text: "All " },
+            { text: "green", style: "bold" },
+            { text: "Docs", style: "link", url: "https://example.com/docs" },
+            { text: "Evil", style: "link", url: "javascript:alert(1)" },
+          ],
+        },
+        { type: "table", header: ["Name", "Score"], rows: [[[{ text: "Alice" }], [{ text: "10" }]]] },
+        { type: "actions", buttons: [{ text: "Open", url: "https://example.com/open" }, { text: "Bad", url: "javascript:alert(1)" }] },
+      ],
+    };
+    const gw = await startMock({
+      conversations: [conv],
+      messagesByUrn: {
+        [conv.urn]: [
+          {
+            urn: "op://demo/message/m-media",
+            conversation_urn: conv.urn,
+            source_id: "demo",
+            native_id: "m-media",
+            sender: { id: "u1", name: "Alice" },
+            is_mine: false,
+            timestamp_ms: 1700000001000,
+            content_type: "card",
+            text: "Deploy finished",
+            status: "normal",
+            attachments: [
+              { id: "ImgKey12345", kind: "image", urn: "op://demo/media/images/ImgKey12345", name: "shot.png", fetchable: true },
+              { id: "f1", kind: "file", name: "report.pdf", size_bytes: 2048, fetchable: false },
+            ],
+            ext: { demo: { card } },
+          },
+        ],
+      },
+    });
+    const restore = bindFetch(gw.url);
+    try {
+      render(
+        <Workbench
+          channel="all"
+          sources={["demo"]}
+          selectedUrn={conv.urn}
+          onSelectConversation={() => undefined}
+          onApprovalRequired={() => undefined}
+          onToast={() => undefined}
+          refreshTick={0}
+        />,
+      );
+      const messages = await waitFor(() => {
+        const items = screen.getAllByTestId("message");
+        expect(items).toHaveLength(1);
+        return items;
+      });
+      expect(within(messages[0]!).getByTestId("interactive-card")).toBeTruthy();
+      expect(within(messages[0]!).getByTestId("attachment-image")).toBeTruthy();
+      const fileChip = within(messages[0]!).getByTestId("attachment-file");
+      expect(fileChip.textContent).toContain("report.pdf");
+      expect(fileChip.textContent).toContain("2.0 KB");
+      // Card has exactly one safe anchor (https); the javascript: button is inert.
+      const anchors = within(messages[0]!).getAllByRole("link");
+      for (const a of anchors) {
+        expect(a.getAttribute("href") ?? "").not.toMatch(/^javascript:/);
+      }
+    } finally {
+      restore();
+      await gw.close();
+    }
+  });
+});

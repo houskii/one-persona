@@ -7,23 +7,43 @@
   "role": "read",
   "runtime": {
     "kind": "stdio",
-    "command": ["im-shadow-lark-read"]
+    "command": [
+      "im-shadow-lark-read"
+    ]
   },
   "capabilities": [
     "read.conversations.list",
     "read.messages.list",
     "read.messages.get",
     "read.actors.search",
-    "events.emit"
+    "events.emit",
+    "read.media.fetch"
   ],
-  "permissions": ["fs.read"],
+  "permissions": [
+    "fs.read"
+  ],
   "config_schema": {
     "type": "object",
     "properties": {
-      "source_dir": { "type": "string" },
-      "keys_path": { "type": "string" },
-      "poll_interval_ms": { "type": "integer", "minimum": 50 },
-      "my_user_id": { "type": "string" }
+      "source_dir": {
+        "type": "string"
+      },
+      "keys_path": {
+        "type": "string"
+      },
+      "poll_interval_ms": {
+        "type": "integer",
+        "minimum": 50
+      },
+      "my_user_id": {
+        "type": "string"
+      },
+      "resources_dir": {
+        "type": "string"
+      },
+      "emoji_assets_dir": {
+        "type": "string"
+      }
     }
   }
 }

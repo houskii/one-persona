@@ -20,6 +20,7 @@ import type { ContextEvent, ContextItem, Message } from "@one-persona/protocol";
 import { makeUrn, parseUrn } from "@one-persona/protocol";
 
 import { OrchestrationEventBus } from "../util/bus.js";
+import { extractImagesText, normalizeOcrText, type VisionOcrOptions } from "../media/vision-ocr.js";
 import { readJsonFile, statePath, writeJsonAtomic } from "../util/state-file.js";
 import { actorLabel, extractMessageFromEvent } from "../consumer/normalize.js";
 import type { ContextGatewayClient } from "../gateway.js";
@@ -99,6 +100,35 @@ export interface CuratorOptions {
   maxMessagesPerConversation?: number;
   /** Injectable clock. */
   now?: () => number;
+  /**
+   * Optional OCR enrichment hook. DISABLED by default (no OCR runs, so
+   * existing tests and the deterministic extractive digest stay byte-stable).
+   * When configured, image attachments on buffered messages are fetched,
+   * run through macOS Vision OCR, and appended to the message text as
+   * `[OCR: ...]` before summarization.
+   */
+  ocr?: CuratorOcrHook;
+}
+
+/**
+ * OCR enrichment configuration. Everything is injectable so production can
+ * wire the real Vision helper (`extractImagesText`) + `read.media.fetch`
+ * while tests stay hermetic.
+ */
+export interface CuratorOcrHook {
+  /** Fetch image bytes for an attachment URN (e.g. via `contextd.fetchMedia`). */
+  fetchImage: (mediaUrn: string, sourceId: string) => Promise<Uint8Array | null>;
+  /** Run OCR over a batch; defaults to the local macOS Vision `extractImagesText`. */
+  ocr?: (
+    items: ReadonlyArray<readonly [string, Uint8Array | Buffer]>,
+    options?: VisionOcrOptions & { limit?: number },
+  ) => Promise<Record<string, string>>;
+  /** Vision OCR options (cacheDir / runner / compiler overrides for tests). */
+  ocrOptions?: VisionOcrOptions & { limit?: number };
+  /** Max images OCR'd per batch (default 8). */
+  maxImagesPerBatch?: number;
+  /** Max text chars per image (default 300). */
+  limit?: number;
 }
 
 interface PendingBatch {
@@ -231,6 +261,7 @@ export class CuratorScenario {
   private readonly maxMessagesPerConversation: number;
   private readonly graphPath: string;
   private readonly now: () => number;
+  private readonly ocr: CuratorOcrHook | undefined;
 
   private graph: TopicGraph;
   private pending: PendingBatch | null = null;
@@ -248,6 +279,7 @@ export class CuratorScenario {
     this.maxMessagesPerConversation = options.maxMessagesPerConversation ?? DEFAULT_MAX_MSGS_PER_CONV;
     this.graphPath = statePath(options.stateDir, GRAPH_FILE);
     this.now = options.now ?? (() => Date.now());
+    this.ocr = options.ocr;
     this.graph = this.loadGraph();
   }
 
@@ -325,6 +357,12 @@ export class CuratorScenario {
     const startedAtMs = batch.startedAtMs;
     const finishedAtMs = this.now();
 
+    // Optional OCR enrichment (disabled unless an `ocr` hook is configured):
+    // append `[OCR: ...]` to the text of messages carrying image attachments.
+    if (this.ocr) {
+      await this.enrichBatchWithOcr(batch);
+    }
+
     const summary = await this.summarizeBatch(batch, batchId, finishedAtMs);
 
     // Persist digest items back into L4 memory (kind summary/decision/todo).
@@ -393,6 +431,71 @@ export class CuratorScenario {
   // -------------------------------------------------------------------------
   // Summarization
   // -------------------------------------------------------------------------
+
+  /**
+   * OCR enrichment: for every buffered message with image/sticker
+   * attachments, fetch the bytes and run OCR, appending `[OCR: <text>]` to
+   * `message.text`. Best-effort: any fetch/OCR failure is swallowed and leaves
+   * the message unchanged. Never runs unless an `ocr` hook is configured.
+   */
+  private async enrichBatchWithOcr(batch: PendingBatch): Promise<void> {
+    const hook = this.ocr;
+    if (!hook) return;
+    const limit = hook.limit ?? 300;
+    const maxImages = Math.max(1, hook.maxImagesPerBatch ?? 8);
+    const ocrFn = hook.ocr ?? extractImagesText;
+    // Collect (messageIndex, attachmentUrn, sourceId, key) jobs.
+    const jobs: Array<{ messageIndex: number; key: string; sourceId: string; urn: string }> = [];
+    for (let i = 0; i < batch.messages.length && jobs.length < maxImages; i += 1) {
+      const message = batch.messages[i]!.message;
+      for (const attachment of message.attachments ?? []) {
+        if (jobs.length >= maxImages) break;
+        if (attachment.kind !== "image" && attachment.kind !== "sticker") continue;
+        if (!attachment.fetchable) continue;
+        const urn = attachment.urn ?? attachment.id;
+        if (!urn) continue;
+        jobs.push({
+          messageIndex: i,
+          key: `${i}:${attachment.id}`,
+          sourceId: message.source_id,
+          urn,
+        });
+      }
+    }
+    if (jobs.length === 0) return;
+    const items: Array<readonly [string, Uint8Array]> = [];
+    const keyToJob = new Map<string, (typeof jobs)[number]>();
+    for (const job of jobs) {
+      let bytes: Uint8Array | null = null;
+      try {
+        bytes = await hook.fetchImage(job.urn, job.sourceId);
+      } catch {
+        bytes = null;
+      }
+      if (!bytes || bytes.length === 0) continue;
+      items.push([job.key, bytes] as const);
+      keyToJob.set(job.key, job);
+    }
+    if (items.length === 0) return;
+    let results: Record<string, string>;
+    try {
+      results = await ocrFn(items, { ...(hook.ocrOptions ?? {}), limit });
+    } catch {
+      return;
+    }
+    for (const [key, rawText] of Object.entries(results)) {
+      const job = keyToJob.get(key);
+      if (!job) continue;
+      const text = normalizeOcrText(rawText, limit);
+      if (!text) continue;
+      const entry = batch.messages[job.messageIndex]!;
+      const existing = entry.message.text ?? "";
+      const enriched = existing.includes(`[OCR: ${text}]`)
+        ? existing
+        : `${existing}${existing.trim() === "" ? "" : " "}[OCR: ${text}]`;
+      entry.message = { ...entry.message, text: enriched };
+    }
+  }
 
   private async summarizeBatch(
     batch: PendingBatch,

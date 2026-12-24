@@ -19,6 +19,8 @@ import { initialOf } from "../lib/security";
 import type { ApprovalRecord, ContextItem, Conversation, Message } from "../api/types";
 import { LockIcon, PinIcon, SendIcon, SparkIcon } from "./Icons";
 import { SafeLinkifiedText } from "./SafeText";
+import { InteractiveCard, cardFromExt } from "./InteractiveCard";
+import { MediaAttachments } from "./MediaAttachments";
 
 export interface WorkbenchProps {
   /** `"all"` or a specific `source_id`. */
@@ -536,6 +538,7 @@ export function Workbench(props: WorkbenchProps) {
                   const replied = m.reply_to_urn
                     ? messages.find((x) => x.urn === m.reply_to_urn)
                     : undefined;
+                  const card = cardFromExt(m.ext);
                   return (
                     <div
                       key={m.urn}
@@ -563,17 +566,18 @@ export function Workbench(props: WorkbenchProps) {
                             ↪ {replied ? replied.text : m.reply_to_urn}
                           </div>
                         ) : null}
-                        <div className="wb-bubble" data-testid="message-text">
-                          <SafeLinkifiedText text={m.text} />
-                        </div>
-                        {(m.attachments ?? []).length > 0 ? (
-                          <div className="wb-bubble-attachments">
-                            {(m.attachments ?? []).map((a) => (
-                              <span className="wb-tag" key={a.id}>
-                                📎 {a.name ?? a.kind}
-                              </span>
-                            ))}
+                        {card ? (
+                          <div className="wb-bubble wb-bubble-card" data-testid="message-card">
+                            <InteractiveCard card={card} />
                           </div>
+                        ) : null}
+                        {m.text.trim() !== "" || !card ? (
+                          <div className="wb-bubble" data-testid="message-text">
+                            <SafeLinkifiedText text={m.text} />
+                          </div>
+                        ) : null}
+                        {(m.attachments ?? []).length > 0 ? (
+                          <MediaAttachments attachments={m.attachments ?? []} sourceId={m.source_id} />
                         ) : null}
                       </div>
                     </div>
