@@ -336,6 +336,154 @@ describe("Agent Chat drawer", () => {
       restore();
     }
   });
+
+  it("P0-2: switching from read-only conversation A to writable B clears A's reply and cannot insert it into B's composer", async () => {
+    const urnA = "op://demo/conversation/conv-a";
+    const urnB = "op://demo/conversation/conv-b";
+    // Conversation A is read-only with an existing Agent Chat reply.
+    const sessionA: AgentChatSession = {
+      id: "acs_a_ro",
+      conversation_urn: urnA,
+      source_id: "demo",
+      harness: "llm-api",
+      title: "A session",
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      turns: [
+        { role: "user", content: "what is A?", created_at_ms: 1 },
+        { role: "assistant", content: "REPLY_FROM_CONVERSATION_A", created_at_ms: 2 },
+      ],
+    };
+    const gw = await startMock(
+      defaultState({
+        conversations: [
+          makeConversation({
+            urn: urnA,
+            native_id: "conv-a",
+            title: "Conversation A (read-only)",
+            capabilities: { can_read: true, can_write: false, write_mode: "none" },
+          }),
+          makeConversation({ urn: urnB, native_id: "conv-b", title: "Conversation B (writable)" }),
+        ],
+        messagesByUrn: {
+          [urnA]: [makeMessage(urnA, "hello from A")],
+          [urnB]: [makeMessage(urnB, "hello from B")],
+        },
+        sessions: [sessionA],
+      }),
+    );
+    const restore = bindFetch(gw.url);
+    try {
+      // Render on conversation A (read-only).
+      const view = renderWorkbench(urnA);
+      await waitFor(() => screen.getByTestId("readonly-banner"));
+      fireEvent.click(screen.getByTestId("agent-chat-toggle"));
+      await waitFor(() => screen.getByTestId("agent-chat-drawer"));
+      await waitFor(() => screen.getByText("REPLY_FROM_CONVERSATION_A"));
+      // A's "Use as draft" is disabled (read-only) and the draft is not applied.
+      const draftBtnA = screen.getByTestId("agent-chat-use-draft-1") as HTMLButtonElement;
+      expect(draftBtnA.disabled).toBe(true);
+      fireEvent.click(draftBtnA);
+      expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+
+      // Switch to writable conversation B.
+      view.rerender(
+        <Workbench
+          channel="all"
+          sources={["demo"]}
+          selectedUrn={urnB}
+          onSelectConversation={() => undefined}
+          onApprovalRequired={() => undefined}
+          onToast={() => undefined}
+          refreshTick={0}
+        />,
+      );
+      await waitFor(() => expect(screen.getByTestId("thread-title").textContent).toBe("Conversation B (writable)"));
+      await waitFor(() => expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).disabled).toBe(false));
+
+      // A's reply must be CLEARED from the drawer (no cross-conversation bleed).
+      await waitFor(() => expect(screen.queryByText("REPLY_FROM_CONVERSATION_A")).toBeNull());
+      expect(screen.queryByTestId("agent-chat-use-draft-1")).toBeNull();
+      // No "Use as draft" button exists for A's now-stale turns, so nothing can be inserted.
+      const draftButtons = screen.queryAllByText("Use as draft");
+      expect(draftButtons.length).toBe(0);
+      // The compose draft is empty; A's reply was never inserted into B's composer.
+      expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+      // Sending from B never references session A.
+      fireEvent.change(screen.getByTestId("agent-chat-input"), { target: { value: "question for B" } });
+      fireEvent.click(screen.getByTestId("agent-chat-send"));
+      await waitFor(() => screen.getByText("Reply to: question for B"));
+      const sends = gw.requests.filter((r) => r.path === "/api/v1/agent-chat/send");
+      expect(sends.length).toBe(1);
+      expect((sends[0]!.body as { session_id?: string; conversation_urn?: string }).conversation_urn).toBe(urnB);
+      expect((sends[0]!.body as { session_id?: string }).session_id).toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  it("P0-2: 'Use as draft' is gated on the active session belonging to the current conversation", async () => {
+    // If the drawer ever receives a session that belongs to another conversation
+    // (e.g. a stale in-flight response), it must render no turns and offer no
+    // draft insertion into the current (writable) conversation.
+    const urnA = "op://demo/conversation/conv-a";
+    const urnB = "op://demo/conversation/conv-b";
+    const gw = await startMock(
+      defaultState({
+        conversations: [
+          makeConversation({ urn: urnA, native_id: "conv-a", title: "Conversation A" }),
+          makeConversation({ urn: urnB, native_id: "conv-b", title: "Conversation B" }),
+        ],
+        messagesByUrn: {
+          [urnA]: [makeMessage(urnA, "hello from A")],
+          [urnB]: [makeMessage(urnB, "hello from B")],
+        },
+        sessions: [
+          {
+            id: "acs_a",
+            conversation_urn: urnA,
+            harness: "llm-api",
+            title: "A session",
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            turns: [
+              { role: "user", content: "what is A?", created_at_ms: 1 },
+              { role: "assistant", content: "REPLY_FROM_CONVERSATION_A", created_at_ms: 2 },
+            ],
+          },
+        ],
+      }),
+    );
+    const restore = bindFetch(gw.url);
+    try {
+      const view = renderWorkbench(urnA);
+      await waitFor(() => screen.getByTestId("agent-chat-toggle"));
+      fireEvent.click(screen.getByTestId("agent-chat-toggle"));
+      await waitFor(() => screen.getByText("REPLY_FROM_CONVERSATION_A"));
+      // On A (writable), the draft button is enabled and copies A's reply into A's composer.
+      const draftBtnA = screen.getByTestId("agent-chat-use-draft-1") as HTMLButtonElement;
+      expect(draftBtnA.disabled).toBe(false);
+      fireEvent.click(draftBtnA);
+      expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("REPLY_FROM_CONVERSATION_A");
+      // Now switch to B: A's session and draft are cleared; nothing from A reaches B's composer.
+      view.rerender(
+        <Workbench
+          channel="all"
+          sources={["demo"]}
+          selectedUrn={urnB}
+          onSelectConversation={() => undefined}
+          onApprovalRequired={() => undefined}
+          onToast={() => undefined}
+          refreshTick={0}
+        />,
+      );
+      await waitFor(() => expect(screen.queryByText("REPLY_FROM_CONVERSATION_A")).toBeNull());
+      expect(screen.queryAllByText("Use as draft").length).toBe(0);
+      await waitFor(() => expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(""));
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe("AMA & MR Review panel", () => {

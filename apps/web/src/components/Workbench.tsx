@@ -98,6 +98,9 @@ export function Workbench(props: WorkbenchProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // The conversation URN the composer draft currently belongs to. A draft is
+  // only ever applied while the workbench is still on that conversation.
+  const draftUrnRef = useRef<string | null>(null);
 
   const [memories, setMemories] = useState<ContextItem[]>([]);
   const [askOpen, setAskOpen] = useState(false);
@@ -195,6 +198,10 @@ export function Workbench(props: WorkbenchProps) {
     setNextCursor(null);
     setHasMore(false);
     setSendError(null);
+    // Cross-conversation isolation: a draft (e.g. one copied from Agent Chat)
+    // must never leak from the previous conversation into the next one.
+    draftUrnRef.current = null;
+    setDraft("");
     if (selectedUrn) void loadMessages(selectedUrn, selectedSourceId, false);
   }, [selectedUrn, selectedSourceId, loadMessages]);
 
@@ -267,6 +274,8 @@ export function Workbench(props: WorkbenchProps) {
     }
     const text = draft.trim();
     if (!text || sending) return;
+    // Refuse a draft that was produced for a different conversation.
+    if (draftUrnRef.current !== null && draftUrnRef.current !== selectedConversation.urn) return;
     setSending(true);
     setSendError(null);
     try {
@@ -604,7 +613,12 @@ export function Workbench(props: WorkbenchProps) {
                 conversationTitle={selectedConversation.title}
                 canWrite={canWrite}
                 onUseAsDraft={(text) => {
+                  // Cross-conversation guard: only accept a draft for the
+                  // conversation that is currently selected and writable.
+                  const currentUrn = selectedConversation.urn;
+                  if (currentUrn !== selectedUrn || !canWrite) return;
                   // Copy into the composer draft only (never auto-submit).
+                  draftUrnRef.current = currentUrn;
                   setDraft(text);
                   setSendError(null);
                 }}

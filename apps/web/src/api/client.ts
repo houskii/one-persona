@@ -296,13 +296,17 @@ export const api = {
     apiRequest<MrReviewResult>("/api/v1/ama/mr/run", { method: "POST", body: input }),
 
   // ---- Agent Chat sessions (Phase 6C) ----------------------------------
-  agentChatSessions: (params: { conversation_urn?: string; limit?: number } = {}) =>
-    apiRequest<{ items: AgentChatSession[] }>(`/api/v1/agent-chat/sessions${qs(params)}`),
-  agentChatSession: (id: string) => apiRequest<AgentChatSession>(`/api/v1/agent-chat/sessions/${encodeURIComponent(id)}`),
-  agentChatSend: (input: AgentChatSendInput) =>
-    apiRequest<AgentChatSendResponse>("/api/v1/agent-chat/send", { method: "POST", body: input }),
-  deleteAgentChatSession: (id: string) =>
-    apiRequest<{ id: string; removed: boolean }>(`/api/v1/agent-chat/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  agentChatSessions: (params: { conversation_urn?: string; limit?: number } = {}, signal?: AbortSignal) =>
+    apiRequest<{ items: AgentChatSession[] }>(`/api/v1/agent-chat/sessions${qs(params)}`, { ...(signal ? { signal } : {}) }),
+  agentChatSession: (id: string, signal?: AbortSignal) =>
+    apiRequest<AgentChatSession>(`/api/v1/agent-chat/sessions/${encodeURIComponent(id)}`, { ...(signal ? { signal } : {}) }),
+  agentChatSend: (input: AgentChatSendInput, signal?: AbortSignal) =>
+    apiRequest<AgentChatSendResponse>("/api/v1/agent-chat/send", { method: "POST", body: input, ...(signal ? { signal } : {}) }),
+  deleteAgentChatSession: (id: string, signal?: AbortSignal) =>
+    apiRequest<{ id: string; removed: boolean }>(`/api/v1/agent-chat/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      ...(signal ? { signal } : {}),
+    }),
 
   // ---- Mobile pairing & API keys --------------------------------------
   createPairingCode: (input: { label?: string; scopes?: string[] } = {}) =>

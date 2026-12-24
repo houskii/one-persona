@@ -47,53 +47,104 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const loadSessions = useCallback(async () => {
+  // ---- Cross-conversation isolation ----------------------------------------
+  // A monotonic generation counter identifies the current `conversationUrn`.
+  // Every async response (list / get / send / delete) captures the generation it
+  // started under and is DISCARDED if the conversation changed while in flight.
+  // A per-generation AbortController also aborts the previous conversation's
+  // in-flight requests. On a conversation switch the active session and the
+  // sessions list are cleared synchronously so stale turns can never bleed.
+  const generationRef = useRef(0);
+  const generationAbortRef = useRef<AbortController | null>(null);
+  const loadedIdRef = useRef<string | null>(null);
+  const conversationUrnRef = useRef(conversationUrn);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generationAbortRef.current?.abort();
+    };
+  }, []);
+
+  const isCurrent = useCallback(
+    (gen: number) => mountedRef.current && gen === generationRef.current && conversationUrnRef.current === conversationUrn,
+    [conversationUrn],
+  );
+
+  useEffect(() => {
+    // Conversation changed (or first mount): invalidate everything from the
+    // previous conversation, abort its in-flight requests, and clear the UI.
+    generationRef.current += 1;
+    conversationUrnRef.current = conversationUrn;
+    generationAbortRef.current?.abort();
+    generationAbortRef.current = new AbortController();
+    loadedIdRef.current = null;
+    newSessionRef.current = false;
+    setSessions([]);
+    setActiveId(null);
+    setActive(null);
+    setError(null);
+    setLoading(false);
+    setSending(false);
+  }, [conversationUrn]);
+
+  const loadSessions = useCallback(async (): Promise<void> => {
+    const gen = generationRef.current;
+    const signal = generationAbortRef.current?.signal;
     setLoading(true);
     try {
-      const res = await api.agentChatSessions({ conversation_urn: conversationUrn, limit: 20 });
+      const res = await api.agentChatSessions({ conversation_urn: conversationUrn, limit: 20 }, signal);
+      if (!isCurrent(gen)) return;
       const items = res.items ?? [];
       setSessions(items);
+      // Only auto-select a session on the current conversation's initial load.
       setActiveId((prev) => {
         if (prev && items.some((s) => s.id === prev)) return prev;
-        // Only auto-select a session on initial load, never after "New".
         return prev === null && !newSessionRef.current ? (items[0]?.id ?? null) : prev;
       });
     } catch (err) {
+      if (!isCurrent(gen)) return;
+      if ((err as Error)?.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Failed to load chat sessions");
     } finally {
-      setLoading(false);
+      if (isCurrent(gen)) setLoading(false);
     }
-  }, [conversationUrn]);
+  }, [conversationUrn, isCurrent]);
 
   useEffect(() => {
     void loadSessions();
-  }, [loadSessions]);
+  }, [conversationUrn, loadSessions]);
 
   // Load the selected session's turns. While a send just completed we already
   // hold the freshest session in state, so only fetch when the id changes.
-  const loadedIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeId) {
       setActive(null);
       loadedIdRef.current = null;
       return;
     }
+    const gen = generationRef.current;
+    const signal = generationAbortRef.current?.signal;
     let cancelled = false;
     void (async () => {
       try {
-        const s = await api.agentChatSession(activeId);
-        if (!cancelled && loadedIdRef.current !== activeId) {
+        const s = await api.agentChatSession(activeId, signal);
+        if (cancelled || !isCurrent(gen)) return;
+        if (loadedIdRef.current !== activeId && s.conversation_urn === conversationUrn) {
           loadedIdRef.current = activeId;
           setActive(s);
         }
       } catch {
-        if (!cancelled && loadedIdRef.current !== activeId) setActive(null);
+        if (cancelled || !isCurrent(gen)) return;
+        if (loadedIdRef.current !== activeId) setActive(null);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, conversationUrn, isCurrent]);
 
   const startNew = () => {
     newSessionRef.current = true;
@@ -106,14 +157,21 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
   const send = async () => {
     const text = message.trim();
     if (!text || sending) return;
+    const gen = generationRef.current;
+    const urn = conversationUrn;
+    const sessionId = activeId;
     setSending(true);
     setError(null);
     try {
       const res = await api.agentChatSend({
-        conversation_urn: conversationUrn,
+        conversation_urn: urn,
         message: text,
-        ...(activeId ? { session_id: activeId } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
       });
+      // Stale response (conversation switched while in flight): discard it.
+      if (!isCurrent(gen)) return;
+      // Never adopt a session that belongs to another conversation.
+      if (res.session.conversation_urn !== urn) return;
       setActive(res.session);
       setActiveId(res.session.id);
       newSessionRef.current = false;
@@ -124,34 +182,51 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
       await loadSessions();
       return;
     } catch (err) {
+      if (!isCurrent(gen)) return;
+      if ((err as Error)?.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Agent Chat request failed");
     }
-    setSending(false);
+    if (isCurrent(gen)) setSending(false);
   };
 
   const removeSession = async (id: string) => {
+    const gen = generationRef.current;
     try {
-      await api.deleteAgentChatSession(id);
+      await api.deleteAgentChatSession(id, generationAbortRef.current?.signal);
+      if (!isCurrent(gen)) return;
       if (activeId === id) {
+        loadedIdRef.current = null;
         setActiveId(null);
         setActive(null);
       }
       await loadSessions();
     } catch (err) {
+      if (!isCurrent(gen)) return;
+      if ((err as Error)?.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Failed to delete session");
     }
   };
+
+  // The active session MUST belong to the currently selected conversation;
+  // otherwise its turns are stale/foreign and must never be rendered or used
+  // as a draft for the wrong conversation.
+  const sessionMatchesConversation = active !== null && active.conversation_urn === conversationUrn;
+  const canUseDraft = canWrite && sessionMatchesConversation;
 
   const useDraft = (turn: AgentChatTurn) => {
     if (!canWrite) {
       onToast?.("This source is read-only — the draft cannot be applied.");
       return;
     }
+    if (!sessionMatchesConversation) {
+      onToast?.("This reply belongs to a different conversation — the draft cannot be applied.");
+      return;
+    }
     onUseAsDraft(turn.content);
     onToast?.("Copied to the composer draft — review before sending.");
   };
 
-  const turns: AgentChatTurn[] = active?.turns ?? [];
+  const turns: AgentChatTurn[] = sessionMatchesConversation ? active.turns : [];
 
   return (
     <div className="wb-agentchat-drawer" data-testid="agent-chat-drawer" role="dialog" aria-label="Agent Chat">
@@ -229,8 +304,14 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
                   type="button"
                   className="wb-btn sm"
                   onClick={() => useDraft(t)}
-                  disabled={!canWrite}
-                  title={canWrite ? "Copy this reply into the composer draft" : "Composer is locked (read-only)"}
+                  disabled={!canUseDraft}
+                  title={
+                    !canWrite
+                      ? "Composer is locked (read-only)"
+                      : !sessionMatchesConversation
+                        ? "This reply belongs to a different conversation"
+                        : "Copy this reply into the composer draft"
+                  }
                   data-testid={`agent-chat-use-draft-${idx}`}
                 >
                   Use as draft

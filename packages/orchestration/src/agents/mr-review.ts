@@ -22,9 +22,9 @@
  *  - An injectable `executor` makes all calls deterministic in tests; the
  *    default executor is never invoked unless the adapter actually runs.
  */
-import { spawn } from "node:child_process";
 import { isAbsolute, join } from "node:path";
 import { accessSync, constants as fsConstants } from "node:fs";
+import { spawnProcessGroup } from "../util/process.js";
 
 export const DEFAULT_MR_BASE_URL = "https://devops.example.com";
 export const DEFAULT_MR_CLI = "mr-cli";
@@ -213,80 +213,95 @@ function resolveExecutable(cli: string, env: NodeJS.ProcessEnv): string | null {
 
 /**
  * Default executor: spawn the CLI with an explicit argv and `shell: false`,
- * detached in its own process group, and tear the whole group down on
- * timeout/abort (SIGTERM -> grace -> SIGKILL).
+ * detached in its own process group (via the shared `spawnProcessGroup`
+ * helper), and tear the WHOLE group down on timeout/abort
+ * (SIGTERM -> grace -> SIGKILL until `groupAlive(-pid)` is false).
+ *
+ * Critically, the promise does NOT resolve when the direct child exits after a
+ * timeout/abort: it awaits `proc.terminate()` first, so no grandchild left in
+ * the process group survives past resolution.
  */
 export const spawnMrExecutor: MrCommandExecutor = (spec) => {
   return new Promise<MrCommandResult>((resolve) => {
-    const isPosix = process.platform !== "win32";
     let stdout = "";
     let stderr = "";
     let settled = false;
     let timedOut = false;
     let aborted = false;
-    let killTimer: NodeJS.Timeout | null = null;
-    let hardTimer: NodeJS.Timeout | null = null;
+    let terminating = false;
+    let terminatePromise: Promise<void> | null = null;
 
-    const child = spawn(spec.command, spec.args, {
-      shell: false,
-      detached: isPosix,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+    const proc = spawnProcessGroup({
+      command: spec.command,
+      args: spec.args,
       env: process.env,
+      killGraceMs: 500,
     });
-    child.stdout?.on("data", (chunk: Buffer) => {
+    proc.child.stdout?.on("data", (chunk: Buffer) => {
       if (stdout.length < 512 * 1024) stdout += chunk.toString("utf8");
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
+    proc.child.stderr?.on("data", (chunk: Buffer) => {
       if (stderr.length < 512 * 1024) stderr += chunk.toString("utf8");
     });
-    const signalGroup = (sig: NodeJS.Signals): void => {
-      const pid = child.pid;
-      if (pid === undefined) return;
-      try {
-        if (isPosix) process.kill(-pid, sig);
-        else child.kill(sig);
-      } catch {
-        /* already gone */
-      }
-    };
+
     const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
       if (settled) return;
       settled = true;
-      if (killTimer) clearTimeout(killTimer);
-      if (hardTimer) clearTimeout(hardTimer);
+      clearTimeout(timer);
       spec.signal?.removeEventListener("abort", onAbort);
       resolve({ exitCode, signal, stdout, stderr });
     };
+
+    // Start whole-group teardown and resolve ONLY once it completes, so the
+    // caller never observes surviving grandchildren past this promise.
+    const beginTerminate = (): Promise<void> => {
+      if (terminatePromise) return terminatePromise;
+      terminating = true;
+      terminatePromise = proc
+        .terminate()
+        .catch(() => undefined)
+        .then(() => undefined);
+      return terminatePromise;
+    };
+
     const onAbort = (): void => {
       aborted = true;
-      signalGroup("SIGTERM");
-      killTimer = setTimeout(() => signalGroup("SIGKILL"), 250);
-      killTimer.unref?.();
+      void beginTerminate().then(() => finish(null, "SIGKILL"));
     };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      signalGroup("SIGTERM");
-      killTimer = setTimeout(() => signalGroup("SIGKILL"), 500);
-      killTimer.unref?.();
-      hardTimer = setTimeout(() => finish(null, "SIGKILL"), 2000);
-      hardTimer.unref?.();
+      void beginTerminate().then(() => finish(null, "SIGKILL"));
     }, Math.max(1, spec.timeoutMs));
     timer.unref?.();
-    child.once("error", () => {
+
+    proc.child.once("error", () => {
       clearTimeout(timer);
       finish(null, null);
     });
-    child.once("close", (code, signal) => {
+    proc.child.once("close", (code, signal) => {
       clearTimeout(timer);
-      // If we killed the group for timeout/abort, prefer a null exit code when not exited cleanly.
-      if (timedOut || aborted) finish(null, signal ?? "SIGKILL");
-      else finish(code, signal);
+      if (aborted || terminating) {
+        // Never resolve before the whole process group is fully torn down,
+        // even though the direct child has already exited.
+        void beginTerminate().then(() => finish(null, signal ?? "SIGKILL"));
+        return;
+      }
+      // Normal completion: the process group may still hold stragglers that
+      // inherited the group; make sure none survive before resolving.
+      if (proc.isAlive()) {
+        void beginTerminate().then(() => finish(code, signal));
+        return;
+      }
+      finish(code, signal);
     });
+
     if (spec.signal) {
       if (spec.signal.aborted) onAbort();
       else spec.signal.addEventListener("abort", onAbort, { once: true });
     }
+    // `timedOut` is intentionally only used by the teardown resolution paths above.
+    void timedOut;
   });
 };
 
@@ -300,6 +315,7 @@ const DEFAULT_VERIFY_DELAYS_MS = [0, 1000, 2000];
 
 /** Safe messages keyed by bounded error code (mirrors v1 `ReviewError` copy). */
 const SAFE_MESSAGE: Record<string, string> = {
+  invalid_kind: "Invalid MR review action.",
   invalid_mr_target: "Reference a message containing exactly one MR link, or paste the link directly after the command.",
   cli_not_found: "The MR review CLI is not available on this host.",
   safety_policy_confirmation: "The MR review CLI requires manual confirmation.",
@@ -355,7 +371,19 @@ export class MrReviewAdapter {
    * `review-status` with bounded polling.
    */
   async run(params: MrReviewRunParams): Promise<MrReviewResult> {
-    const kind = params.kind;
+    const rawKind = (params as { kind?: unknown }).kind;
+    // Strict kind validation BEFORE any CLI call: an invalid kind must NEVER
+    // fall through into the `mr_approve` write path.
+    if (rawKind !== "mr_status" && rawKind !== "mr_approve") {
+      return {
+        ok: false,
+        kind: rawKind as MrActionKind,
+        outcome: "error",
+        message: SAFE_MESSAGE.invalid_kind ?? "Invalid MR review action.",
+        error: "invalid_kind",
+      };
+    }
+    const kind: MrActionKind = rawKind;
     const preview = params.preview === true;
     const signal = params.signal;
     const started = Date.now();

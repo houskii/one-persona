@@ -37,6 +37,16 @@ const MAX_HARNESS_LEN = 80;
 const MAX_CONVERSATION_URN = 300;
 const MAX_SOURCE_ID = 80;
 
+/**
+ * Harnesses that may be invoked from `POST /api/v1/agent-chat/send` by default.
+ *
+ * The chat endpoint only requires `context:read + memory:write` scopes, so it
+ * MUST NOT be able to launch arbitrary host CLI agents (`codex`, `claude`,
+ * `dsh`, `cli`, ...). Deployments that legitimately need a host adapter must
+ * opt in explicitly via `AgentChatOptions.allowedHarnesses` at server startup.
+ */
+export const DEFAULT_ALLOWED_CHAT_HARNESSES: readonly string[] = ["llm-api"];
+
 export type AgentChatRole = "user" | "assistant";
 
 export interface AgentChatTurn {
@@ -102,6 +112,13 @@ export interface AgentChatOptions {
   agentPool?: AgentPool;
   /** Preferred adapters to try, in order, when `harness` is not given. */
   defaultAdapters?: string[];
+  /**
+   * Harness ids that `send()` may invoke (default `["llm-api"]`). Any requested
+   * (or default) harness outside this allowlist is rejected with
+   * `AgentChatValidationError`. Only override from trusted server-startup
+   * config — never from a request body.
+   */
+  allowedHarnesses?: string[];
   /** Explicit responder (overrides the AgentPool + deterministic fallback). */
   responder?: AgentChatResponder;
   /** Optional clock (tests). */
@@ -136,6 +153,7 @@ export class AgentChatManager {
   private readonly agentPool: AgentPool | undefined;
   private readonly responder: AgentChatResponder | undefined;
   private readonly defaultAdapters: string[];
+  private readonly allowedHarnesses: string[];
   private readonly now: () => number;
   private readonly timeoutMs: number;
   private readonly stateFilePath: string;
@@ -148,6 +166,10 @@ export class AgentChatManager {
     this.agentPool = options.agentPool;
     this.responder = options.responder;
     this.defaultAdapters = options.defaultAdapters ?? ["llm-api"];
+    this.allowedHarnesses =
+      options.allowedHarnesses !== undefined
+        ? options.allowedHarnesses.map((h) => h.trim()).filter((h) => h !== "")
+        : [...DEFAULT_ALLOWED_CHAT_HARNESSES];
     this.now = options.now ?? (() => Date.now());
     this.timeoutMs = Math.max(1, options.timeoutMs ?? 60_000);
     this.stateFilePath = statePath(options.stateDir, AGENT_CHAT_FILE);
@@ -251,43 +273,42 @@ export class AgentChatManager {
       throw new AgentChatValidationError(`count must be an integer in [${AGENT_CHAT_COUNT_MIN}, ${AGENT_CHAT_COUNT_MAX}]`);
     }
     const harness = resolveHarnessName(params.harness ?? this.defaultAdapters[0] ?? "llm-api");
+    this.assertHarnessAllowed(harness);
     const sourceId = typeof params.source_id === "string" && params.source_id.trim() !== "" ? params.source_id.trim().slice(0, MAX_SOURCE_ID) : undefined;
 
-    // Locate or create the target session in a candidate map (no memory mutation yet).
-    const next = this.cloneSessions();
+    // ---- PHASE 1: read-only snapshot & validation (NO awaits, NO writes) ----
+    // Never clone `this.sessions` across an await: concurrent `send()` calls
+    // (or a `deleteSession()`) would then race on a stale snapshot and
+    // overwrite each other. The clone happens only inside the commit phase.
     const nowMs = this.now();
-    let session: AgentChatSession;
+    const requestedSessionId = params.session_id !== undefined && params.session_id !== "" ? params.session_id : undefined;
+    let priorTurns: AgentChatTurn[];
+    let sessionId: string;
+    let effectiveHarness = harness;
     let created = false;
-    if (params.session_id) {
-      const existing = next.get(params.session_id);
+    let snapshotUpdatedAt = nowMs;
+
+    if (requestedSessionId) {
+      const existing = this.sessions.get(requestedSessionId);
       if (!existing) throw new AgentChatNotFoundError("agent chat session not found");
       if (existing.conversation_urn !== conversationUrn) {
         throw new AgentChatValidationError("session belongs to a different conversation");
       }
-      session = existing;
-      if (params.harness) session.harness = harness;
+      // A harness already pinned on the session must also be allowed (an old
+      // session persisted under a broader allowlist cannot bypass the current one).
+      this.assertHarnessAllowed(existing.harness);
+      priorTurns = existing.turns.map((t) => ({ ...t }));
+      sessionId = existing.id;
+      effectiveHarness = params.harness ? harness : existing.harness;
+      snapshotUpdatedAt = existing.updated_at_ms;
     } else {
-      session = {
-        id: this.nextSessionId(nowMs),
-        conversation_urn: conversationUrn,
-        ...(sourceId ? { source_id: sourceId } : {}),
-        harness,
-        title: deriveTitle(message),
-        created_at_ms: nowMs,
-        updated_at_ms: nowMs,
-        turns: [],
-      };
-      next.set(session.id, session);
+      sessionId = this.nextSessionId(nowMs);
+      priorTurns = [];
       created = true;
-      // Bound the session count: evict oldest-updated sessions.
-      if (next.size > MAX_SESSIONS) {
-        const ordered = [...next.values()].sort((a, b) => a.updated_at_ms - b.updated_at_ms);
-        for (const s of ordered.slice(0, next.size - MAX_SESSIONS)) next.delete(s.id);
-      }
     }
 
-    const priorTurns = session.turns.map((t) => ({ ...t }));
     const userTurn: AgentChatTurn = { role: "user", content: message, created_at_ms: nowMs };
+    // ---- PHASE 2: awaits (grounding + reply generation) — no state mutation ----
     const grounding = await this.fetchGrounding(conversationUrn, sourceId, count, params.message_ids);
 
     // Produce the reply using the prior turns (not including the new user turn twice).
@@ -296,7 +317,7 @@ export class AgentChatManager {
       question: message,
       turns: [...priorTurns, userTurn],
       context: grounding,
-      ...(session.harness ? { harness: session.harness } : {}),
+      ...(effectiveHarness ? { harness: effectiveHarness } : {}),
     });
 
     const replyText = produced.text.trim().slice(0, MAX_CHAT_REPLY_CHARS);
@@ -306,12 +327,53 @@ export class AgentChatManager {
       created_at_ms: this.now(),
       ...(produced.harness ? { harness: produced.harness } : {}),
     };
-    session.turns.push(userTurn, replyTurn);
-    if (session.turns.length > MAX_TURNS_PER_SESSION) {
-      session.turns = session.turns.slice(-MAX_TURNS_PER_SESSION);
+
+    // ---- PHASE 3: commit — clone the CURRENT `this.sessions` and merge ----
+    // Any concurrent send/delete that landed while we were awaiting is
+    // preserved; only our own turn (or new session) is merged on top.
+    const next = this.cloneSessions();
+    let session: AgentChatSession;
+    if (requestedSessionId) {
+      const existing = next.get(requestedSessionId);
+      if (!existing) {
+        // The session was deleted while send() was in flight: never resurrect it.
+        throw new AgentChatValidationError("session was deleted");
+      }
+      if (existing.conversation_urn !== conversationUrn) {
+        throw new AgentChatValidationError("session belongs to a different conversation");
+      }
+      session = existing;
+      if (params.harness) session.harness = harness;
+      session.turns.push(userTurn, replyTurn);
+      if (session.turns.length > MAX_TURNS_PER_SESSION) {
+        session.turns = session.turns.slice(-MAX_TURNS_PER_SESSION);
+      }
+      // Preserve a concurrent update that advanced updated_at_ms beyond our snapshot.
+      session.updated_at_ms = Math.max(this.now(), snapshotUpdatedAt);
+    } else {
+      session = {
+        id: sessionId,
+        conversation_urn: conversationUrn,
+        ...(sourceId ? { source_id: sourceId } : {}),
+        harness,
+        title: deriveTitle(message),
+        created_at_ms: nowMs,
+        updated_at_ms: this.now(),
+        turns: [userTurn, replyTurn],
+      };
+      if (session.turns.length > MAX_TURNS_PER_SESSION) {
+        session.turns = session.turns.slice(-MAX_TURNS_PER_SESSION);
+      }
+      next.set(session.id, session);
+      // Bound the session count: evict oldest-updated sessions (never the new one).
+      if (next.size > MAX_SESSIONS) {
+        const ordered = [...next.values()].sort((a, b) => a.updated_at_ms - b.updated_at_ms);
+        for (const s of ordered.slice(0, next.size - MAX_SESSIONS)) {
+          if (s.id === session.id) continue;
+          next.delete(s.id);
+        }
+      }
     }
-    session.updated_at_ms = this.now();
-    if (created) session.title = deriveTitle(message);
 
     // Persist BEFORE mutating in-memory state: a disk error leaves memory untouched.
     this.commit(next);
@@ -322,6 +384,13 @@ export class AgentChatManager {
       method: produced.method,
     });
     return { session: cloneSession(session), reply: { ...replyTurn }, method: produced.method };
+  }
+
+  /** Reject any harness not present in the startup allowlist. */
+  private assertHarnessAllowed(harness: string): void {
+    if (!this.allowedHarnesses.includes(harness)) {
+      throw new AgentChatValidationError(`harness "${harness}" is not allowed for agent chat`);
+    }
   }
 
   private nextSessionId(nowMs: number): string {
@@ -409,6 +478,9 @@ export class AgentChatManager {
     if (harness) candidates.push(harness);
     for (const id of this.defaultAdapters) if (!candidates.includes(id)) candidates.push(id);
     for (const id of candidates) {
+      // Defense in depth: never resolve a host CLI adapter outside the allowlist
+      // (e.g. a stale session whose harness predates a tightened allowlist).
+      if (!this.allowedHarnesses.includes(id)) continue;
       const adapter = pool.getAdapter(id);
       if (!adapter) continue;
       try {

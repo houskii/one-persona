@@ -69,10 +69,12 @@ export interface OrchestratorOptions {
     runTimeoutMs?: number;
     harnessCacheTtlMs?: number;
   };
-  /** Agent chat options (explicit responder, default adapters, timeout). */
+  /** Agent chat options (explicit responder, default adapters, harness allowlist, timeout). */
   agentChat?: {
     responder?: AgentChatResponder;
     defaultAdapters?: string[];
+    /** Explicit harness allowlist (server-startup config only; default `["llm-api"]`). */
+    allowedHarnesses?: string[];
     timeoutMs?: number;
   };
   /** Optional additional EventPump subscribers. */
@@ -211,6 +213,7 @@ export class Orchestrator {
       agentPool: this.agentPool,
       ...(options.agentChat?.responder ? { responder: options.agentChat.responder } : {}),
       ...(options.agentChat?.defaultAdapters ? { defaultAdapters: options.agentChat.defaultAdapters } : {}),
+      ...(options.agentChat?.allowedHarnesses !== undefined ? { allowedHarnesses: options.agentChat.allowedHarnesses } : {}),
       ...(options.agentChat?.timeoutMs !== undefined ? { timeoutMs: options.agentChat.timeoutMs } : {}),
       ...(options.now ? { now: options.now } : {}),
     });

@@ -9,6 +9,10 @@
  *  - raw CLI stdout/stderr never echoed into results or errors;
  *  - CLI failure classification (safety policy / manual confirmation).
  */
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -18,6 +22,7 @@ import {
   MrReviewAdapter,
   extractMrTarget,
   readMrReviewConfig,
+  spawnMrExecutor,
   type MrCommandResult,
   type MrCommandSpec,
 } from "../src/index.js";
@@ -241,5 +246,85 @@ describe("MR review adapter execution", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toBe("invalid_mr_target");
     expect(calls.length).toBe(0);
+  });
+
+  it("P0-3: invalid kind never falls through into mr_approve and never invokes the CLI", async () => {
+    const calls: string[][] = [];
+    const adapter = new MrReviewAdapter({
+      executor: async (spec) => {
+        calls.push([spec.command, ...spec.args]);
+        return userinfo;
+      },
+    });
+    for (const badKind of ["mr_approve_typo", "approve", "", undefined, null, 123]) {
+      const res = await adapter.run({ kind: badKind as never, query: MR_URL, confirm: true });
+      expect(res.ok).toBe(false);
+      expect(res.outcome).toBe("error");
+      expect(res.error).toBe("invalid_kind");
+      expect(res.write_attempted).toBeUndefined();
+    }
+    // No CLI call at all (not even auth preflight / approve).
+    expect(calls.length).toBe(0);
+    expect(calls.some((c) => c.includes("approve"))).toBe(false);
+  });
+});
+
+describe("MR review executor process-group teardown", () => {
+  it("P0-3: a spawned script that forks a background grandchild and times out leaves zero live processes in its group", async () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(join(tmpdir(), "mr-procgroup-"));
+    try {
+      // The child records its own PID and spawns a grandchild sleeping for 60s,
+      // then waits forever, so the whole tree must be torn down by the executor.
+      const pidFile = join(dir, "pids.txt");
+      const script = join(dir, "hang.sh");
+      writeFileSync(
+        script,
+        [
+          "#!/bin/sh",
+          `echo $$ >> ${pidFile}`,
+          // Fork a grandchild in the same process group that would outlive us.
+          `(echo $$ >> ${pidFile}; sleep 60) &`,
+          // Keep the direct child alive too.
+          "sleep 60",
+        ].join("\n"),
+      );
+      chmodSync(script, 0o755);
+      const result = await spawnMrExecutor({
+        command: "/bin/sh",
+        args: [script],
+        timeoutMs: 300,
+      });
+      expect(result.exitCode).toBeNull();
+      // Give the filesystem a brief moment to flush the grandchild's PID.
+      await new Promise((r) => setTimeout(r, 100));
+      const pids = readFileSync(pidFile, "utf8")
+        .split(/\s+/)
+        .map((x) => Number.parseInt(x, 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      expect(pids.length).toBeGreaterThanOrEqual(2);
+      for (const pid of pids) {
+        // Signal 0 probe: the process must be gone (ESRCH), NOT alive.
+        let alive = true;
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          alive = code === "EPERM";
+        }
+        expect(alive).toBe(false);
+      }
+      // The whole process group must be gone too (negative-pid probe).
+      const groupLeader = pids[0]!;
+      let groupAlive = true;
+      try {
+        process.kill(-groupLeader, 0);
+      } catch {
+        groupAlive = false;
+      }
+      expect(groupAlive).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

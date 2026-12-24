@@ -357,6 +357,194 @@ describe("AMA engine", () => {
     const after = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama x", query: "x" });
     expect(after.status).toBe("stopped");
   });
+
+  // -------------------------------------------------------------------------
+  // P0-4: config.enabled / rule.enabled / conversation_urns allowlist are
+  // enforced even when rule_id is passed explicitly.
+  // -------------------------------------------------------------------------
+
+  it("explicit rule_id is rejected when the rule is disabled, globally disabled, or outside the allowlist", async () => {
+    const dir = tempDir("ama-explicit-");
+    const gw = new InMemoryGateway();
+    const engine = new AmaEngine({
+      gateway: gw,
+      stateDir: dir,
+      rules: [
+        makeRule({ id: "off", name: "Disabled", trigger_prefix: "/off", enabled: false, post_reply: false }),
+        makeRule({ id: "scoped", name: "Scoped", trigger_prefix: "/scoped", conversation_urns: ["op://demo/conversation/other"], post_reply: false }),
+        makeRule({ id: "live", name: "Live", trigger_prefix: "/live", post_reply: false }),
+      ],
+    });
+    // Disabled rule: explicit rule_id must be rejected (no_matching_rule).
+    const disabled = await engine.executeTrigger({
+      conversation_urn: CONV,
+      source_id: "demo",
+      message: "/off hi",
+      query: "hi",
+      rule_id: "off",
+    });
+    expect(disabled.status).toBe("failed");
+    expect(disabled.error_code).toBe("no_matching_rule");
+
+    // Out-of-allowlist conversation: explicit rule_id must be rejected.
+    const outside = await engine.executeTrigger({
+      conversation_urn: CONV,
+      source_id: "demo",
+      message: "/scoped hi",
+      query: "hi",
+      rule_id: "scoped",
+    });
+    expect(outside.status).toBe("failed");
+    expect(outside.error_code).toBe("no_matching_rule");
+    // The allowlisted conversation still works via explicit rule_id.
+    const inside = await engine.executeTrigger({
+      conversation_urn: "op://demo/conversation/other",
+      source_id: "demo",
+      message: "/scoped hi",
+      query: "hi",
+      rule_id: "scoped",
+    });
+    expect(inside.status).toBe("completed");
+
+    // Globally disabled: explicit rule_id must be rejected.
+    engine.updateConfig({ enabled: false });
+    const globallyOff = await engine.executeTrigger({
+      conversation_urn: CONV,
+      source_id: "demo",
+      message: "/live hi",
+      query: "hi",
+      rule_id: "live",
+    });
+    expect(globallyOff.status).toBe("failed");
+    expect(globallyOff.error_code).toBe("no_matching_rule");
+  });
+
+  // -------------------------------------------------------------------------
+  // P0-5: session queue cleanup, active-run eviction protection, atomic
+  // staged eviction, and L4-accepted restart recovery.
+  // -------------------------------------------------------------------------
+
+  it("cleans up the per-session promise queue map after every settled run", async () => {
+    const dir = tempDir("ama-queue-");
+    const gw = new InMemoryGateway();
+    const pool = new AgentPool({ adapters: [new EchoAgent("echo")] });
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, agentPool: pool, rules: [makeRule({ post_reply: false })] });
+    await engine.executeTrigger({ conversation_urn: "op://demo/conversation/q1", source_id: "demo", message: "/ama one", query: "one" });
+    expect(engine.sessionQueueSize()).toBe(0);
+    for (let i = 0; i < 5; i += 1) {
+      await engine.executeTrigger({ conversation_urn: `op://demo/conversation/q${i + 2}`, source_id: "demo", message: "/ama x", query: "x" });
+    }
+    expect(engine.sessionQueueSize()).toBe(0);
+  });
+
+  it("201 concurrent runs never evict the active run (it stays stoppable via stopRun)", async () => {
+    const dir = tempDir("ama-evict-");
+    const gw = new InMemoryGateway();
+    // One slow adapter (the active run) plus an instant one to fill the history.
+    const slow = new EchoAgent("slow");
+    slow.delayMs = 5_000;
+    const pool = new AgentPool({ adapters: [slow, new EchoAgent("echo")] });
+    const engine = new AmaEngine({
+      gateway: gw,
+      stateDir: dir,
+      agentPool: pool,
+      rules: [makeRule({ id: "slow", harness: "slow", post_reply: false }), makeRule({ id: "fast", trigger_prefix: "/fast", harness: "echo", post_reply: false })],
+    });
+    // Start the slow active run first.
+    const pending = engine.executeTrigger({ conversation_urn: "op://demo/conversation/slow", source_id: "demo", message: "/ama wait", query: "wait" });
+    await waitFor(() => engine.listRuns(1).some((r) => r.status === "running"));
+    const activeId = engine.listRuns(10).find((r) => r.status === "running")!.run_id;
+    // Fill the retained history past MAX_RETAINED_RUNS with completed runs.
+    for (let i = 0; i < 210; i += 1) {
+      await engine.executeTrigger({ conversation_urn: `op://demo/conversation/f${i}`, source_id: "demo", message: `/fast q${i}`, query: `q${i}`, rule_id: "fast" });
+    }
+    // The active run was NEVER evicted, so stopRun can still locate it.
+    expect(engine.getRun(activeId)?.status).toBe("running");
+    expect(engine.stopRun(activeId)).toBe(true);
+    const run = await pending;
+    expect(run.status).toBe("stopped");
+    expect(engine.listRuns(MAX_RETAINED_RUNS + 10).length).toBeLessThanOrEqual(MAX_RETAINED_RUNS);
+  });
+
+  it("disk write failure leaves the in-memory run history intact (staged eviction rollback)", async () => {
+    const dir = tempDir("ama-diskfail-");
+    const gw = new InMemoryGateway();
+    const pool = new AgentPool({ adapters: [new EchoAgent("echo")] });
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, agentPool: pool, rules: [makeRule({ post_reply: false })] });
+    // Fill right up to the cap so the next run must evict a completed run.
+    for (let i = 0; i < MAX_RETAINED_RUNS; i += 1) {
+      await engine.executeTrigger({ conversation_urn: `op://demo/conversation/r${i}`, source_id: "demo", message: `/ama q${i}`, query: `q${i}` });
+    }
+    const before = engine.listRuns(MAX_RETAINED_RUNS + 10).map((r) => r.run_id).sort();
+    expect(before.length).toBe(MAX_RETAINED_RUNS);
+    // Make the state directory unwritable so the atomic write fails.
+    chmodSync(dir, 0o500);
+    try {
+      let threw = false;
+      try {
+        await engine.executeTrigger({ conversation_urn: "op://demo/conversation/extra", source_id: "demo", message: "/ama extra", query: "extra" });
+      } catch {
+        threw = true;
+      }
+      // On platforms where root ignores chmod, skip the assertion rather than false-fail.
+      if (threw) {
+        const after = engine.listRuns(MAX_RETAINED_RUNS + 10).map((r) => r.run_id).sort();
+        // No run was evicted (the eviction was staged, never committed to memory).
+        expect(after).toEqual(before);
+      }
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  it("restart recovery preserves an accepted L4 write as completed instead of failed", async () => {
+    const dir = tempDir("ama-restart-");
+    const gw = new InMemoryGateway();
+    // Persist a run that was left "running" with an accepted L4 action_result.
+    const state = {
+      version: 1,
+      updated_at_ms: 1,
+      enabled: true,
+      reply_limit: 200,
+      rules: [makeRule()],
+      runs: [
+        {
+          run_id: "run_accepted",
+          conversation_urn: CONV,
+          source_id: "demo",
+          rule_id: "demo",
+          rule_name: "Demo Q&A",
+          harness: "echo",
+          query: "q",
+          session_key: "sk",
+          status: "running",
+          reply: "hello",
+          l4_outcome: "accepted",
+          action_result: "accepted",
+          started_at_ms: 1,
+        },
+        {
+          run_id: "run_interrupted",
+          conversation_urn: CONV,
+          source_id: "demo",
+          rule_id: "demo",
+          rule_name: "Demo Q&A",
+          harness: "echo",
+          query: "q2",
+          session_key: "sk2",
+          status: "running",
+          reply: "world",
+          started_at_ms: 2,
+        },
+      ],
+    };
+    writeFileSync(join(dir, "ama.json"), JSON.stringify(state));
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir });
+    expect(engine.getRun("run_accepted")?.status).toBe("completed");
+    // A truly interrupted run with no L4 acceptance is still marked failed.
+    expect(engine.getRun("run_interrupted")?.status).toBe("failed");
+    expect(engine.getRun("run_interrupted")?.error_code).toBe("interrupted");
+  });
 });
 
 // ===========================================================================
@@ -445,7 +633,14 @@ describe("Agent Chat manager", () => {
     expect(seen).toEqual(["ping"]);
 
     const pool = new AgentPool({ adapters: [new EchoAgent("echo")] });
-    const chat2 = new AgentChatManager({ gateway: gw, stateDir: tempDir("chat-pool-"), agentPool: pool, defaultAdapters: ["echo"] });
+    const chat2 = new AgentChatManager({
+      gateway: gw,
+      stateDir: tempDir("chat-pool-"),
+      agentPool: pool,
+      defaultAdapters: ["echo"],
+      // Explicit startup-config opt-in: `echo` is not in the default allowlist.
+      allowedHarnesses: ["echo"],
+    });
     const res2 = await chat2.send({ conversation_urn: CONV, message: "pool question" });
     expect(res2.method).toBe("agent");
     expect(res2.reply.content).toContain("ANSWER:");
@@ -497,6 +692,111 @@ describe("Agent Chat manager", () => {
       await chat.send({ conversation_urn: `op://demo/conversation/bulk-${i}`, message: `q${i}` });
     }
     expect(chat.listSessions(undefined, MAX_SESSIONS + 50).length).toBeLessThanOrEqual(MAX_SESSIONS);
+  });
+
+  // -------------------------------------------------------------------------
+  // P0-1 regressions: stale-snapshot race, delete-during-send, harness allowlist
+  // -------------------------------------------------------------------------
+
+  it("two concurrent send() calls on different sessions both survive (no stale-snapshot overwrite)", async () => {
+    const dir = tempDir("chat-race-");
+    const gw = seedGateway();
+    // Gate the reply generator so both sends are in flight simultaneously.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chat = new AgentChatManager({
+      gateway: gw,
+      stateDir: dir,
+      responder: async (input) => {
+        await gate;
+        return `reply:${input.question}`;
+      },
+    });
+    // Two different conversations => two different sessions.
+    const pA = chat.send({ conversation_urn: CONV, message: "question A" });
+    const pB = chat.send({ conversation_urn: "op://demo/conversation/conv-2", message: "question B" });
+    // Give both calls a tick to reach the gated responder.
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [a, b] = await Promise.all([pA, pB]);
+    expect(a.session.id).not.toBe(b.session.id);
+    // Both sessions must be present with their own turns (neither clobbered).
+    const sessA = chat.getSession(a.session.id)!;
+    const sessB = chat.getSession(b.session.id)!;
+    expect(sessA.turns.some((t) => t.content === "question A")).toBe(true);
+    expect(sessA.turns.some((t) => t.content === "question B")).toBe(false);
+    expect(sessB.turns.some((t) => t.content === "question B")).toBe(true);
+    expect(sessB.turns.some((t) => t.content === "question A")).toBe(false);
+    // Both persisted.
+    const reloaded = new AgentChatManager({ gateway: gw, stateDir: dir });
+    expect(reloaded.getSession(a.session.id)).toBeDefined();
+    expect(reloaded.getSession(b.session.id)).toBeDefined();
+  });
+
+  it("deleteSession() during an in-flight send() is NOT resurrected", async () => {
+    const dir = tempDir("chat-delete-race-");
+    const gw = seedGateway();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const chat = new AgentChatManager({
+      gateway: gw,
+      stateDir: dir,
+      responder: async (input) => {
+        // Only the in-flight send is gated; the seed send returns immediately.
+        if (input.question === "in flight") {
+          started();
+          await gate;
+        }
+        return "late reply";
+      },
+    });
+    const first = await chat.send({ conversation_urn: CONV, message: "seed session" });
+    const sessionId = first.session.id;
+    const pending = chat.send({ conversation_urn: CONV, session_id: sessionId, message: "in flight" });
+    await startedPromise;
+    // Delete while send() is awaiting the reply.
+    expect(chat.deleteSession(sessionId)).toBe(true);
+    release();
+    await expect(pending).rejects.toThrow(/session was deleted/);
+    // The session must stay deleted (not resurrected by the in-flight send).
+    expect(chat.getSession(sessionId)).toBeUndefined();
+    const reloaded = new AgentChatManager({ gateway: gw, stateDir: dir });
+    expect(reloaded.getSession(sessionId)).toBeUndefined();
+  });
+
+  it("rejects harnesses outside the allowlist (default only llm-api); CLI adapters are blocked", async () => {
+    const dir = tempDir("chat-harness-");
+    const gw = seedGateway();
+    // A pool with host-CLI-like adapters registered and available.
+    const pool = new AgentPool({
+      adapters: [new EchoAgent("codex"), new EchoAgent("claude"), new EchoAgent("cli"), new EchoAgent("llm-api")],
+    });
+    const chat = new AgentChatManager({ gateway: gw, stateDir: dir, agentPool: pool });
+    for (const bad of ["codex", "claude", "cli", "dsh"]) {
+      await expect(chat.send({ conversation_urn: CONV, message: "hi", harness: bad })).rejects.toThrow(/not allowed/);
+    }
+    // Default harness (llm-api) still works.
+    const ok = await chat.send({ conversation_urn: CONV, message: "hi" });
+    expect(ok.session.harness).toBe("llm-api");
+
+    // Explicit startup-config allowlist opts into one adapter.
+    const chat2 = new AgentChatManager({
+      gateway: gw,
+      stateDir: tempDir("chat-harness2-"),
+      agentPool: pool,
+      allowedHarnesses: ["llm-api", "codex"],
+    });
+    const allowed = await chat2.send({ conversation_urn: CONV, message: "hi", harness: "codex" });
+    expect(allowed.session.harness).toBe("codex");
+    await expect(chat2.send({ conversation_urn: CONV, message: "hi", harness: "claude" })).rejects.toThrow(/not allowed/);
   });
 });
 

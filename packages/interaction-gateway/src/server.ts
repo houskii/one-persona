@@ -1493,7 +1493,14 @@ export class InteractionGatewayServer {
   private async handleListAgentRuns(ctx: HttpContext, principal: Principal | null): Promise<void> {
     requireScopes(principal, [["context:read"]]);
     const orch = this.requireOrchestrator();
-    sendSuccess(ctx.res, { items: orch.agentPool.listRuns() });
+    // NEVER return raw host stderr text over the API — strip it from every run record.
+    sendSuccess(ctx.res, {
+      items: orch.agentPool.listRuns().map((r) => {
+        const { stderr: _stderr, ...safe } = r;
+        void _stderr;
+        return safe;
+      }),
+    });
   }
 
   private async handleRunAgent(ctx: HttpContext, principal: Principal | null): Promise<void> {

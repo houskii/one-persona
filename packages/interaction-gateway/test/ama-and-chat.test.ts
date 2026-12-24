@@ -415,8 +415,56 @@ describe("Agent Chat routes", () => {
       });
       expect(send3.status).toBe(200);
       expect((send3.body as { data: { session: { id: string } } }).data.session.id).not.toBe(d1.session.id);
+
+      // P0-1: requesting a host CLI harness on the default AgentChatManager is
+      // rejected with a validation error (HTTP 400), not invoked.
+      for (const badHarness of ["codex", "claude", "dsh", "cli"]) {
+        const rejected = await apiFetch(ctx.env.url, "/api/v1/agent-chat/send", {
+          method: "POST",
+          headers: bearer(ctx.apiKeys.readMemoryWrite),
+          body: { conversation_urn: CONV, message: "run a cli", harness: badHarness },
+        });
+        expect(rejected.status).toBe(400);
+      }
     } finally {
       await closeAll(ctx);
+    }
+  });
+});
+
+describe("P0-1: agent runs stderr sanitization", () => {
+  it("GET /api/v1/agents/runs never returns raw stderr from run records", async () => {
+    const stateDir = tempDir("gw-runs-");
+    const fake = new FakeContextd();
+    const { orchestrator } = makeOrchestrator(stateDir);
+    // Inject a run record carrying raw host stderr (as a CLI adapter would set).
+    const runs = (orchestrator.agentPool as unknown as { runs: Map<string, unknown> }).runs;
+    runs.set("run_secret", {
+      runId: "run_secret",
+      agentId: "codex",
+      status: "failed",
+      taskPromptPreview: "hi",
+      createdAtMs: 1,
+      stderr: "SECRET_HOST_STDERR_TOKEN=/Users/private/path",
+      error: "agent run failed",
+    });
+    const env = await startTestGateway({ fake, orchestrator, stateDir });
+    const web = await webLogin(env.url);
+    try {
+      const res = await apiFetch(env.url, "/api/v1/agents/runs", {
+        headers: { Cookie: web.cookie, "X-CSRF-Token": web.csrf },
+      });
+      expect(res.status).toBe(200);
+      const text = JSON.stringify(res.body);
+      expect(text).not.toContain("SECRET_HOST_STDERR_TOKEN");
+      expect(text).not.toContain("/Users/private/path");
+      const items = (res.body as { data: { items: Array<Record<string, unknown>> } }).data.items;
+      const rec = items.find((r) => r.runId === "run_secret");
+      expect(rec).toBeDefined();
+      expect("stderr" in (rec ?? {})).toBe(false);
+    } finally {
+      await orchestrator.stop();
+      await env.close();
     }
   });
 });

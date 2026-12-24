@@ -64,7 +64,7 @@ export interface AmaConfig {
   rules: AmaRule[];
 }
 
-export type AmaRunStatus = "running" | "completed" | "failed" | "stopped";
+export type AmaRunStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 
 export interface AmaRunRecord {
   run_id: string;
@@ -83,6 +83,13 @@ export interface AmaRunRecord {
   mr?: MrReviewResult;
   /** L4 outcome when an outbound reply was proposed. */
   l4_outcome?: "accepted" | "approval_required" | "denied" | "failed";
+  /**
+   * Raw L4 `requestAction` outcome when one was returned
+   * (`accepted` | `pending_approval` | `verified` | `denied` | `failed` ...).
+   * Persisted immediately once the L4 write is accepted so a crash/restart
+   * never downgrades an accepted outbound write to "failed".
+   */
+  action_result?: string;
   approval_id?: string;
   error?: string;
   error_code?: string;
@@ -381,13 +388,27 @@ export class AmaEngine {
       if (!isPlainObject(item) || typeof item.run_id !== "string") continue;
       if (item.status === "running") {
         // A run that was "running" when the process died is no longer active.
-        this.runs.set(item.run_id, {
-          ...(item as unknown as AmaRunRecord),
-          status: "failed",
-          error: "interrupted",
-          error_code: "interrupted",
-          finished_at_ms: typeof item.finished_at_ms === "number" ? item.finished_at_ms : this.now(),
-        });
+        // If it had ALREADY recorded an accepted/pending L4 action_result, the
+        // outbound write was delivered — preserve that as "completed" instead
+        // of downgrading it to "failed".
+        const rec = item as unknown as AmaRunRecord;
+        if (hasAcceptedL4Outcome(rec.l4_outcome ?? rec.action_result)) {
+          this.runs.set(item.run_id, {
+            ...rec,
+            status: "completed",
+            error: undefined,
+            error_code: undefined,
+            finished_at_ms: typeof item.finished_at_ms === "number" ? item.finished_at_ms : this.now(),
+          });
+        } else {
+          this.runs.set(item.run_id, {
+            ...rec,
+            status: "failed",
+            error: "interrupted",
+            error_code: "interrupted",
+            finished_at_ms: typeof item.finished_at_ms === "number" ? item.finished_at_ms : this.now(),
+          });
+        }
       } else {
         this.runs.set(item.run_id, item as unknown as AmaRunRecord);
       }
@@ -402,7 +423,18 @@ export class AmaEngine {
   }
 
   private persistRuns(): void {
-    this.writeState(this.config, this.runs);
+    // Stage the full candidate snapshot FIRST (including evictions); only
+    // mutate `this.runs` AFTER the atomic write succeeds, so a disk failure
+    // leaves the in-memory run map completely intact.
+    const candidate = buildRetainedRuns(this.runs);
+    this.writeState(this.config, candidate);
+    this.replaceRuns(candidate);
+  }
+
+  private replaceRuns(next: Map<string, AmaRunRecord>): void {
+    if (next === this.runs) return;
+    this.runs.clear();
+    for (const [id, rec] of next) this.runs.set(id, rec);
   }
 
   private writeState(config: AmaConfig, runs: Map<string, AmaRunRecord>): void {
@@ -417,19 +449,15 @@ export class AmaEngine {
     writeJsonAtomic(this.configPath, file);
   }
 
-  /** Keep at most MAX_RETAINED_RUNS; evict the oldest FINISHED runs (never active). */
+  /**
+   * Keep at most MAX_RETAINED_RUNS. Returns the evicted candidate map; NEVER
+   * evicts an active (`queued | running`) run so `stopRun` can always locate
+   * and stop every in-flight run.
+   */
   private pruneRuns(): void {
-    if (this.runs.size <= MAX_RETAINED_RUNS) return;
-    const finished = [...this.runs.values()]
-      .filter((r) => r.status !== "running")
-      .sort((a, b) => (a.finished_at_ms ?? a.started_at_ms) - (b.finished_at_ms ?? b.started_at_ms) || a.started_at_ms - b.started_at_ms);
-    const excess = this.runs.size - MAX_RETAINED_RUNS;
-    for (const rec of finished.slice(0, excess)) this.runs.delete(rec.run_id);
-    // If still over the cap, evict oldest runs regardless (should never happen with active <= cap).
-    if (this.runs.size > MAX_RETAINED_RUNS) {
-      const all = [...this.runs.values()].sort((a, b) => a.started_at_ms - b.started_at_ms);
-      for (const rec of all.slice(0, this.runs.size - MAX_RETAINED_RUNS)) this.runs.delete(rec.run_id);
-    }
+    const candidate = buildRetainedRuns(this.runs);
+    if (candidate === this.runs) return;
+    this.replaceRuns(candidate);
   }
 
   // -------------------------------------------------------------------------
@@ -526,8 +554,8 @@ export class AmaEngine {
     };
     const controller = new AbortController();
     this.runs.set(runId, record);
-    this.pruneRuns();
     try {
+      // Persists the evicted candidate (terminal-only eviction) BEFORE mutating memory.
       this.persistRuns();
     } catch {
       // A persistence failure must not leave a ghost running run.
@@ -550,12 +578,14 @@ export class AmaEngine {
       .then(() => this.runTurn(record, rule, params, controller.signal));
     const activeRun: ActiveRun = { controller, record, promise };
     this.active.set(runId, activeRun);
-    this.chains.set(
-      sessionKey,
-      promise.finally(() => {
-        if (this.chains.get(sessionKey) === promise) this.chains.delete(sessionKey);
-      }),
-    );
+    // Keep the per-session chain map bounded: remove the entry as soon as this
+    // promise settles (and is still the current tail for the session key).
+    const chained = promise
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.chains.get(sessionKey) === chained) this.chains.delete(sessionKey);
+      });
+    this.chains.set(sessionKey, chained);
     try {
       return await promise;
     } finally {
@@ -563,15 +593,30 @@ export class AmaEngine {
     }
   }
 
+  /** Exposed for tests: number of live per-session serialization chains. */
+  sessionQueueSize(): number {
+    return this.chains.size;
+  }
+
   private resolveRule(params: AmaExecuteParams): AmaRule | undefined {
+    // Global kill switch applies to EVERY path, including an explicit rule_id.
+    if (!this.config.enabled) return undefined;
+    const conversationUrn = params.conversation_urn;
     if (params.rule_id) {
-      return this.config.rules.find((r) => r.id === params.rule_id && r.enabled) ?? undefined;
+      // An explicit rule_id must still satisfy the rule's own gate: enabled
+      // and the conversation allowlist — never bypassed just because the
+      // caller named the rule.
+      const rule = this.config.rules.find((r) => r.id === params.rule_id);
+      if (!rule || !rule.enabled) return undefined;
+      if (rule.conversation_urns && rule.conversation_urns.length > 0) {
+        if (!conversationUrn || !rule.conversation_urns.includes(conversationUrn)) return undefined;
+      }
+      return cloneRule(rule);
     }
     if (params.message) {
       const matched = this.matchRule(params.message, params.conversation_urn);
       if (matched) return matched.rule;
     }
-    // Fall back: first enabled rule whose trigger matches the query prefix.
     return undefined;
   }
 
@@ -600,11 +645,12 @@ export class AmaEngine {
       duration_ms: 0,
     };
     this.runs.set(rec.run_id, rec);
-    this.pruneRuns();
     try {
+      // persistRuns() stages the evicted candidate before mutating memory.
       this.persistRuns();
     } catch {
-      /* best effort; the run record is still returned */
+      // A persistence failure must not leave a ghost rejected run in memory.
+      this.runs.delete(rec.run_id);
     }
     this.bus?.emit("ama.run.failed", "agent", {
       run_id: rec.run_id,
@@ -713,13 +759,24 @@ export class AmaEngine {
             default:
               record.l4_outcome = "failed";
           }
+          record.action_result = String(result.outcome ?? "");
           if (result.approval_id) record.approval_id = result.approval_id;
           if (result.outcome === "denied") {
             record.error = result.error?.message ?? "Denied by L4 policy.";
             record.error_code = result.error?.code ?? "l4_denied";
           }
+          // Persist the L4 outcome IMMEDIATELY once it is accepted/pending/
+          // verified so a crash/restart never downgrades a delivered write to
+          // "failed" (loadRuns() preserves it as "completed").
+          if (hasAcceptedL4Outcome(record.action_result)) {
+            record.status = "completed";
+            record.finished_at_ms = this.now();
+            record.duration_ms = record.finished_at_ms - record.started_at_ms;
+            this.persistRunsSafe();
+          }
         } catch {
           record.l4_outcome = "failed";
+          record.action_result = "failed";
           record.error = "L4 proposal failed.";
           record.error_code = "l4_error";
         }
@@ -921,6 +978,39 @@ function cloneRule(rule: AmaRule): AmaRule {
 
 function cloneRun(rec: AmaRunRecord): AmaRunRecord {
   return { ...rec, ...(rec.mr ? { mr: { ...rec.mr } } : {}) };
+}
+
+/** Statuses for which an L4 action was accepted/pending/verified (i.e. delivered). */
+function hasAcceptedL4Outcome(outcome: unknown): boolean {
+  return (
+    outcome === "approval_required" ||
+    outcome === "executed" ||
+    outcome === "verified" ||
+    outcome === "accepted" ||
+    outcome === "pending_approval"
+  );
+}
+
+/**
+ * Build the candidate retained-run map: at most MAX_RETAINED_RUNS entries,
+ * evicting ONLY terminal runs (`completed | failed | stopped`) oldest-first.
+ * Active runs (`queued | running`) are never evicted, so `stopRun` can always
+ * locate and stop every in-flight run even when the history is at capacity.
+ * Returns the SAME map reference when nothing needed evicting (no copy).
+ */
+function buildRetainedRuns(current: Map<string, AmaRunRecord>): Map<string, AmaRunRecord> {
+  if (current.size <= MAX_RETAINED_RUNS) return current;
+  const next = new Map(current);
+  const terminal = [...next.values()]
+    .filter((r) => r.status === "completed" || r.status === "failed" || r.status === "stopped")
+    .sort(
+      (a, b) =>
+        (a.finished_at_ms ?? a.started_at_ms) - (b.finished_at_ms ?? b.started_at_ms) ||
+        a.started_at_ms - b.started_at_ms,
+    );
+  const excess = next.size - MAX_RETAINED_RUNS;
+  for (const rec of terminal.slice(0, excess)) next.delete(rec.run_id);
+  return next;
 }
 
 /** Prompt used when a configured harness adapter answers an AMA query. */
