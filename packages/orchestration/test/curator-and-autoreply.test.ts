@@ -588,4 +588,18 @@ describe("Curator clean topic extraction (Phase 7A)", () => {
     expect(curator.getGraph().nodes.filter((n) => n.kind === "topic")).toEqual([]);
     await curator.stop();
   });
+
+  it("filters long underscore/digit id tokens in linear time without ReDoS backtracking", () => {
+    // P0-2 regression: the former `/_<alnum>*\\d+<alnum>*_/` pattern was
+    // cubic O(n^3) on `a_0000...0`; the linear `_`+digit check covers it
+    // (strict superset) fast.
+    const nasty = "a_" + "0".repeat(2000);
+    const started = performance.now();
+    const topics = extractTopicsFromTexts([nasty], 8);
+    const elapsedMs = performance.now() - started;
+    expect(elapsedMs, `extractTopicsFromTexts took ${elapsedMs.toFixed(1)} ms`).toBeLessThan(50);
+    expect(topics).toEqual([]);
+    // The id token is still rejected everywhere a token is classified.
+    expect(tokenizeTopics(nasty)).toEqual([]);
+  });
 });

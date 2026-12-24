@@ -83,18 +83,31 @@ pub fn content_type_from_kind(kind: Kind) -> &'static str {
 // Protobuf wire reader
 // ---------------------------------------------------------------------------
 
+/// Hard cap on the size of a single protobuf payload we are willing to parse
+/// (4 MiB). Real `messages.content` blobs are orders of magnitude smaller; a
+/// larger blob is treated as opaque and skipped so a hostile/corrupt row can
+/// never drive quadratic work or allocate unbounded memory.
+const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard cap on the number of fields parsed out of one wire message (each
+/// entry carries at best one varint/one slice; a repeated field with more
+/// values than this is truncated).
+const MAX_FIELDS: usize = 16_384;
+
 /// A parsed wire field `(field_number, wire_type, value)`.
 ///
-/// `value` is `Wire::Varint` for wire type 0 and `Wire::Bytes` for wire type 2
-/// (length-delimited). Other wire types are skipped by the reader.
-#[derive(Debug, Clone)]
-enum Wire {
+/// `value` is `Wire::Varint` for wire type 0 and `Wire::Bytes(&'a [u8])` for
+/// wire type 2 (length-delimited). The bytes borrow directly from the source
+/// blob so nested [`child`] calls never copy substring payloads. Other wire
+/// types are skipped by the reader.
+#[derive(Debug, Clone, Copy)]
+enum Wire<'a> {
     Varint(u64),
-    Bytes(Vec<u8>),
+    Bytes(&'a [u8]),
 }
 
 /// A field map: field number -> values in wire order (only wire types 0 and 2).
-type Fields = HashMap<u64, Vec<Wire>>;
+type Fields<'a> = HashMap<u64, Vec<Wire<'a>>>;
 
 fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
     let mut result: u64 = 0;
@@ -117,10 +130,21 @@ fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
 /// Mirrors `local_content.fields`: keep only wire types 0 (varint) and 2
 /// (length-delimited), in order, tolerating unknown fields. A malformed tail
 /// stops parsing but keeps the fields read so far.
-fn parse_fields(bytes: &[u8]) -> Fields {
-    let mut result: Fields = HashMap::new();
+///
+/// Bounds: blobs larger than [`MAX_BLOB_BYTES`] are rejected outright (empty
+/// map) and parsing stops after [`MAX_FIELDS`] captured values, so a corrupt
+/// blob can never blow time or memory.
+fn parse_fields<'a>(bytes: &'a [u8]) -> Fields<'a> {
+    let mut result: Fields<'a> = HashMap::new();
+    if bytes.len() > MAX_BLOB_BYTES {
+        return result;
+    }
+    let mut captured = 0usize;
     let mut pos = 0usize;
     while pos < bytes.len() {
+        if captured >= MAX_FIELDS {
+            break;
+        }
         let Some((key, next)) = read_varint(bytes, pos) else { break };
         pos = next;
         let field_no = key >> 3;
@@ -133,6 +157,7 @@ fn parse_fields(bytes: &[u8]) -> Fields {
                 let Some((value, next)) = read_varint(bytes, pos) else { break };
                 pos = next;
                 result.entry(field_no).or_default().push(Wire::Varint(value));
+                captured += 1;
             }
             1 => {
                 if pos + 8 > bytes.len() {
@@ -147,7 +172,9 @@ fn parse_fields(bytes: &[u8]) -> Fields {
                 if end > bytes.len() {
                     break;
                 }
-                result.entry(field_no).or_default().push(Wire::Bytes(bytes[next..end].to_vec()));
+                // Zero-copy: borrow the slice straight out of the source blob.
+                result.entry(field_no).or_default().push(Wire::Bytes(&bytes[next..end]));
+                captured += 1;
                 pos = end;
             }
             3 | 4 => break,
@@ -164,29 +191,31 @@ fn parse_fields(bytes: &[u8]) -> Fields {
 }
 
 /// First value of `number` (any wire type), like Python `first(obj, number)`.
-fn first(obj: &Fields, number: u64) -> Option<&Wire> {
-    obj.get(&number).and_then(|v| v.first())
+/// The returned wire borrows from the source blob (`'a`), independent of how
+/// long the map borrow itself lasts.
+fn first<'a>(obj: &Fields<'a>, number: u64) -> Option<Wire<'a>> {
+    obj.get(&number).and_then(|v| v.first().copied())
 }
 
 /// First bytes payload of `number` (wire type 2 only).
-fn first_bytes(obj: &Fields, number: u64) -> Option<&[u8]> {
+fn first_bytes<'a>(obj: &Fields<'a>, number: u64) -> Option<&'a [u8]> {
     match first(obj, number) {
-        Some(Wire::Bytes(b)) => Some(b.as_slice()),
+        Some(Wire::Bytes(b)) => Some(b),
         _ => None,
     }
 }
 
 /// First varint of `number` (wire type 0 only).
-fn first_int(obj: &Fields, number: u64) -> Option<u64> {
+fn first_int(obj: &Fields<'_>, number: u64) -> Option<u64> {
     match first(obj, number) {
-        Some(Wire::Varint(v)) => Some(*v),
+        Some(Wire::Varint(v)) => Some(v),
         _ => None,
     }
 }
 
 /// UTF-8 string of `number` (empty when absent / non-bytes), like Python
 /// `string(obj, number)`.
-fn string(obj: &Fields, number: u64) -> String {
+fn string(obj: &Fields<'_>, number: u64) -> String {
     match first(obj, number) {
         Some(Wire::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
         _ => String::new(),
@@ -194,7 +223,7 @@ fn string(obj: &Fields, number: u64) -> String {
 }
 
 /// Nested message at `number`, like Python `child(obj, number)`.
-fn child(obj: &Fields, number: u64) -> Fields {
+fn child<'a>(obj: &Fields<'a>, number: u64) -> Fields<'a> {
     match first_bytes(obj, number) {
         Some(payload) => parse_fields(payload),
         None => Fields::new(),
@@ -202,12 +231,12 @@ fn child(obj: &Fields, number: u64) -> Fields {
 }
 
 /// Bytes values of `number` in order (`obj.get(number)` for length-delimited).
-fn bytes_list(obj: &Fields, number: u64) -> Vec<&[u8]> {
+fn bytes_list<'a>(obj: &Fields<'a>, number: u64) -> Vec<&'a [u8]> {
     match obj.get(&number) {
         Some(values) => values
             .iter()
             .filter_map(|v| match v {
-                Wire::Bytes(b) => Some(b.as_slice()),
+                Wire::Bytes(b) => Some(*b),
                 Wire::Varint(_) => None,
             })
             .collect(),
@@ -377,7 +406,7 @@ pub fn decode(kind: Kind, raw: &[u8]) -> Body {
 ///
 /// In both shapes template fragments such as `from_user` or `{to_chatters}`
 /// never leak into the displayed text.
-fn decode_system(obj: &Fields, label: &str) -> Body {
+fn decode_system(obj: &Fields<'_>, label: &str) -> Body {
     let mut strings: Vec<String> = Vec::new();
     let mut vars: HashMap<String, String> = HashMap::new();
     walk_system(obj, &mut strings, &mut vars, 0);
@@ -385,31 +414,47 @@ fn decode_system(obj: &Fields, label: &str) -> Body {
     // Shape 1: a string with `{key}` placeholders is the template; the
     // placeholder values come from the named key/value map (when present) or
     // from the flattened `key, value` string pairs around the template.
+    //
+    // O(N): the flattened `key, value` map is precomputed ONCE (pairs in wire
+    // order, first value wins, matching `fill_from_pairs`), then each
+    // candidate's score is a simple lookup. The old code re-cloned the map and
+    // re-scanned `strings` for every candidate, making the loop O(N^2).
     let mut template_idx: Option<usize> = None;
+    let mut best_score: (usize, usize) = (0, 0);
+    let mut pair_map: HashMap<String, String> = HashMap::new();
+    {
+        let mut k = 0usize;
+        while k + 1 < strings.len() {
+            if is_placeholder_key(&strings[k]) && !strings[k + 1].is_empty() {
+                pair_map.entry(strings[k].clone()).or_insert_with(|| strings[k + 1].clone());
+                k += 2;
+                continue;
+            }
+            k += 1;
+        }
+    }
+    let combined: HashMap<String, String> = {
+        let mut m = pair_map;
+        for (k, v) in &vars {
+            m.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        m
+    };
     for (i, s) in strings.iter().enumerate() {
         if !contains_placeholder(s) {
             continue;
         }
-        let better = match template_idx {
-            None => true,
-            Some(current) => {
-                let score = |j: usize| -> (usize, usize) {
-                    let t = &strings[j];
-                    let mut local = vars.clone();
-                    fill_from_pairs(&strings, j, &mut local);
-                    (count_resolved(t, &local), count_placeholders(t))
-                };
-                score(i) > score(current)
-            }
-        };
-        if better {
+        let score = (count_resolved(s, &combined), count_placeholders(s));
+        if template_idx.is_none() || score > best_score {
             template_idx = Some(i);
+            best_score = score;
         }
     }
     if let Some(idx) = template_idx {
         let mut local = vars.clone();
         fill_from_pairs(&strings, idx, &mut local);
         let text = collapse_ws(&unescape_braces(&render_template(&strings[idx], &local)));
+        let text = cap_chars(text, MAX_SYSTEM_TEXT_CHARS);
         if !text.is_empty() {
             return Body::text(text);
         }
@@ -422,7 +467,7 @@ fn decode_system(obj: &Fields, label: &str) -> Body {
     // strings are removed, keeping the template text.
     let mut text_parts: Vec<&str> = Vec::new();
     let mut i = 0usize;
-    while i < strings.len() {
+    while i < strings.len() && text_parts.len() < MAX_SYSTEM_STRINGS {
         let cur = strings[i].as_str();
         if is_placeholder_key(cur) && i + 1 < strings.len() {
             i += 2;
@@ -432,13 +477,20 @@ fn decode_system(obj: &Fields, label: &str) -> Body {
         i += 1;
     }
     let text = collapse_ws(&text_parts.join(" "));
-    let text = unescape_braces(&text);
+    let text = cap_chars(unescape_braces(&text), MAX_SYSTEM_TEXT_CHARS);
     if !text.is_empty() {
         return Body::text(text);
     }
     Body::text(label)
 }
 
+/// Truncate `s` to at most `limit` Unicode scalar values.
+fn cap_chars(s: String, limit: usize) -> String {
+    if s.chars().count() <= limit {
+        return s;
+    }
+    s.chars().take(limit).collect()
+}
 
 /// Fill placeholder values from the flattened `key, value` string pairs that
 /// surround the template string (the desktop client's layout).
@@ -482,15 +534,20 @@ fn unescape_braces(text: &str) -> String {
     out
 }
 
-fn walk_system(obj: &Fields, strings: &mut Vec<String>, vars: &mut HashMap<String, String>, depth: usize) {
-    if depth > 4 {
+fn walk_system(obj: &Fields<'_>, strings: &mut Vec<String>, vars: &mut HashMap<String, String>, depth: usize) {
+    if depth > 4 || strings.len() >= MAX_SYSTEM_STRINGS {
         return;
     }
     let mut keys: Vec<&u64> = obj.keys().collect();
     keys.sort_unstable();
     for k in keys {
+        if strings.len() >= MAX_SYSTEM_STRINGS {
+            break;
+        }
         let Some(values) = obj.get(k) else { continue };
-        // A key/value map entry: `{1: key, 2: value(s)}`.
+        // A key/value map entry: `{1: key, 2: value(s)}`. A map value may be
+        // plain text, a nested `{1: value}` message, OR a non-UTF-8 nested
+        // message (common in the desktop payload) — all three are handled.
         if let (Some(Wire::Bytes(kb)), Some(vs)) = (first(obj, 1), obj.get(&2)) {
             if let Ok(key) = std::str::from_utf8(kb) {
                 if is_placeholder_key(key.trim()) {
@@ -499,7 +556,9 @@ fn walk_system(obj: &Fields, strings: &mut Vec<String>, vars: &mut HashMap<Strin
                         if let Wire::Bytes(vb) = v {
                             if let Ok(s) = std::str::from_utf8(vb) {
                                 let t = s.trim();
-                                if !t.is_empty() && !t.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+                                if !t.is_empty()
+                                    && !t.chars().any(|c| c.is_control() && !c.is_whitespace())
+                                {
                                     parts.push(t.to_string());
                                 } else {
                                     // nested `{1: value}` form
@@ -508,6 +567,14 @@ fn walk_system(obj: &Fields, strings: &mut Vec<String>, vars: &mut HashMap<Strin
                                     if !inner.trim().is_empty() {
                                         parts.push(inner.trim().to_string());
                                     }
+                                }
+                            } else {
+                                // Non-UTF-8 map value: recurse via parse_fields
+                                // to extract the nested `{1: value}` string.
+                                let nested = parse_fields(vb);
+                                let inner = string(&nested, 1);
+                                if !inner.trim().is_empty() {
+                                    parts.push(inner.trim().to_string());
                                 }
                             }
                         }
@@ -519,16 +586,34 @@ fn walk_system(obj: &Fields, strings: &mut Vec<String>, vars: &mut HashMap<Strin
             }
         }
         for value in values {
+            if strings.len() >= MAX_SYSTEM_STRINGS {
+                break;
+            }
             let Wire::Bytes(b) = value else { continue };
-            if let Ok(s) = std::str::from_utf8(b) {
-                if s.is_empty() || s.chars().any(|c| c.is_control() && !c.is_whitespace()) {
-                    continue;
+            // A payload is recursed into as a nested message when it is not
+            // valid UTF-8 OR contains non-whitespace control characters.
+            // Standard protobuf map entries (e.g. `0x0a <len> "from_user"
+            // 0x12 <len> "Alice"`) ARE valid UTF-8-but-control-bearing byte
+            // sequences; the old check dropped them.
+            match std::str::from_utf8(b) {
+                Ok(s) => {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if s.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+                        let nested = parse_fields(b);
+                        if !nested.is_empty() {
+                            walk_system(&nested, strings, vars, depth + 1);
+                        }
+                        continue;
+                    }
+                    strings.push(s.to_string());
                 }
-                strings.push(s.to_string());
-            } else {
-                let nested = parse_fields(b);
-                if !nested.is_empty() {
-                    walk_system(&nested, strings, vars, depth + 1);
+                Err(_) => {
+                    let nested = parse_fields(b);
+                    if !nested.is_empty() {
+                        walk_system(&nested, strings, vars, depth + 1);
+                    }
                 }
             }
         }
@@ -622,19 +707,46 @@ fn collapse_ws(s: &str) -> String {
 // Rich text (`type in (2, 4)`)
 // ---------------------------------------------------------------------------
 
+/// Hard cap on rich-text node map entries (hostile/giant payload guard).
+const MAX_RICH_NODES: usize = 4096;
+
+/// Hard cap on emitted rich-text characters (keeps `conversation.list` and
+/// `message.get` well under op-contextd's 4 MiB NDJSON frame limit).
+const MAX_TEXT_CHARS: usize = 32_000;
+
+/// Hard cap on the number of option strings collected from a type-6 system
+/// message payload.
+const MAX_SYSTEM_STRINGS: usize = 256;
+
+/// Char cap on the rendered text of a type-6 system message.
+const MAX_SYSTEM_TEXT_CHARS: usize = 2048;
+
+/// Sum of char lengths of the collected text pieces (cheap recount; the
+/// pieces vector is small and only grows while under budget).
+fn total_text_chars(pieces: &[String]) -> usize {
+    pieces.iter().map(|p| p.chars().count()).sum()
+}
+
 /// Decode the ordered rich-text tree in field 800 (mirrors `rich_body`).
 ///
 /// Field 800: `field 1` root element IDs, `field 3` element map entries
 /// (`field 1` id + `field 2` node). Node: `field 1` tag, `field 3` properties,
 /// `field 4` child IDs. Field 2001 (dictionary annotations) is NEVER read.
-fn rich_body(obj: &Fields, kind: Kind, label: &str) -> Body {
+fn rich_body(obj: &Fields<'_>, kind: Kind, label: &str) -> Body {
     let rich = child(obj, 800);
-    let mut nodes: HashMap<Vec<u8>, Fields> = HashMap::new();
+    // Node map: identifier -> raw node payload slice (borrowed from the
+    // source blob, never copied). Capped at `MAX_RICH_NODES` entries so a
+    // hostile payload can never grow the map without bound.
+    let mut nodes: HashMap<Vec<u8>, &[u8]> = HashMap::new();
     for item in bytes_list(&rich, 3) {
+        if nodes.len() >= MAX_RICH_NODES {
+            break;
+        }
         let entry = parse_fields(item);
         let identifier = first_bytes(&entry, 1).unwrap_or(b"").to_vec();
         if !identifier.is_empty() {
-            nodes.insert(identifier, child(&entry, 2));
+            let node_payload: &[u8] = first_bytes(&entry, 2).unwrap_or(b"");
+            nodes.insert(identifier, node_payload);
         }
     }
     let mut pending: Vec<Vec<u8>> = bytes_list(&rich, 1).into_iter().rev().map(|b| b.to_vec()).collect();
@@ -645,7 +757,14 @@ fn rich_body(obj: &Fields, kind: Kind, label: &str) -> Body {
         if seen.contains(&identifier) {
             continue;
         }
-        let Some(node) = nodes.get(&identifier) else { continue };
+        // Overall text budget: stop traversing once the emitted text reaches
+        // `MAX_TEXT_CHARS` (a huge message can never blow the NDJSON frame).
+        if total_text_chars(&pieces) >= MAX_TEXT_CHARS {
+            break;
+        }
+        let Some(node_payload) = nodes.get(&identifier) else { continue };
+        let node = parse_fields(node_payload);
+        let node: &Fields<'_> = &node;
         seen.insert(identifier);
         let tag = first_int(node, 1).unwrap_or(0);
         let properties = child(node, 3);
@@ -699,6 +818,9 @@ fn rich_body(obj: &Fields, kind: Kind, label: &str) -> Body {
     if !title.is_empty() && !text.starts_with(&title) {
         text = format!("{title}\n{text}").trim().to_string();
     }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        text = text.chars().take(MAX_TEXT_CHARS).collect();
+    }
     if text.is_empty() {
         text = if !refs.is_empty() { "图片".to_string() } else { label.to_string() };
     }
@@ -706,7 +828,7 @@ fn rich_body(obj: &Fields, kind: Kind, label: &str) -> Body {
 }
 
 /// Bounded display annotations from field 2001 (never authored text).
-fn annotations(obj: &Fields) -> Vec<Annotation> {
+fn annotations(obj: &Fields<'_>) -> Vec<Annotation> {
     let mut result = Vec::new();
     for raw in bytes_list(obj, 2001).into_iter().take(16) {
         let entry = parse_fields(raw);
@@ -911,7 +1033,7 @@ mod tests {
         let baike = {
             let mut entry = Vec::new();
             entry.extend_from_slice(&fld(1, b"baike"));
-            let item = fld(2, b"enterprise_7112760504");
+            let item = fld(2, b"enterprise_12345");
             let group = fld(2, &fld(1, &item));
             entry.extend_from_slice(&fld(2, &fld(1, &group)));
             fld(2001, &entry)
@@ -924,7 +1046,7 @@ mod tests {
         assert!(!body.text.contains("baike"), "annotation leaked: {}", body.text);
         assert_eq!(body.annotations.len(), 1);
         assert_eq!(body.annotations[0].kind, "baike");
-        assert_eq!(body.annotations[0].terms, vec!["enterprise_7112760504".to_string()]);
+        assert_eq!(body.annotations[0].terms, vec!["enterprise_12345".to_string()]);
     }
 
     #[test]
@@ -1061,5 +1183,111 @@ mod tests {
         assert_eq!(body.text, "红包");
         let body = decode(99, &fld(1, b"random wire payload"));
         assert_eq!(body.text, "正文暂不可用");
+    }
+
+    /// P0-4(a): protobuf-encoded nested map entries inside a type=6 system
+    /// message must be recursed into and substituted (not dropped just because
+    /// the wire bytes happen to be control-bearing UTF-8).
+    #[test]
+    fn system_message_nested_map_entries_are_recursed_and_substituted() {
+        // Map entry `{1: "from_user", 2: "Alice"}` encoded as protobuf bytes:
+        // 0x0a 0x09 "from_user" 0x12 0x05 "Alice" — valid UTF-8 with control
+        // bytes < 0x20, so a naive UTF-8 check would skip it.
+        let mut from_entry = Vec::new();
+        from_entry.extend_from_slice(&fld(1, b"from_user"));
+        from_entry.extend_from_slice(&fld(2, b"Alice"));
+        let mut to_entry = Vec::new();
+        to_entry.extend_from_slice(&fld(1, b"to_chatters"));
+        to_entry.extend_from_slice(&fld(2, b"Bob"));
+        // Template plus the two map entries nested in a field.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&fld(1, b"{from_user} invited {to_chatters} to the group."));
+        blob.extend_from_slice(&fld(2, &from_entry));
+        blob.extend_from_slice(&fld(2, &to_entry));
+        let body = decode(6, &blob);
+        assert_eq!(body.text, "Alice invited Bob to the group.", "text: {:?}", body.text);
+        assert!(!body.text.contains("from_user"));
+        assert!(!body.text.contains("to_chatters"));
+
+        // Nested map entry wrapped as a repeated-message field (the shape the
+        // desktop client emits for a map field with typed entries).
+        let mut map_field = Vec::new();
+        map_field.extend_from_slice(&fld(1, &from_entry));
+        map_field.extend_from_slice(&fld(1, &to_entry));
+        let mut blob2 = Vec::new();
+        blob2.extend_from_slice(&fld(1, b"{from_user} invited {to_chatters} to the group."));
+        blob2.extend_from_slice(&fld(3, &map_field));
+        let body2 = decode(6, &blob2);
+        assert_eq!(body2.text, "Alice invited Bob to the group.", "text: {:?}", body2.text);
+
+        // Non-UTF-8 map value containing a nested `{1: value}` message.
+        let mut non_utf8_value = Vec::new();
+        non_utf8_value.extend_from_slice(&fld(1, "\u{5f20}\u{4e09}".as_bytes())); // 张三
+        non_utf8_value.push(0xFF); // break UTF-8 validity
+        let mut from_entry2 = Vec::new();
+        from_entry2.extend_from_slice(&fld(1, b"from_user"));
+        from_entry2.extend_from_slice(&fld(2, &non_utf8_value));
+        let mut blob3 = Vec::new();
+        blob3.extend_from_slice(&fld(1, b"{from_user} joined."));
+        blob3.extend_from_slice(&fld(2, &from_entry2));
+        let body3 = decode(6, &blob3);
+        assert!(body3.text.contains("\u{5f20}\u{4e09}"), "text: {:?}", body3.text);
+        assert!(body3.text.contains("joined."), "text: {:?}", body3.text);
+    }
+
+    /// P0-3: hard bounds — giant rich-text node maps, giant text and giant
+    /// system string lists are capped instead of blowing memory or the frame.
+    #[test]
+    fn hard_bounds_cap_rich_text_nodes_text_and_system_strings() {
+        // Rich text with many nodes: map entries capped at MAX_RICH_NODES.
+        let mut nodes: Vec<(u64, Vec<u8>)> = Vec::new();
+        for i in 0..(MAX_RICH_NODES as u64 + 500) {
+            nodes.push((i + 1, text_node(&format!("x{}", i))));
+        }
+        let obj = rich_payload(4, "", nodes, (1..=(MAX_RICH_NODES as u64 + 500)).collect());
+        let body = decode(4, &obj);
+        assert!(body.text.chars().count() <= MAX_TEXT_CHARS, "chars: {}", body.text.chars().count());
+
+        // One huge text node: emitted text capped at MAX_TEXT_CHARS.
+        let huge = "y".repeat(MAX_TEXT_CHARS + 10_000);
+        let obj2 = rich_payload(4, "", vec![(1, text_node(&huge))], vec![1]);
+        let body2 = decode(4, &obj2);
+        assert_eq!(body2.text.chars().count(), MAX_TEXT_CHARS);
+
+        // System message with > MAX_SYSTEM_STRINGS option strings: capped, and
+        // output text capped at MAX_SYSTEM_TEXT_CHARS.
+        let mut sys = Vec::new();
+        sys.extend_from_slice(&fld(1, b"{from_user} joined the group."));
+        for i in 0..(MAX_SYSTEM_STRINGS + 50) {
+            sys.extend_from_slice(&fld(2, format!("tail{i}").as_bytes()));
+        }
+        let body3 = decode(6, &sys);
+        assert!(body3.text.chars().count() <= MAX_SYSTEM_TEXT_CHARS);
+
+        // A 4 MiB+ blob is rejected/skipped rather than parsed.
+        let mut oversized = vec![0u8; MAX_BLOB_BYTES + 1];
+        oversized[0] = 0x08;
+        let f = parse_fields(&oversized);
+        assert!(f.is_empty(), "oversized blob must not parse");
+    }
+
+    /// P0-3: zero-copy — `Wire::Bytes` borrows directly from the source blob.
+    #[test]
+    fn wire_bytes_borrow_without_copying() {
+        let blob = fld(1, b"hello world");
+        let fields = parse_fields(&blob);
+        match first(&fields, 1) {
+            Some(Wire::Bytes(slice)) => {
+                // The borrowed slice points INTO the source buffer, not a copy.
+                let base = blob.as_ptr() as usize;
+                let borrowed = slice.as_ptr() as usize;
+                assert!(
+                    borrowed >= base && borrowed < base + blob.len(),
+                    "bytes field must borrow from the source blob"
+                );
+                assert_eq!(slice, b"hello world");
+            }
+            other => panic!("expected borrowed bytes field, got {other:?}"),
+        }
     }
 }

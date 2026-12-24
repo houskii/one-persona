@@ -183,7 +183,10 @@ const NOISE_TOKEN_PATTERNS: RegExp[] = [
   /^act_v\d+_/i,
   /^op:\/\//i,
   /^[a-z]+_\d+$/i,
-  /_[a-z0-9]*\d+[a-z0-9]*_/i,
+  // NOTE: the former `/_<alnum>*\d+<alnum>*_/` pattern was a cubic O(n^3)
+  // ReDoS regex on long underscore/digit tokens (`a_0000...0`); the linear
+  // `_`+digit check in `isNoiseToken` below covers the exact same tokens (and
+  // more) in O(n).
 ];
 
 function isNoiseToken(token: string): boolean {

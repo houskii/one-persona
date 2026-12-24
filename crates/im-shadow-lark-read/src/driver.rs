@@ -74,6 +74,11 @@ pub struct ChatRow {
     pub avatar_key: Option<String>,
     pub is_external: bool,
     pub thread_mode: Option<String>,
+    /// Preferred latest-message id from `im.db.chats` (`last_message_id`,
+    /// falling back to `last_visible_message_id`). Lets the conversation-list
+    /// previews fetch only the page's last messages by PRIMARY KEY instead of
+    /// scanning `messages`. Empty when unknown.
+    pub last_message_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -920,14 +925,35 @@ impl LarkDriver {
         };
         let chatters = self.chatter_names();
         self.with_conn("im.db", |conn| {
-            let mut stmt = conn.prepare(
+            // `last_message_id` / `last_visible_message_id` are the chat's
+            // pointer to its latest message; they exist in the real schema
+            // but not in older/synthetic fixtures, so probe `PRAGMA table_info`.
+            let columns: HashSet<String> = conn
+                .prepare("PRAGMA table_info(chats)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            let has_last_message_id = columns.contains("last_message_id");
+            let has_last_visible_id = columns.contains("last_visible_message_id");
+            let last_msg_id_expr = if has_last_message_id {
+                "COALESCE(CAST(last_message_id AS TEXT), '')"
+            } else {
+                "''"
+            };
+            let last_visible_id_expr = if has_last_visible_id {
+                "COALESCE(CAST(last_visible_message_id AS TEXT), '')"
+            } else {
+                "''"
+            };
+            let sql = format!(
                 "SELECT CAST(id AS TEXT), COALESCE(name, ''), type_, COALESCE(update_time, 0),
                         COALESCE(is_shortcut, 0), COALESCE(is_archived, 0),
                         COALESCE(CAST(chatter_id AS TEXT), ''), description,
-                        COALESCE(create_time, 0)
+                        COALESCE(create_time, 0), {last_msg_id_expr}, {last_visible_id_expr}
                  FROM chats WHERE COALESCE(is_deleted, 0) = 0
-                 ORDER BY COALESCE(update_time, 0) DESC, id ASC",
-            )?;
+                 ORDER BY COALESCE(update_time, 0) DESC, id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -940,12 +966,25 @@ impl LarkDriver {
                         r.get::<_, String>(6)?,
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut out = Vec::with_capacity(rows.len());
-            for (chat_id, name, type_, update_time, is_shortcut, is_archived, chatter_id, description, create_time)
-                in rows
+            for (
+                chat_id,
+                name,
+                type_,
+                update_time,
+                is_shortcut,
+                is_archived,
+                chatter_id,
+                description,
+                create_time,
+                last_message_id,
+                last_visible_message_id,
+            ) in rows
             {
                 let mut chat_name = name.trim().to_string();
                 if chat_name.is_empty() && !chatter_id.is_empty() {
@@ -958,6 +997,16 @@ impl LarkDriver {
                     thread_mode = Some("archived".to_string());
                 }
                 let _ = create_time;
+                // Prefer the non-empty `last_message_id`; fall back to
+                // `last_visible_message_id`, then to the legacy description as a
+                // preview.
+                let preferred = if !last_message_id.trim().is_empty() {
+                    last_message_id.trim().to_string()
+                } else if !last_visible_message_id.trim().is_empty() {
+                    last_visible_message_id.trim().to_string()
+                } else {
+                    String::new()
+                };
                 out.push(ChatRow {
                     chat_id,
                     chat_name,
@@ -970,6 +1019,7 @@ impl LarkDriver {
                     avatar_key: None,
                     is_external: false,
                     thread_mode,
+                    last_message_id: preferred,
                 });
             }
             Ok(out)
@@ -1405,42 +1455,135 @@ impl LarkDriver {
     /// Build clean last-message previews for the given chats: the latest
     /// non-deleted message, decoded with the exact content decoder, trimmed to
     /// a single line (max 120 chars) with a sender prefix in group chats.
+    ///
+    /// Performance: only the page's chats are touched, and only their last
+    /// message. The preferred lookup is a single parameterized PRIMARY KEY
+    /// query (`WHERE id IN (...)`) driven by `chats.last_message_id`; for any
+    /// chat whose pointer is empty or points at a deleted/missing row, a small
+    /// per-chat indexed probe resolves the chat's newest row (hitting
+    /// `messages_idx_channel_id_position`, or `chat_id` on synthetic schemas).
+    /// `messages` is never full-scanned and at most `chats.len()` rows are
+    /// decoded.
     fn conversation_previews(&self, chats: &[ChatRow]) -> HashMap<String, String> {
         let mut out: HashMap<String, String> = HashMap::new();
         if chats.is_empty() || self.mirror("messages.db").is_none() {
             return out;
         }
-        let chat_ids: HashSet<String> = chats.iter().map(|c| c.chat_id.clone()).collect();
-        // Latest non-deleted message per chat (one pass, ordered by time asc so
-        // the last write wins per chat).
-        let latest: Vec<MessageRow> = match self.with_conn("messages.db", |conn| {
-            let me = self.config.my_user_id.clone().unwrap_or_default();
-            let mut stmt = conn.prepare(
-                "SELECT CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), ''),
-                        type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0),
-                        COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id,
-                        (COALESCE(CAST(from_id AS TEXT), '') = ?1) AS is_mine
-                 FROM messages
-                 WHERE COALESCE(is_deleted, 0) = 0
-                 ORDER BY create_time ASC, id ASC",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![me])?;
-            let mut per_chat: HashMap<String, MessageRow> = HashMap::new();
-            while let Some(r) = rows.next()? {
-                let row = map_message_row(r)?;
-                if chat_ids.contains(&row.chat_id) {
-                    per_chat.insert(row.chat_id.clone(), row);
+        let me = self.config.my_user_id.clone().unwrap_or_default();
+        let msg_columns = [
+            "CAST(id AS TEXT), CAST(chat_id AS TEXT), COALESCE(CAST(from_id AS TEXT), '')",
+            "type_, content, COALESCE(create_time, 0), COALESCE(update_time, 0)",
+            "COALESCE(is_edited, 0), COALESCE(is_deleted, 0), parent_id, root_id, thread_id",
+            "(COALESCE(CAST(from_id AS TEXT), '') = ?1) AS is_mine",
+        ];
+        // One PRIMARY KEY lookup per page chat: `last_message_id` ->
+        // `chat_id`, skipping rows that were deleted in the meantime.
+        let page_ids: Vec<String> = chats
+            .iter()
+            .map(|c| c.last_message_id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let page_chat_ids: HashSet<String> = chats.iter().map(|c| c.chat_id.clone()).collect();
+        let mut rows_by_chat: HashMap<String, MessageRow> = HashMap::new();
+        if !page_ids.is_empty() {
+            // ONE parameterized PK query fetches every pointer row that is
+            // alive and belongs to a chat on the page.
+            let placeholders = vec!["?"; page_ids.len()].join(", ");
+            let sql = format!(
+                "SELECT {} FROM messages
+                 WHERE id IN ({placeholders}) AND COALESCE(is_deleted, 0) = 0",
+                msg_columns.join(", ")
+            );
+            let fetched: Vec<MessageRow> = match self.with_conn("messages.db", |conn| {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut params: Vec<SqlValue> = Vec::with_capacity(page_ids.len() + 1);
+                params.push(SqlValue::Text(me.clone()));
+                params.extend(page_ids.iter().cloned().map(SqlValue::Text));
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                let mut out_rows: Vec<MessageRow> = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let row = map_message_row(r)?;
+                    if page_chat_ids.contains(&row.chat_id) {
+                        out_rows.push(row);
+                    }
                 }
+                Ok(out_rows)
+            }) {
+                Ok(rows) => rows,
+                Err(_) => Vec::new(),
+            };
+            for row in fetched {
+                rows_by_chat.insert(row.chat_id.clone(), row);
             }
-            Ok(per_chat.into_values().collect::<Vec<_>>())
-        }) {
-            Ok(rows) => rows,
-            Err(_) => return out,
-        };
+        }
+        // Fallback for any page chat without a resolved last message (empty
+        // pointer, or the pointer's row was deleted/missing): a per-chat
+        // probe. Prefer the `(channel_id, position)` index when the columns
+        // exist (real schema), else the `chat_id` + newest ordering used by
+        // synthetic fixtures.
+        let missing: Vec<&ChatRow> = chats
+            .iter()
+            .filter(|c| !rows_by_chat.contains_key(&c.chat_id))
+            .collect();
+        if !missing.is_empty() {
+            let fallback_rows: Vec<MessageRow> = match self.with_conn("messages.db", |conn| {
+                let columns: HashSet<String> = conn
+                    .prepare("PRAGMA table_info(messages)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                let has_channel_pos =
+                    columns.contains("channel_id") && columns.contains("position");
+                let fallback_sql = if has_channel_pos {
+                    format!(
+                        "SELECT {} FROM messages
+                         WHERE channel_id = ?2 AND COALESCE(is_deleted, 0) = 0
+                         ORDER BY position DESC LIMIT 1",
+                        msg_columns.join(", ")
+                    )
+                } else {
+                    format!(
+                        "SELECT {} FROM messages
+                         WHERE CAST(chat_id AS TEXT) = ?2 AND COALESCE(is_deleted, 0) = 0
+                         ORDER BY create_time DESC, id DESC LIMIT 1",
+                        msg_columns.join(", ")
+                    )
+                };
+                let probe_chat = |chat_id: &str| -> Result<Option<MessageRow>, DriverError> {
+                    let mut stmt = conn.prepare(&fallback_sql)?;
+                    let mut rows = stmt.query(rusqlite::params![me.clone(), chat_id])?;
+                    match rows.next()? {
+                        Some(r) => Ok(Some(map_message_row(r)?)),
+                        None => Ok(None),
+                    }
+                };
+                let mut found = Vec::new();
+                for c in &missing {
+                    if let Some(row) = probe_chat(&c.chat_id)? {
+                        found.push(row);
+                    }
+                }
+                Ok(found)
+            }) {
+                Ok(rows) => rows,
+                Err(_) => Vec::new(),
+            };
+            for row in fallback_rows {
+                rows_by_chat.insert(row.chat_id.clone(), row);
+            }
+        }
+        if rows_by_chat.is_empty() {
+            return out;
+        }
         let contacts = self.contact_map();
-        let chat_types: HashMap<&str, &str> = chats.iter().map(|c| (c.chat_id.as_str(), c.chat_type.as_str())).collect();
-        for row in latest {
-            let msg = self.to_message(&row, &contacts);
+        let chat_types: HashMap<&str, &str> =
+            chats.iter().map(|c| (c.chat_id.as_str(), c.chat_type.as_str())).collect();
+        // Decode at most one row per page chat (never the full table).
+        for c in chats {
+            let Some(row) = rows_by_chat.get(&c.chat_id) else { continue };
+            let msg = self.to_message(row, &contacts);
             let clean = clean_preview_text(&msg.text);
             if clean.is_empty() {
                 continue;
@@ -1999,8 +2142,19 @@ fn decode_row_content(code: i64, raw: &SqlValue) -> Option<DecodedRow> {
     if let Ok(s) = std::str::from_utf8(blob) {
         if let Ok(value) = serde_json::from_str::<Value>(s) {
             if kind == 13 {
-                if let Some(card) = crate::message_cards::card_view(&value) {
+                // Try the wrapped shape first (`{"cardContent": {"jsonBody": ...}}`),
+                // then retry an UNWRAPPED raw card body (`{"body": {"elements": ...}}`)
+                // as the jsonBody string. If neither yields a view, emit the clean
+                // `[卡片]` stand-in so raw JSON can NEVER leak into `Message.text`.
+                let card = crate::message_cards::card_view(&value).or_else(|| {
+                    crate::message_cards::card_view(&json!({"cardContent": {"jsonBody": s}}))
+                });
+                if let Some(card) = card {
                     let text = crate::message_cards::card_text(&card, 8000);
+                    let generic = text.trim().is_empty()
+                        || text.trim() == "卡片消息"
+                        || text.trim() == "卡片";
+                    let text = if generic { "[卡片]".to_string() } else { text };
                     let body = crate::local_content::Body {
                         text: text.clone(),
                         card: Some(card),
@@ -2013,6 +2167,16 @@ fn decode_row_content(code: i64, raw: &SqlValue) -> Option<DecodedRow> {
                         body: Some(body),
                     });
                 }
+                let body = crate::local_content::Body {
+                    text: "[卡片]".to_string(),
+                    ..Default::default()
+                };
+                return Some(DecodedRow {
+                    text: Some("[卡片]".to_string()),
+                    content_type: Some("card"),
+                    annotations: Vec::new(),
+                    body: Some(body),
+                });
             }
             // Other JSON fixtures: leave the mapping to the legacy extractors.
             let _ = value;
@@ -2845,7 +3009,7 @@ mod tests {
         };
         let mut obj = pb_field(800, &rich);
         if with_annotation {
-            let item = pb_field(2, b"enterprise_7112760504");
+            let item = pb_field(2, b"enterprise_12345");
             let group = pb_field(1, &item);
             let mut ann = Vec::new();
             ann.extend_from_slice(&pb_field(1, b"baike"));
@@ -2897,6 +3061,81 @@ mod tests {
         assert_eq!(card["title"], "需求评审", "card view: {card}");
     }
 
+    /// P0-4(b): a type=13 row whose content is raw UNWRAPPED card JSON
+    /// (`{"body":{"elements":[...]}}`, no `"cardContent"` wrapper) must decode
+    /// to clean card text + `ext.*.card` (never leak the raw JSON).
+    #[test]
+    fn type_13_unwrapped_raw_card_json_decodes_to_clean_text_and_card_ext() {
+        let fx = fixture_account("p0-card-rawjson");
+        let raw = json!({
+            "header": {"title": {"tag": "plain_text", "property": {"content": "发布评审"}}},
+            "body": {"elements": [
+                {"tag": "markdown", "property": {"elements": [{"tag": "plain_text", "property": {"content": "请确认发布"}}]}}
+            ]}
+        })
+        .to_string();
+        fx.append_blob_message("m-rawcard", "c-pin", "u-bob", 13, raw.as_bytes(), 1735002001000);
+        // Malformed type=13 JSON: must fall back to "[卡片]" with ZERO raw leak.
+        fx.append_blob_message(
+            "m-badcard",
+            "c-pin",
+            "u-bob",
+            13,
+            b"{not valid json at all",
+            1735002002000,
+        );
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+
+        let good = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-rawcard"}))
+            .unwrap();
+        assert_eq!(good["message"]["content_type"], "card");
+        let text = good["message"]["text"].as_str().unwrap();
+        assert!(!text.contains("{\"body\""), "raw card json leaked: {text}");
+        assert!(!text.contains("\"elements\""), "raw card json leaked: {text}");
+        assert!(text.contains("发布评审"), "clean summary: {text}");
+        assert!(text.contains("请确认发布"), "clean summary: {text}");
+        let card = &good["message"]["ext"]["lark"]["card"];
+        assert_eq!(card["title"], "发布评审", "card view: {card}");
+
+        let bad = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-badcard"}))
+            .unwrap();
+        assert_eq!(bad["message"]["content_type"], "card");
+        let text = bad["message"]["text"].as_str().unwrap();
+        assert_eq!(text, "[卡片]", "malformed card fallback: {text}");
+        assert!(!text.contains("{not valid"), "raw json leaked: {text}");
+    }
+
+    /// P0-4(a) at the row level: a protobuf type=6 system payload whose
+    /// `{1: "from_user", 2: "Alice"}` / `{1: "to_chatters", 2: "Bob"}` map
+    /// entries are protobuf-encoded bytes (valid UTF-8 bearing control chars)
+    /// must be recursed into, substituted, and never dropped.
+    #[test]
+    fn type_6_system_nested_protobuf_map_entries_substitute_in_driver() {
+        let fx = fixture_account("p0-sys-nested");
+        let mut from_entry = Vec::new();
+        from_entry.extend_from_slice(&pb_field(1, b"from_user"));
+        from_entry.extend_from_slice(&pb_field(2, b"Alice"));
+        let mut to_entry = Vec::new();
+        to_entry.extend_from_slice(&pb_field(1, b"to_chatters"));
+        to_entry.extend_from_slice(&pb_field(2, b"Bob"));
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&pb_field(1, b"{from_user} invited {to_chatters} to the group."));
+        blob.extend_from_slice(&pb_field(2, &from_entry));
+        blob.extend_from_slice(&pb_field(2, &to_entry));
+        fx.append_blob_message("m-sys-nested", "c-pin", "u-system", 6, &blob, 1735002003000);
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        let msg = driver
+            .get_message(&json!({"conversation_id": "c-pin", "message_id": "m-sys-nested"}))
+            .unwrap();
+        assert_eq!(msg["message"]["content_type"], "system");
+        let text = msg["message"]["text"].as_str().unwrap();
+        assert_eq!(text, "Alice invited Bob to the group.", "text: {text}");
+        assert!(!text.contains("from_user"));
+        assert!(!text.contains("to_chatters"));
+    }
+
     #[test]
     fn protobuf_type_6_system_is_system_never_audio_and_substitutes_placeholders() {
         let fx = fixture_account("p7a-sys");
@@ -2936,5 +3175,64 @@ mod tests {
         // DM chat also gets a clean preview (no sender prefix in DMs).
         let dm = items.iter().find(|c| c["native_id"] == "c-dm").unwrap();
         assert_eq!(dm["last_message_preview"], "hi bob");
+    }
+
+    #[test]
+    fn conversation_previews_uses_last_message_id_pk_lookup_and_falls_back_when_missing_or_deleted() {
+        // P0-1: previews resolve via `chats.last_message_id` (one PK query for
+        // the page), and fall back to a per-chat indexed probe when the
+        // pointer is empty or the pointed-at row is deleted/missing.
+        let fx = fixture_account("p0-preview-pk");
+        // c-pin: last_message_id points at the rich-text message -> the PK
+        // lookup returns it directly.
+        fx.set_chat_last_message_id("c-pin", Some("m-prev"), None);
+        // c-dm: pointer is empty -> fallback picks its newest alive message.
+        fx.set_chat_last_message_id("c-dm", None, None);
+        // A newer message in c-pin (a full scan would have picked this one up,
+        // not the PK-addressed m-prev).
+        fx.append_blob_message("m-prev", "c-pin", "u-bob", 4, &rich_text_blob("现在怎么维护", true), 1735001009000);
+        // c-dm gets a newer message AFTER the pointer-less chat row; the
+        // fallback must return the newest alive row, not the fixture's first.
+        fx.append_message(
+            &LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap(),
+            "m-dm-new",
+            "c-dm",
+            "u-bob",
+            "Bob",
+            1_735_002_000_000,
+            "text",
+            "newest dm message",
+            "normal",
+        );
+        let driver = LarkDriver::open(fx.config(), fx.workspace.clone()).unwrap();
+        let list = driver.list_conversations(&json!({})).unwrap();
+        let items = list["items"].as_array().unwrap();
+        let pinned = items.iter().find(|c| c["native_id"] == "c-pin").unwrap();
+        assert_eq!(
+            pinned["last_message_preview"].as_str().unwrap(),
+            "Bob: 现在怎么维护",
+            "PK-addressed preview: {pinned}"
+        );
+        let dm = items.iter().find(|c| c["native_id"] == "c-dm").unwrap();
+        assert_eq!(dm["last_message_preview"], "newest dm message", "fallback preview: {dm}");
+
+        // Pointers that cannot be used: c-pin's last_message_id targets a
+        // DELETED row (batch PK query skips it -> fallback resolves the newest
+        // alive message), and c-dm has an empty last_message_id but a valid
+        // last_visible_message_id (preferred non-empty pointer).
+        let fx2 = fixture_account("p0-preview-pk-deleted");
+        fx2.set_chat_last_message_id("c-pin", Some("m-deleted"), None);
+        fx2.set_chat_last_message_id("c-dm", None, Some("m-6"));
+        let driver2 = LarkDriver::open(fx2.config(), fx2.workspace.clone()).unwrap();
+        let list2 = driver2.list_conversations(&json!({})).unwrap();
+        let items2 = list2["items"].as_array().unwrap();
+        let pinned2 = items2.iter().find(|c| c["native_id"] == "c-pin").unwrap();
+        assert_eq!(
+            pinned2["last_message_preview"].as_str().unwrap(),
+            "Bob: fifth newest",
+            "deleted pointer falls back to newest alive: {pinned2}"
+        );
+        let dm2 = items2.iter().find(|c| c["native_id"] == "c-dm").unwrap();
+        assert_eq!(dm2["last_message_preview"], "hi bob", "last_visible_message_id pointer: {dm2}");
     }
 }

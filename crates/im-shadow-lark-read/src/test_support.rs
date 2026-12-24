@@ -137,6 +137,7 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
             name TEXT,
             last_message_id TEXT,
             last_message_position INTEGER,
+            last_visible_message_id TEXT,
             update_time INTEGER,
             chatter_id TEXT,
             description TEXT,
@@ -319,6 +320,34 @@ impl FixtureAccount {
             &self.plain_dir.join("messages.db-wal"),
             &self.account_dir.join("messages.db"),
             &self.account_dir.join("messages.db-wal"),
+        );
+    }
+
+    /// Update a chat's `last_message_id` / `last_visible_message_id` pointer in
+    /// the plaintext `im.db` and re-encrypt its source files (`None` leaves the
+    /// column NULL).
+    #[allow(dead_code)]
+    pub fn set_chat_last_message_id(
+        &self,
+        chat_id: &str,
+        last_message_id: Option<&str>,
+        last_visible_message_id: Option<&str>,
+    ) {
+        let plain = self.plain_dir.join("im.db");
+        let conn = Connection::open(&plain).unwrap();
+        conn.execute(
+            "UPDATE chats SET last_message_id = ?1, last_visible_message_id = ?2 WHERE id = ?3",
+            rusqlite::params![last_message_id, last_visible_message_id, chat_id],
+        )
+        .unwrap();
+        drop(conn);
+        write_encrypted(
+            CipherProfile::Lark,
+            &self.key,
+            &plain,
+            &self.plain_dir.join("im.db-wal"),
+            &self.account_dir.join("im.db"),
+            &self.account_dir.join("im.db-wal"),
         );
     }
 
