@@ -302,3 +302,36 @@ describe("P0-6 ContextdClient validates typed read responses with Zod", () => {
     await cleanup();
   });
 });
+
+describe("plugin.shutdown runs the optional onShutdown hook", () => {
+  it("awaits async onShutdown before replying and closing", async () => {
+    let hookRan = false;
+    let closed = false;
+    const h = harness(readManifest, {
+      listConversations: () => ({ items: [], next_cursor: null, has_more: false }),
+      onShutdown: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        hookRan = true;
+      },
+    });
+    void h.server.closed.then(() => {
+      closed = true;
+    });
+    h.send({ jsonrpc: "2.0", id: 21, method: "plugin.shutdown", params: {} });
+    const resp = await h.waitFor((f) => f.id === 21);
+    expect(resp.result).toEqual({ ok: true });
+    expect(hookRan).toBe(true);
+    // The hook completes before the server reports itself closed.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(closed).toBe(true);
+  });
+
+  it("still supports shutdown without an onShutdown hook", async () => {
+    const h = harness(readManifest, {
+      listConversations: () => ({ items: [], next_cursor: null, has_more: false }),
+    });
+    h.send({ jsonrpc: "2.0", id: 22, method: "plugin.shutdown", params: {} });
+    const resp = await h.waitFor((f) => f.id === 22);
+    expect(resp.result).toEqual({ ok: true });
+  });
+});

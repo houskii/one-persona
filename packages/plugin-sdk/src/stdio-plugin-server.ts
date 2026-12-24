@@ -56,6 +56,12 @@ export interface StdioPluginHandlers {
    * passes the manifest entry's `config` here).
    */
   onInitialize?: (init: PluginInitializeParams) => void | Promise<void>;
+  /**
+   * Optional hook invoked when `plugin.shutdown` arrives (after the reply is
+   * queued, before the server stops reading). Awaited before `closed` resolves
+   * so plugins can release sockets, child processes and other resources.
+   */
+  onShutdown?: () => void | Promise<void>;
 }
 
 /** `plugin.initialize` params sent by `op-contextd` (all fields optional). */
@@ -211,6 +217,9 @@ export function createStdioPluginServer(options: StdioPluginOptions): StdioPlugi
         return PluginHealthSchema.parse(health);
       }
       case "plugin.shutdown":
+        if (handlers.onShutdown) {
+          await handlers.onShutdown();
+        }
         return { ok: true };
       case "read.conversations.list":
         if (!handlers.listConversations) throw new PluginRpcError(JSON_RPC_ERROR_CODES.plugin.unimplemented, "not implemented");

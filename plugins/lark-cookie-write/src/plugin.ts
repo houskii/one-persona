@@ -7,13 +7,24 @@
  * - `reply_message` (risk medium): reply/quote a message in a conversation
  * - `react` (risk low): add an emoji reaction to a message
  *
- * Authentication: a cookie file (`config.cookie_path` or
- * `~/.im-shadow/lark/web-cookies.json`). Missing cookies -> `-32001
- * auth_required`.
+ * Two transports are supported, selected by `config.mode`:
+ * - `"http"` (default): a cookie file (`config.cookie_path` or
+ *   `~/.im-shadow/lark/web-cookies.json`) + a configured `gateway_base_url`.
+ *   Execution POSTs to the gateway carrying the `idempotency_key` both in the
+ *   JSON body and in the `Idempotency-Key` header.
+ * - `"cdp_browser"`: a native CDP browser bridge (`cdp-bridge.ts`) that attaches
+ *   to a loopback Chrome DevTools endpoint (`cdp_url`) or launches Chrome with
+ *   a persistent profile, then evaluates the bundled `web_bridge.js` against a
+ *   logged-in messenger page configured by `messenger_url`.
  *
- * Execution POSTs to the configured `gateway_base_url` (injectable `fetch` for
- * tests) carrying the `idempotency_key` both in the JSON body and in the
- * `Idempotency-Key` header so the endpoint can deduplicate retries.
+ * `mode` auto-selects `"cdp_browser"` when `mode === "cdp_browser"` or when
+ * `cdp_url` / `messenger_url` are set without `gateway_base_url`; otherwise it
+ * defaults to `"http"` so existing HTTP configurations keep working unchanged.
+ *
+ * Authentication:
+ * - `http`: missing/invalid cookie -> `-32001 auth_required`.
+ * - `cdp_browser`: missing `messenger_url` or a redirected/login page ->
+ *   `-32001 auth_required`.
  */
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -25,6 +36,23 @@ import {
   type ActionSpec,
 } from "@one-persona/protocol";
 import { PluginRpcError, type PluginInitializeParams } from "@one-persona/plugin-sdk";
+
+import {
+  CdpBrowserBridge,
+  type BridgeWriteRequest,
+  type CdpBridgeConfig,
+  type CdpWriteResult,
+  type WriteBridgeMode,
+} from "./cdp-bridge.js";
+
+export { validateCdpUrl, validateMessengerUrl, isMessengerPage, scopeFingerprint } from "./cdp-bridge.js";
+export {
+  CdpBrowserBridge,
+  resolveBridgeAssetPath,
+  shutdownSharedCdpBridge,
+  getSharedCdpBridge,
+} from "./cdp-bridge.js";
+export type { CdpBridgeConfig, BridgeWriteRequest, CdpWriteResult, WriteBridgeMode } from "./cdp-bridge.js";
 
 export const PLUGIN_ID = "lark-cookie-write";
 export const ACTIONS: ActionSpec[] = [
@@ -75,12 +103,28 @@ export const ACTIONS: ActionSpec[] = [
 ];
 
 export interface CookieWriteConfig {
+  /** Transport mode (`"http"` default, or `"cdp_browser"`). */
+  mode?: WriteBridgeMode;
   /** Path to the cookie file (defaults to `~/.im-shadow/lark/web-cookies.json`). */
   cookie_path?: string;
   /** Base URL of the lark web gateway API (e.g. `http://127.0.0.1:9999`). */
   gateway_base_url?: string;
   /** Optional own user id (for previews) */
   my_user_id?: string;
+  /** Loopback Chrome DevTools endpoint to attach to (`cdp_browser` mode). */
+  cdp_url?: string;
+  /** Messenger page URL (`cdp_browser` mode). No default: must be configured. */
+  messenger_url?: string;
+  /** Browser profile directory (`cdp_browser` mode, default `~/.one-persona/browser/default`). */
+  profile_dir?: string;
+  /** Chrome/Chromium executable used when `cdp_url` is not configured. */
+  chrome_binary?: string;
+  /** Run the launched browser headless (default true). */
+  headless?: boolean;
+  /** Expected account scope; actions on a different account are refused. */
+  expected_scope?: string;
+  /** Per-call CDP timeout in milliseconds (default 30_000). */
+  timeout_ms?: number;
 }
 
 export interface CookieWriteOptions {
@@ -90,10 +134,15 @@ export interface CookieWriteOptions {
   fetchImpl?: typeof fetch;
   /** Injectable cookie reader (tests can stub the file). */
   readCookieFile?: (path: string) => Promise<string | null>;
+  /** Injectable CDP bridge (tests use a mock CDP server; default is lazy). */
+  bridge?: CdpBrowserBridge;
+  /** Override the bundled bridge script source (tests can use a stub). */
+  bridgeScript?: string;
 }
 
 export interface CookieWriteRuntime {
   readonly config: CookieWriteConfig;
+  readonly mode: WriteBridgeMode;
   onInitialize(init: PluginInitializeParams): void;
   listActions(): ActionSpec[];
   previewAction(name: string, args: Record<string, unknown>): ActionPreview;
@@ -104,15 +153,22 @@ export interface CookieWriteRuntime {
     approval_id?: string;
   }): Promise<unknown>;
   health(): Promise<{
-    status: "ok" | "auth_required";
+    status: "ok" | "auth_required" | "degraded";
     message?: string;
     checked_at_ms?: number;
     details?: Record<string, unknown>;
   }>;
+  /** Release resources (CDP socket + spawned browser). Idempotent. */
+  shutdown(): Promise<void>;
 }
 
 export function defaultCookiePath(): string {
   return join(homedir(), ".im-shadow", "lark", "web-cookies.json");
+}
+
+/** Default browser profile directory for `cdp_browser` mode. */
+export function defaultProfileDir(): string {
+  return join(homedir(), ".one-persona", "browser", "default");
 }
 
 /** Normalize a cookie file payload to a `Cookie` header value. */
@@ -193,22 +249,61 @@ function summarizeText(text: string, max = 120): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
+/**
+ * Resolve the effective transport mode from config.
+ *
+ * "cdp_browser" wins when explicitly requested, or when a CDP/messenger URL is
+ * configured without a gateway base URL. Everything else stays "http" so
+ * existing HTTP configs and tests behave exactly as before.
+ */
+export function resolveMode(config: CookieWriteConfig): WriteBridgeMode {
+  if (config.mode === "cdp_browser") return "cdp_browser";
+  if (config.mode === "http") return "http";
+  const hasCdp = Boolean(config.cdp_url?.trim() || config.messenger_url?.trim());
+  const hasGateway = Boolean(config.gateway_base_url?.trim());
+  if (hasCdp && !hasGateway) return "cdp_browser";
+  return "http";
+}
+
+function applyString(cfg: Record<string, unknown>, key: string): string | undefined {
+  const value = cfg[key];
+  return typeof value === "string" && value ? value : undefined;
+}
+
 export function createCookieWriteRuntime(options: CookieWriteOptions = {}): CookieWriteRuntime {
+  let bridge: CdpBrowserBridge | null = options.bridge ?? null;
+
   const runtime: CookieWriteRuntime = {
     config: { ...(options.config ?? {}) },
+
+    get mode(): WriteBridgeMode {
+      return resolveMode(runtime.config);
+    },
 
     onInitialize(init: PluginInitializeParams): void {
       if (init.config && typeof init.config === "object") {
         const cfg = init.config as Record<string, unknown>;
-        if (typeof cfg.cookie_path === "string" && !options.config?.cookie_path) {
-          runtime.config.cookie_path = cfg.cookie_path;
+        const setIfUnset = (key: keyof CookieWriteConfig, value: unknown): void => {
+          if (options.config?.[key] !== undefined) return;
+          if (value === undefined) return;
+          (runtime.config as Record<string, unknown>)[key] = value;
+        };
+        setIfUnset("mode", cfg.mode === "http" || cfg.mode === "cdp_browser" ? cfg.mode : undefined);
+        setIfUnset("cookie_path", applyString(cfg, "cookie_path"));
+        setIfUnset("gateway_base_url", applyString(cfg, "gateway_base_url"));
+        setIfUnset("my_user_id", applyString(cfg, "my_user_id"));
+        setIfUnset("cdp_url", applyString(cfg, "cdp_url"));
+        setIfUnset("messenger_url", applyString(cfg, "messenger_url"));
+        setIfUnset("profile_dir", applyString(cfg, "profile_dir"));
+        setIfUnset("chrome_binary", applyString(cfg, "chrome_binary"));
+        setIfUnset("expected_scope", applyString(cfg, "expected_scope"));
+        if (typeof cfg.headless === "boolean") setIfUnset("headless", cfg.headless);
+        if (typeof cfg.timeout_ms === "number" && Number.isFinite(cfg.timeout_ms)) {
+          setIfUnset("timeout_ms", cfg.timeout_ms);
         }
-        if (typeof cfg.gateway_base_url === "string" && !options.config?.gateway_base_url) {
-          runtime.config.gateway_base_url = cfg.gateway_base_url;
-        }
-        if (typeof cfg.my_user_id === "string" && !options.config?.my_user_id) {
-          runtime.config.my_user_id = cfg.my_user_id;
-        }
+        // The injected bridge was configured for the previous options; reset
+        // so a freshly initialized config builds one from the merged values.
+        if (!options.bridge) bridge = null;
       }
     },
 
@@ -253,147 +348,266 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
     },
 
     async executeAction(params): Promise<unknown> {
-      const { name, args, idempotency_key } = params;
-      const cookiePath = runtime.config.cookie_path || defaultCookiePath();
-      const cookie = options.readCookieFile
-        ? await options.readCookieFile(cookiePath)
-        : await readCookieFromFile(cookiePath);
-      if (!cookie) {
-        throw new PluginRpcError(
-          JSON_RPC_ERROR_CODES.plugin.authRequired,
-          `lark web cookie is missing: provide a valid cookie file at ${cookiePath} (login to the lark web channel or export web-cookies.json)`,
-          { code: "auth_required", cookie_path: cookiePath },
-        );
+      if (runtime.mode === "cdp_browser") {
+        return executeCdp(runtime, bridgeFor, params);
       }
-      const baseUrl = (runtime.config.gateway_base_url ?? "").replace(/\/+$/, "");
-      if (!baseUrl) {
-        throw new PluginRpcError(
-          JSON_RPC_ERROR_CODES.invalidParams,
-          "lark-cookie-write: gateway_base_url is not configured",
-        );
-      }
-      const conversationUrn = args.conversation_urn ?? args.conversation_id;
-      if (typeof conversationUrn !== "string" || !conversationUrn) {
-        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `${name}: conversation_urn is required`);
-      }
-      const conversationId = urnTail(conversationUrn, "conversation/") ?? conversationUrn;
-
-      let path: string;
-      let body: Record<string, unknown>;
-      if (name === "send_message" || name === "reply_message") {
-        const text = args.text;
-        if (typeof text !== "string" || !text) {
-          throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `${name}: text is required`);
-        }
-        path = "/api/messages";
-        body = {
-          conversation_id: conversationId,
-          text,
-          idempotency_key,
-        };
-        if (name === "reply_message") {
-          const replyUrn = args.reply_to_message_urn ?? args.reply_to ?? args.quote_urn;
-          body.reply_to_message_id = urnTail(replyUrn, "message/") ?? replyUrn ?? null;
-        }
-        if (params.approval_id) body.approval_id = params.approval_id;
-      } else if (name === "react") {
-        const emoji = args.emoji;
-        const messageUrn = args.message_urn ?? args.message_id;
-        if (typeof emoji !== "string" || !emoji) {
-          throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "react: emoji is required");
-        }
-        if (typeof messageUrn !== "string" || !messageUrn) {
-          throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "react: message_urn is required");
-        }
-        path = "/api/reactions";
-        body = {
-          conversation_id: conversationId,
-          message_id: urnTail(messageUrn, "message/") ?? messageUrn,
-          emoji,
-          idempotency_key,
-        };
-      } else {
-        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `unknown action: ${name}`);
-      }
-
-      const doFetch = options.fetchImpl ?? fetch;
-      let response: Response;
-      try {
-        response = await doFetch(`${baseUrl}${path}`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            cookie,
-            "idempotency-key": idempotency_key,
-          },
-          body: JSON.stringify(body),
-        });
-      } catch (err) {
-        // The request may have reached the server: signal an ambiguous write.
-        throw new PluginRpcError(
-          JSON_RPC_ERROR_CODES.plugin.ambiguousWrite,
-          `lark-cookie-write: network error while ${name}: ${(err as Error).message}`,
-          { code: "ambiguous_write" },
-        );
-      }
-      if (response.status === 401 || response.status === 403) {
-        throw new PluginRpcError(
-          JSON_RPC_ERROR_CODES.plugin.authRequired,
-          `lark-cookie-write: cookie rejected (HTTP ${response.status}); refresh ${cookiePath}`,
-          { status: response.status },
-        );
-      }
-      if (!response.ok) {
-        // P0-5: never embed raw upstream response body text in the error
-        // (it could leak tokens/PII/HTML). Report only the status + action.
-        throw new PluginRpcError(
-          JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
-          `lark-cookie-write: ${name} failed with HTTP ${response.status}`,
-          { status: response.status, action: name },
-        );
-      }
-      let payload: Record<string, unknown> = {};
-      try {
-        payload = (await response.json()) as Record<string, unknown>;
-      } catch {
-        payload = {};
-      }
-      const messageId =
-        (typeof payload.message_id === "string" && payload.message_id) ||
-        (typeof payload.server_id === "string" && payload.server_id) ||
-        (typeof payload.id === "string" && payload.id) ||
-        `ref-${idempotency_key}`;
-      return {
-        outcome: "accepted",
-        driver_ref: `lark-cookie:${messageId}`,
-        message_id: messageId,
-      };
+      return executeHttp(runtime, params);
     },
 
     async health() {
-      const cookiePath = runtime.config.cookie_path || defaultCookiePath();
-      const cookie = options.readCookieFile
-        ? await options.readCookieFile(cookiePath)
-        : await readCookieFromFile(cookiePath);
-      const baseDetails = {
-        cookie_path: cookiePath,
-        gateway_configured: Boolean(runtime.config.gateway_base_url),
-      };
-      if (!cookie || !isUsableCookie(cookie)) {
-        return {
-          status: "auth_required" as const,
-          message: `lark web cookie is missing or invalid at ${cookiePath}; login to the lark web channel or export web-cookies.json`,
-          details: baseDetails,
-          checked_at_ms: Date.now(),
-        };
+      if (runtime.mode === "cdp_browser") {
+        const health = await bridgeFor().health();
+        return { ...health, checked_at_ms: Date.now() };
       }
+      return healthHttp(runtime);
+    },
+
+    async shutdown(): Promise<void> {
+      if (bridge) {
+        const current = bridge;
+        bridge = null;
+        await current.shutdown();
+      }
+    },
+  };
+
+  /** Lazily create the CDP bridge from the current config. */
+  function bridgeFor(): CdpBrowserBridge {
+    if (options.bridge) {
+      bridge = options.bridge;
+      return options.bridge;
+    }
+    if (!bridge) {
+      const cdpConfig: CdpBridgeConfig = {
+        cdp_url: runtime.config.cdp_url,
+        messenger_url: runtime.config.messenger_url,
+        profile_dir: runtime.config.profile_dir,
+        chrome_binary: runtime.config.chrome_binary,
+        headless: runtime.config.headless,
+        expected_scope: runtime.config.expected_scope,
+        timeout_ms: runtime.config.timeout_ms,
+      };
+      bridge = new CdpBrowserBridge({ config: cdpConfig, bridgeScript: options.bridgeScript });
+    }
+    return bridge;
+  }
+
+  // ---- HTTP transport ---------------------------------------------------
+
+  async function executeHttp(
+    rt: CookieWriteRuntime,
+    params: { name: string; args: Record<string, unknown>; idempotency_key: string; approval_id?: string },
+  ): Promise<unknown> {
+    const { name, args, idempotency_key } = params;
+    const cookiePath = rt.config.cookie_path || defaultCookiePath();
+    const cookie = options.readCookieFile
+      ? await options.readCookieFile(cookiePath)
+      : await readCookieFromFile(cookiePath);
+    if (!cookie) {
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.authRequired,
+        `lark web cookie is missing: provide a valid cookie file at ${cookiePath} (login to the lark web channel or export web-cookies.json)`,
+        { code: "auth_required", cookie_path: cookiePath },
+      );
+    }
+    const baseUrl = (rt.config.gateway_base_url ?? "").replace(/\/+$/, "");
+    if (!baseUrl) {
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.invalidParams,
+        "lark-cookie-write: gateway_base_url is not configured",
+      );
+    }
+    const conversationUrn = args.conversation_urn ?? args.conversation_id;
+    if (typeof conversationUrn !== "string" || !conversationUrn) {
+      throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `${name}: conversation_urn is required`);
+    }
+    const conversationId = urnTail(conversationUrn, "conversation/") ?? conversationUrn;
+
+    let path: string;
+    let body: Record<string, unknown>;
+    if (name === "send_message" || name === "reply_message") {
+      const text = args.text;
+      if (typeof text !== "string" || !text) {
+        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `${name}: text is required`);
+      }
+      path = "/api/messages";
+      body = {
+        conversation_id: conversationId,
+        text,
+        idempotency_key,
+      };
+      if (name === "reply_message") {
+        const replyUrn = args.reply_to_message_urn ?? args.reply_to ?? args.quote_urn;
+        body.reply_to_message_id = urnTail(replyUrn, "message/") ?? replyUrn ?? null;
+      }
+      if (params.approval_id) body.approval_id = params.approval_id;
+    } else if (name === "react") {
+      const emoji = args.emoji;
+      const messageUrn = args.message_urn ?? args.message_id;
+      if (typeof emoji !== "string" || !emoji) {
+        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "react: emoji is required");
+      }
+      if (typeof messageUrn !== "string" || !messageUrn) {
+        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "react: message_urn is required");
+      }
+      path = "/api/reactions";
+      body = {
+        conversation_id: conversationId,
+        message_id: urnTail(messageUrn, "message/") ?? messageUrn,
+        emoji,
+        idempotency_key,
+      };
+    } else {
+      throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `unknown action: ${name}`);
+    }
+
+    const doFetch = options.fetchImpl ?? fetch;
+    let response: Response;
+    try {
+      response = await doFetch(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          "idempotency-key": idempotency_key,
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      // The request may have reached the server: signal an ambiguous write.
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.ambiguousWrite,
+        `lark-cookie-write: network error while ${name}: ${(err as Error).message}`,
+        { code: "ambiguous_write" },
+      );
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.authRequired,
+        `lark-cookie-write: cookie rejected (HTTP ${response.status}); refresh ${cookiePath}`,
+        { status: response.status },
+      );
+    }
+    if (!response.ok) {
+      // P0-5: never embed raw upstream response body text in the error
+      // (it could leak tokens/PII/HTML). Report only the status + action.
+      throw new PluginRpcError(
+        JSON_RPC_ERROR_CODES.plugin.transientMirrorError,
+        `lark-cookie-write: ${name} failed with HTTP ${response.status}`,
+        { status: response.status, action: name },
+      );
+    }
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+    const messageId =
+      (typeof payload.message_id === "string" && payload.message_id) ||
+      (typeof payload.server_id === "string" && payload.server_id) ||
+      (typeof payload.id === "string" && payload.id) ||
+      `ref-${idempotency_key}`;
+    return {
+      outcome: "accepted",
+      driver_ref: `lark-cookie:${messageId}`,
+      message_id: messageId,
+    };
+  }
+
+  async function healthHttp(rt: CookieWriteRuntime): Promise<{
+    status: "ok" | "auth_required" | "degraded";
+    message?: string;
+    checked_at_ms?: number;
+    details?: Record<string, unknown>;
+  }> {
+    const cookiePath = rt.config.cookie_path || defaultCookiePath();
+    const cookie = options.readCookieFile
+      ? await options.readCookieFile(cookiePath)
+      : await readCookieFromFile(cookiePath);
+    const baseDetails = {
+      mode: "http",
+      cookie_path: cookiePath,
+      gateway_configured: Boolean(rt.config.gateway_base_url),
+    };
+    if (!cookie || !isUsableCookie(cookie)) {
       return {
-        status: "ok" as const,
-        message: "lark-cookie-write ready",
+        status: "auth_required" as const,
+        message: `lark web cookie is missing or invalid at ${cookiePath}; login to the lark web channel or export web-cookies.json`,
         details: baseDetails,
         checked_at_ms: Date.now(),
       };
-    },
-  };
+    }
+    return {
+      status: "ok" as const,
+      message: "lark-cookie-write ready",
+      details: baseDetails,
+      checked_at_ms: Date.now(),
+    };
+  }
+
+  // ---- CDP transport ----------------------------------------------------
+
+  async function executeCdp(
+    rt: CookieWriteRuntime,
+    bridgeProvider: () => CdpBrowserBridge,
+    params: { name: string; args: Record<string, unknown>; idempotency_key: string; approval_id?: string },
+  ): Promise<CdpWriteResult> {
+    const { name, args, idempotency_key } = params;
+    const conversationUrn = args.conversation_urn ?? args.conversation_id;
+    if (typeof conversationUrn !== "string" || !conversationUrn) {
+      throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `${name}: conversation_urn is required`);
+    }
+    const conversationId = urnTail(conversationUrn, "conversation/") ?? conversationUrn;
+
+    let request: BridgeWriteRequest;
+    if (name === "send_message" || name === "reply_message") {
+      const text = args.text;
+      if (typeof text !== "string" || !text) {
+        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `${name}: text is required`);
+      }
+      if (name === "reply_message") {
+        const replyUrn = args.reply_to_message_urn ?? args.reply_to ?? args.quote_urn;
+        const replyTo = urnTail(replyUrn, "message/") ?? replyUrn;
+        if (typeof replyTo !== "string" || !replyTo) {
+          throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "reply_message: reply_to_message_urn is required");
+        }
+        request = {
+          method: "reply",
+          chat: conversationId,
+          to: replyTo,
+          text,
+          idempotency_key,
+        };
+      } else {
+        request = {
+          method: "send",
+          chat: conversationId,
+          text,
+          idempotency_key,
+        };
+      }
+    } else if (name === "react") {
+      const emoji = args.emoji;
+      const messageUrn = args.message_urn ?? args.message_id;
+      if (typeof emoji !== "string" || !emoji) {
+        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "react: emoji is required");
+      }
+      if (typeof messageUrn !== "string" || !messageUrn) {
+        throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "react: message_urn is required");
+      }
+      request = {
+        method: "react",
+        chat: conversationId,
+        message: urnTail(messageUrn, "message/") ?? messageUrn,
+        type: emoji,
+      };
+    } else {
+      throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, `unknown action: ${name}`);
+    }
+    void rt;
+    return bridgeProvider().evaluateWrite(request);
+  }
+
   return runtime;
 }

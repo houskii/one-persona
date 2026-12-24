@@ -3,7 +3,7 @@
   "id": "lark-cookie-write",
   "name": "lark cookie write driver",
   "version": "0.1.0",
-  "description": "lark write driver using the web cookie channel (HTTP API) with idempotent execute + read-back receipt support.",
+  "description": "lark write driver using the web cookie channel (HTTP API) or the native CDP browser bridge (web_bridge.js), with idempotent execute + read-back receipt support.",
   "role": "write",
   "runtime": {
     "kind": "stdio",
@@ -15,9 +15,52 @@
   "config_schema": {
     "type": "object",
     "properties": {
-      "cookie_path": { "type": "string" },
-      "gateway_base_url": { "type": "string" },
-      "my_user_id": { "type": "string" }
+      "mode": {
+        "type": "string",
+        "enum": ["http", "cdp_browser"],
+        "description": "Transport mode. Defaults to http unless mode is cdp_browser or cdp_url/messenger_url is configured without gateway_base_url."
+      },
+      "cookie_path": {
+        "type": "string",
+        "description": "HTTP mode: path to the exported web cookie file."
+      },
+      "gateway_base_url": {
+        "type": "string",
+        "description": "HTTP mode: base URL of the web gateway API."
+      },
+      "my_user_id": {
+        "type": "string",
+        "description": "Optional own user id used in previews."
+      },
+      "cdp_url": {
+        "type": "string",
+        "description": "cdp_browser mode: loopback Chrome DevTools endpoint (http://127.0.0.1:<port>) to attach to instead of launching a browser."
+      },
+      "messenger_url": {
+        "type": "string",
+        "description": "cdp_browser mode: HTTPS messenger page URL (no default; required when using cdp_browser)."
+      },
+      "profile_dir": {
+        "type": "string",
+        "description": "cdp_browser mode: persistent browser profile directory (default ~/.one-persona/browser/default)."
+      },
+      "chrome_binary": {
+        "type": "string",
+        "description": "cdp_browser mode: Chrome/Chromium executable used when cdp_url is not configured."
+      },
+      "headless": {
+        "type": "boolean",
+        "description": "cdp_browser mode: launch the browser headless (default true)."
+      },
+      "expected_scope": {
+        "type": "string",
+        "description": "cdp_browser mode: expected messenger account scope; actions on a different account are refused with target_mismatch."
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 100,
+        "description": "cdp_browser mode: per-call CDP evaluation timeout in milliseconds (default 30000)."
+      }
     }
   }
 }
