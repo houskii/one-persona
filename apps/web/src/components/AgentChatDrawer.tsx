@@ -1,0 +1,271 @@
+/**
+ * Agent Chat drawer (Phase 6C) — a PROPOSE-ONLY multi-turn chat grounded in the
+ * active conversation.
+ *
+ *  - Lists the conversation's sessions, lets the user switch / start a new one
+ *    or delete a session.
+ *  - Sends multi-turn questions via `POST /api/v1/agent-chat/send`.
+ *  - Renders the session's turns.
+ *  - Every assistant reply offers a "Use as draft" button that copies the
+ *    reply text into the composer textarea (never auto-submitting). When the
+ *    conversation is read-only, the button is disabled and the draft is NOT
+ *    applied (the composer stays physically locked).
+ *
+ * ZERO raw-HTML injection: all text is rendered as React text.
+ */
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { api } from "../api/client";
+import type { AgentChatSession, AgentChatTurn } from "../api/types";
+
+export interface AgentChatDrawerProps {
+  conversationUrn: string;
+  conversationTitle: string;
+  /** Whether the active conversation is writable; when false, "Use as draft" is disabled. */
+  canWrite: boolean;
+  /** Copy a reply into the composer draft (never submits). */
+  onUseAsDraft: (text: string) => void;
+  onClose: () => void;
+  onToast?: (message: string) => void;
+}
+
+function hhmm(ms: number): string {
+  const d = new Date(ms);
+  const h = String(d.getHours()).padStart(2, "0");
+  const m = String(d.getMinutes()).padStart(2, "0");
+  return `${h}:${m}`;
+}
+
+export function AgentChatDrawer(props: AgentChatDrawerProps) {
+  const { conversationUrn, conversationTitle, canWrite, onUseAsDraft, onClose, onToast } = props;
+  const [sessions, setSessions] = useState<AgentChatSession[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [active, setActive] = useState<AgentChatSession | null>(null);
+  const newSessionRef = useRef(false);
+  const [message, setMessage] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const loadSessions = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api.agentChatSessions({ conversation_urn: conversationUrn, limit: 20 });
+      const items = res.items ?? [];
+      setSessions(items);
+      setActiveId((prev) => {
+        if (prev && items.some((s) => s.id === prev)) return prev;
+        // Only auto-select a session on initial load, never after "New".
+        return prev === null && !newSessionRef.current ? (items[0]?.id ?? null) : prev;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load chat sessions");
+    } finally {
+      setLoading(false);
+    }
+  }, [conversationUrn]);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  // Load the selected session's turns. While a send just completed we already
+  // hold the freshest session in state, so only fetch when the id changes.
+  const loadedIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeId) {
+      setActive(null);
+      loadedIdRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const s = await api.agentChatSession(activeId);
+        if (!cancelled && loadedIdRef.current !== activeId) {
+          loadedIdRef.current = activeId;
+          setActive(s);
+        }
+      } catch {
+        if (!cancelled && loadedIdRef.current !== activeId) setActive(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId]);
+
+  const startNew = () => {
+    newSessionRef.current = true;
+    loadedIdRef.current = null;
+    setActiveId(null);
+    setActive(null);
+    setError(null);
+  };
+
+  const send = async () => {
+    const text = message.trim();
+    if (!text || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      const res = await api.agentChatSend({
+        conversation_urn: conversationUrn,
+        message: text,
+        ...(activeId ? { session_id: activeId } : {}),
+      });
+      setActive(res.session);
+      setActiveId(res.session.id);
+      newSessionRef.current = false;
+      loadedIdRef.current = res.session.id;
+      setMessage("");
+      setSending(false);
+      // Refresh the session list so the new/updated session appears.
+      await loadSessions();
+      return;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Agent Chat request failed");
+    }
+    setSending(false);
+  };
+
+  const removeSession = async (id: string) => {
+    try {
+      await api.deleteAgentChatSession(id);
+      if (activeId === id) {
+        setActiveId(null);
+        setActive(null);
+      }
+      await loadSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete session");
+    }
+  };
+
+  const useDraft = (turn: AgentChatTurn) => {
+    if (!canWrite) {
+      onToast?.("This source is read-only — the draft cannot be applied.");
+      return;
+    }
+    onUseAsDraft(turn.content);
+    onToast?.("Copied to the composer draft — review before sending.");
+  };
+
+  const turns: AgentChatTurn[] = active?.turns ?? [];
+
+  return (
+    <div className="wb-agentchat-drawer" data-testid="agent-chat-drawer" role="dialog" aria-label="Agent Chat">
+      <div className="wb-agentchat-head">
+        <div>
+          <h3>Agent Chat</h3>
+          <div className="wb-agentchat-sub" data-testid="agent-chat-conversation">
+            {conversationTitle}
+          </div>
+        </div>
+        <button type="button" className="wb-icon-btn" onClick={onClose} aria-label="Close Agent Chat" data-testid="agent-chat-close">
+          ×
+        </button>
+      </div>
+
+      <div className="wb-agentchat-sessions" data-testid="agent-chat-sessions">
+        <div className="wb-agentchat-sessions-head">
+          <span>Sessions</span>
+          <button type="button" className="wb-btn sm ghost" onClick={startNew} data-testid="agent-chat-new">
+            + New
+          </button>
+        </div>
+        {loading && sessions.length === 0 ? <div className="wb-empty">Loading…</div> : null}
+        {!loading && sessions.length === 0 ? <div className="wb-empty">No chat sessions yet.</div> : null}
+        {sessions.map((s) => (
+          <div key={s.id} className={`wb-agentchat-session${s.id === activeId ? " active" : ""}`}>
+            <button
+              type="button"
+              className="wb-agentchat-session-btn"
+              onClick={() => {
+                loadedIdRef.current = null;
+                newSessionRef.current = false;
+                setActiveId(s.id);
+              }}
+              data-testid={`agent-chat-session-${s.id}`}
+            >
+              <span className="wb-agentchat-session-title">{s.title || "Untitled"}</span>
+              <span className="wb-agentchat-session-meta">
+                {hhmm(s.updated_at_ms)} · {s.turns.length} turns
+              </span>
+            </button>
+            <button
+              type="button"
+              className="wb-icon-btn"
+              onClick={() => void removeSession(s.id)}
+              aria-label="Delete session"
+              title="Delete session"
+              data-testid={`agent-chat-delete-${s.id}`}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {error ? (
+        <div className="wb-login-error" role="alert" data-testid="agent-chat-error">
+          {error}
+        </div>
+      ) : null}
+
+      <div className="wb-agentchat-turns" data-testid="agent-chat-turns">
+        {turns.length === 0 ? (
+          <div className="wb-empty">Ask a question about this conversation to start a chat.</div>
+        ) : (
+          turns.map((t, idx) => (
+            <div key={`${t.created_at_ms}-${idx}`} className={`wb-agentchat-turn ${t.role}`} data-testid={`agent-chat-turn-${t.role}`}>
+              <div className="wb-agentchat-turn-meta">
+                <span>{t.role === "user" ? "You" : "Assistant"}</span>
+                {t.role === "assistant" && t.harness ? <span className="wb-tag muted">{t.harness}</span> : null}
+              </div>
+              <div className="wb-agentchat-turn-text">{t.content}</div>
+              {t.role === "assistant" ? (
+                <button
+                  type="button"
+                  className="wb-btn sm"
+                  onClick={() => useDraft(t)}
+                  disabled={!canWrite}
+                  title={canWrite ? "Copy this reply into the composer draft" : "Composer is locked (read-only)"}
+                  data-testid={`agent-chat-use-draft-${idx}`}
+                >
+                  Use as draft
+                </button>
+              ) : null}
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="wb-agentchat-composer">
+        <textarea
+          className="wb-textarea"
+          value={message}
+          onChange={(e) => setMessage(e.target.value)}
+          placeholder="Ask about this conversation…"
+          aria-label="Agent Chat message"
+          data-testid="agent-chat-input"
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="wb-btn primary"
+          onClick={() => void send()}
+          disabled={sending || message.trim().length === 0}
+          data-testid="agent-chat-send"
+        >
+          {sending ? "Thinking…" : "Send"}
+        </button>
+      </div>
+    </div>
+  );
+}

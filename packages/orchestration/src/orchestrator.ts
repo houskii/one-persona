@@ -23,6 +23,9 @@ import { AutoReplyEngine, type AutoReplyRule } from "./scenarios/auto-reply.js";
 import { BackfillScenario, type BackfillSummarizer } from "./scenarios/backfill.js";
 import { CustomAnalysisScenario, type CustomAnalyzer } from "./scenarios/custom-analysis.js";
 import type { LlmApiConfig } from "./agents/llm-api.js";
+import { MrReviewAdapter, type MrReviewAdapterOptions } from "./agents/mr-review.js";
+import { AmaEngine } from "./agents/ama.js";
+import { AgentChatManager, type AgentChatResponder } from "./agents/agent-chat.js";
 
 export interface OrchestratorOptions {
   /** The ONLY gateway surface L3 may touch. `ContextdClient` implements it. */
@@ -56,6 +59,22 @@ export interface OrchestratorOptions {
     analyzerAgentId?: string;
     pageSize?: number;
   };
+  /** MR review adapter options (generic defaults; injectable executor for tests). */
+  mrReview?: MrReviewAdapterOptions;
+  /** AMA engine options (optional injectable MR adapter, initial rules, timeouts). */
+  ama?: {
+    mrAdapter?: MrReviewAdapter;
+    mrReview?: MrReviewAdapterOptions;
+    rules?: import("./agents/ama.js").AmaRule[];
+    runTimeoutMs?: number;
+    harnessCacheTtlMs?: number;
+  };
+  /** Agent chat options (explicit responder, default adapters, timeout). */
+  agentChat?: {
+    responder?: AgentChatResponder;
+    defaultAdapters?: string[];
+    timeoutMs?: number;
+  };
   /** Optional additional EventPump subscribers. */
   subscribers?: EventPumpSubscriber[];
   /** Start the scheduler automatically on `start()` (default true). */
@@ -78,6 +97,9 @@ export class Orchestrator {
   readonly autoReply: AutoReplyEngine;
   readonly backfill: BackfillScenario;
   readonly customAnalysis: CustomAnalysisScenario;
+  readonly mrReview: MrReviewAdapter;
+  readonly ama: AmaEngine;
+  readonly agentChat: AgentChatManager;
 
   private readonly autoStartScheduler: boolean;
   private readonly extraSubscribers: EventPumpSubscriber[];
@@ -168,6 +190,31 @@ export class Orchestrator {
       ...(options.now ? { now: options.now } : {}),
     });
 
+    this.mrReview = new MrReviewAdapter(options.mrReview ?? {});
+
+    this.ama = new AmaEngine({
+      gateway: options.gateway,
+      stateDir: options.stateDir,
+      bus: this.bus,
+      agentPool: this.agentPool,
+      ...(options.ama?.mrAdapter ? { mrAdapter: options.ama.mrAdapter } : options.ama?.mrReview ? { mrReview: options.ama.mrReview } : options.mrReview ? { mrReview: options.mrReview } : {}),
+      ...(options.ama?.rules ? { rules: options.ama.rules } : {}),
+      ...(options.ama?.runTimeoutMs !== undefined ? { runTimeoutMs: options.ama.runTimeoutMs } : {}),
+      ...(options.ama?.harnessCacheTtlMs !== undefined ? { harnessCacheTtlMs: options.ama.harnessCacheTtlMs } : {}),
+      ...(options.now ? { now: options.now } : {}),
+    });
+
+    this.agentChat = new AgentChatManager({
+      gateway: options.gateway,
+      stateDir: options.stateDir,
+      bus: this.bus,
+      agentPool: this.agentPool,
+      ...(options.agentChat?.responder ? { responder: options.agentChat.responder } : {}),
+      ...(options.agentChat?.defaultAdapters ? { defaultAdapters: options.agentChat.defaultAdapters } : {}),
+      ...(options.agentChat?.timeoutMs !== undefined ? { timeoutMs: options.agentChat.timeoutMs } : {}),
+      ...(options.now ? { now: options.now } : {}),
+    });
+
     this.eventPump = new EventPump({
       gateway: options.gateway,
       stateDir: options.stateDir,
@@ -205,6 +252,8 @@ export class Orchestrator {
     await this.webhooks.stop();
     // Cancel & await active historical backfill jobs before the agent pool goes away.
     await this.backfill.stop();
+    // Cancel every active AMA run cleanly before the agent pool goes away.
+    await this.ama.stop();
     await this.agentPool.shutdown();
   }
 

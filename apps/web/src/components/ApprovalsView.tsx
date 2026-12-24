@@ -12,6 +12,7 @@ import { relativeTime } from "../lib/copy";
 import type { ApprovalRecord } from "../api/types";
 import { ApprovalModal, riskBadgeClass } from "./ApprovalModal";
 import { ApproveIcon, RefreshIcon } from "./Icons";
+import { AmaMrPanel } from "./AmaMrPanel";
 
 export interface ApprovalsViewProps {
   onToast: (message: string) => void;
@@ -147,6 +148,8 @@ export function ApprovalsView({ onToast, refreshTick, externalApproval, onClearE
       {modalApproval ? (
         <ApprovalModal approval={modalApproval} onClose={closeModal} onResolved={onResolved} />
       ) : null}
+
+      <AmaMrPanel refreshTick={refreshTick} onToast={onToast} />
     </div>
   );
 }

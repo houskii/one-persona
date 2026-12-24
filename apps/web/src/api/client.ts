@@ -9,7 +9,14 @@
 import { getCsrfToken } from "./session";
 import type {
   ActionResult,
+  AgentChatSendInput,
+  AgentChatSendResponse,
+  AgentChatSession,
   AgentRunResult,
+  AmaConfig,
+  AmaHarnessInfo,
+  AmaRunRecord,
+  AmaRule,
   AnalysisRecord,
   ApiKeyInfo,
   ApprovalRecord,
@@ -22,6 +29,7 @@ import type {
   GraphNode,
   HealthResponse,
   Message,
+  MrReviewResult,
   Page,
   PluginInfo,
   RunCustomAnalysisInput,
@@ -268,6 +276,33 @@ export const api = {
   agents: () => apiRequest<{ items: Array<Record<string, unknown>>; runs?: Array<Record<string, unknown>> }>("/api/v1/agents"),
   runAgent: (input: { agent?: string; prompt: string; system?: string; timeout_ms?: number }) =>
     apiRequest<AgentRunResult>("/api/v1/agents/run", { method: "POST", body: input }),
+
+  // ---- AMA Q&A + MR review (Phase 6C) ----------------------------------
+  amaConfig: () => apiRequest<AmaConfig>("/api/v1/ama/config"),
+  updateAmaConfig: (patch: Partial<{ enabled: boolean; reply_limit: number; rules: AmaRule[] }>) =>
+    apiRequest<AmaConfig>("/api/v1/ama/config", { method: "PATCH", body: patch }),
+  amaHarnesses: (refresh?: boolean) =>
+    apiRequest<{ items: AmaHarnessInfo[] }>(`/api/v1/ama/harnesses${qs({ refresh: refresh ? "true" : undefined })}`),
+  amaRuns: (limit?: number) => apiRequest<{ items: AmaRunRecord[] }>(`/api/v1/ama/runs${qs({ limit })}`),
+  amaRun: (id: string) => apiRequest<AmaRunRecord>(`/api/v1/ama/runs/${encodeURIComponent(id)}`),
+  stopAmaRun: (id: string) =>
+    apiRequest<{ id: string; stopped: boolean; run?: AmaRunRecord }>(`/api/v1/ama/runs/${encodeURIComponent(id)}/stop`, {
+      method: "POST",
+      body: {},
+    }),
+  mrPreview: (input: { query: string; quote?: string }) =>
+    apiRequest<MrReviewResult>("/api/v1/ama/mr/preview", { method: "POST", body: { ...input, preview: true } }),
+  mrRun: (input: { query: string; quote?: string; kind?: "mr_status" | "mr_approve"; preview?: boolean; confirm?: boolean }) =>
+    apiRequest<MrReviewResult>("/api/v1/ama/mr/run", { method: "POST", body: input }),
+
+  // ---- Agent Chat sessions (Phase 6C) ----------------------------------
+  agentChatSessions: (params: { conversation_urn?: string; limit?: number } = {}) =>
+    apiRequest<{ items: AgentChatSession[] }>(`/api/v1/agent-chat/sessions${qs(params)}`),
+  agentChatSession: (id: string) => apiRequest<AgentChatSession>(`/api/v1/agent-chat/sessions/${encodeURIComponent(id)}`),
+  agentChatSend: (input: AgentChatSendInput) =>
+    apiRequest<AgentChatSendResponse>("/api/v1/agent-chat/send", { method: "POST", body: input }),
+  deleteAgentChatSession: (id: string) =>
+    apiRequest<{ id: string; removed: boolean }>(`/api/v1/agent-chat/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // ---- Mobile pairing & API keys --------------------------------------
   createPairingCode: (input: { label?: string; scopes?: string[] } = {}) =>

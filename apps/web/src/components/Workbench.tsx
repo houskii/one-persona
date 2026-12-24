@@ -21,6 +21,7 @@ import { LockIcon, PinIcon, SendIcon, SparkIcon } from "./Icons";
 import { SafeLinkifiedText } from "./SafeText";
 import { InteractiveCard, cardFromExt } from "./InteractiveCard";
 import { MediaAttachments } from "./MediaAttachments";
+import { AgentChatDrawer } from "./AgentChatDrawer";
 
 export interface WorkbenchProps {
   /** `"all"` or a specific `source_id`. */
@@ -105,6 +106,7 @@ export function Workbench(props: WorkbenchProps) {
   const [askReply, setAskReply] = useState<string | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
   const [agent, setAgent] = useState("llm-api");
+  const [chatOpen, setChatOpen] = useState(false);
 
   const transcriptRef = useRef<HTMLDivElement | null>(null);
 
@@ -486,6 +488,16 @@ export function Workbench(props: WorkbenchProps) {
                 </div>
               </div>
               <div className="wb-thread-actions">
+                <button
+                  type="button"
+                  className={`wb-btn sm${chatOpen ? " primary" : ""}`}
+                  onClick={() => setChatOpen((v) => !v)}
+                  aria-expanded={chatOpen}
+                  title="Open Agent Chat"
+                  data-testid="agent-chat-toggle"
+                >
+                  Agent Chat
+                </button>
                 {onToggleRight ? (
                   <button
                     type="button"
@@ -585,6 +597,21 @@ export function Workbench(props: WorkbenchProps) {
                 })}
               </div>
             </div>
+
+            {chatOpen ? (
+              <AgentChatDrawer
+                conversationUrn={selectedConversation.urn}
+                conversationTitle={selectedConversation.title}
+                canWrite={canWrite}
+                onUseAsDraft={(text) => {
+                  // Copy into the composer draft only (never auto-submit).
+                  setDraft(text);
+                  setSendError(null);
+                }}
+                onClose={() => setChatOpen(false)}
+                onToast={onToast}
+              />
+            ) : null}
 
             <div className="wb-composer">
               {!canWrite ? (

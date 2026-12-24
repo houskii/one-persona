@@ -1,0 +1,549 @@
+/**
+ * AMA Q&A engine + Agent Chat manager tests (Phase 6C):
+ *  - AMA config validation, persistence (0600), rule matching (prefix + conversation allowlist);
+ *  - executeTrigger: reply mode with L4 `requestAction` routing (idempotency key `ama:<run_id>`,
+ *    never bypassing deny/approval_required outcomes), model/harness fields, run events;
+ *  - stopRun via AbortController cleanly aborts an in-flight agent run;
+ *  - bounded run history (MAX_RETAINED_RUNS = 200, oldest finished evicted);
+ *  - listHarnesses inspects AgentPool adapters; stop() cancels all active runs;
+ *  - Agent Chat multi-turn persistence, session isolation, rollback on disk error,
+ *    propose-only invariant (never requestAction), validation bounds;
+ *  - Orchestrator wiring and `Orchestrator.stop()` stopping AMA.
+ */
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  AgentChatManager,
+  AgentChatNotFoundError,
+  AmaEngine,
+  AmaValidationError,
+  MAX_RETAINED_RUNS,
+  MAX_SESSIONS,
+  MAX_TURNS_PER_SESSION,
+  OrchestrationEventBus,
+  Orchestrator,
+  validateAmaRule,
+  type AgentAdapter,
+  type AgentRunOptions,
+  type AmaRule,
+  type MrReviewAdapter,
+} from "../src/index.js";
+import { AgentPool } from "../src/agents/agent-pool.js";
+import type { AgentTask } from "../src/agents/types.js";
+import { InMemoryGateway, makeMessage } from "./helpers.js";
+
+const tmpDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+const CONV = "op://demo/conversation/conv-1";
+
+function makeRule(overrides: Partial<AmaRule> = {}): AmaRule {
+  return {
+    id: "demo",
+    name: "Demo Q&A",
+    enabled: true,
+    trigger_prefix: "/ama",
+    harness: "echo",
+    mode: "reply",
+    ...overrides,
+  };
+}
+
+class EchoAgent implements AgentAdapter {
+  readonly kind = "http" as const;
+  readonly descriptor = { id: "echo", kind: "http" as const, label: "echo", implemented: true };
+  readonly prompts: string[] = [];
+  delayMs = 0;
+  constructor(readonly id = "echo") {}
+  async isAvailable(): Promise<boolean> {
+    return true;
+  }
+  async run(task: AgentTask, opts: AgentRunOptions = {}) {
+    this.prompts.push(task.prompt);
+    if (this.delayMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, this.delayMs);
+        opts.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(Object.assign(new Error("cancelled"), { status: "cancelled" }));
+        });
+      });
+    }
+    if (opts.signal?.aborted) throw Object.assign(new Error("cancelled"), { status: "cancelled" });
+    return {
+      runId: task.id ?? "r",
+      agentId: this.id,
+      status: "completed" as const,
+      output: `ANSWER:${task.prompt.slice(-24)}`,
+      elapsedMs: 1,
+      outputBytes: 10,
+    };
+  }
+}
+
+// ===========================================================================
+// AMA rule validation / config
+// ===========================================================================
+
+describe("AMA rule validation", () => {
+  it("accepts a valid rule and rejects unknown/invalid fields", () => {
+    const rule = validateAmaRule({ id: "q1", name: "Q&A", enabled: true, trigger_prefix: "/q", harness: "codex", mode: "reply", model: "gpt-5", max_chars: 2000, conversation_urns: [CONV] });
+    expect(rule.trigger_prefix).toBe("/q");
+    expect(rule.conversation_urns).toEqual([CONV]);
+    expect(() => validateAmaRule({ ...rule, extra: 1 } as never)).toThrow(AmaValidationError);
+    expect(() => validateAmaRule({ ...rule, trigger_prefix: "has space" })).toThrow(AmaValidationError);
+    expect(() => validateAmaRule({ ...rule, enabled: "yes" as never })).toThrow(AmaValidationError);
+    expect(() => validateAmaRule({ ...rule, mode: "bad" as never })).toThrow(AmaValidationError);
+    expect(() => validateAmaRule({ ...rule, max_chars: 0 })).toThrow(AmaValidationError);
+    expect(() => validateAmaRule({ ...rule, id: "bad id!" })).toThrow(AmaValidationError);
+    expect(() => validateAmaRule({ ...rule, conversation_urns: "x" as never })).toThrow(AmaValidationError);
+  });
+});
+
+describe("AMA engine", () => {
+  it("persists config/runs as 0600 JSON and stages disk write before mutating memory", async () => {
+    const dir = tempDir("ama-");
+    const gw = new InMemoryGateway();
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir });
+    expect(engine.getConfig()).toEqual({ enabled: true, reply_limit: 200, rules: [] });
+    const updated = engine.updateConfig({ rules: [makeRule()] });
+    expect(updated.rules.length).toBe(1);
+    const file = join(dir, "ama.json");
+    const mode = statSync(file).mode & 0o777;
+    expect(mode).toBe(0o600);
+    let saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(saved.rules[0].id).toBe("demo");
+    // Invalid patch rolls back: memory keeps old config.
+    expect(() => engine.updateConfig({ rules: [makeRule({ id: "bad id" })] })).toThrow(AmaValidationError);
+    saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(saved.rules[0].id).toBe("demo");
+    expect(engine.getConfig().rules[0]!.id).toBe("demo");
+    // Reload from disk in a new engine.
+    const engine2 = new AmaEngine({ gateway: gw, stateDir: dir });
+    expect(engine2.getConfig().rules.map((r) => r.id)).toEqual(["demo"]);
+  });
+
+  it("writes disk BEFORE mutating in-memory state (rollback on disk error)", () => {
+    const dir = tempDir("ama-rollback-");
+    const gw = new InMemoryGateway();
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, rules: [makeRule()] });
+    // Write a corrupt/immutable destination: make the state file path a directory so rename fails.
+    const file = join(dir, "ama.json");
+    rmSync(file, { force: true });
+    // Attempt to overwrite config with an unsatisfiable path: simulate by making `dir` read-only.
+    chmodSync(dir, 0o500);
+    try {
+      let threw = false;
+      try {
+        engine.updateConfig({ enabled: false });
+      } catch {
+        threw = true;
+      }
+      // On platforms where root ignores chmod, skip the assertion rather than false-fail.
+      if (threw) {
+        expect(engine.getConfig().enabled).toBe(true);
+      }
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  it("matchRule matches trigger prefix, query and conversation allowlist", () => {
+    const dir = tempDir("ama-match-");
+    const gw = new InMemoryGateway();
+    const engine = new AmaEngine({
+      gateway: gw,
+      stateDir: dir,
+      rules: [
+        makeRule({ id: "all", trigger_prefix: "/ama" }),
+        makeRule({ id: "scoped", trigger_prefix: "/scoped", conversation_urns: ["op://demo/conversation/other"] }),
+      ],
+    });
+    const m = engine.matchRule("/ama what is up?", CONV);
+    expect(m?.rule.id).toBe("all");
+    expect(m?.query).toBe("what is up?");
+    expect(engine.matchRule("hello", CONV)).toBeNull();
+    expect(engine.matchRule("/scoped hi", CONV)).toBeNull();
+    expect(engine.matchRule("/scoped hi", "op://demo/conversation/other")?.rule.id).toBe("scoped");
+    engine.updateConfig({ enabled: false });
+    expect(engine.matchRule("/ama x", CONV)).toBeNull();
+  });
+
+  it("executeTrigger posts replies via L4 requestAction (idempotency ama:<run_id>) and emits run events", async () => {
+    const dir = tempDir("ama-exec-");
+    const gw = new InMemoryGateway();
+    const bus = new OrchestrationEventBus();
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    bus.on("ama.*", (e) => {
+      events.push({ type: e.type, payload: e.payload as Record<string, unknown> });
+    });
+    const pool = new AgentPool({ adapters: [new EchoAgent("echo")], bus });
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, bus, agentPool: pool, rules: [makeRule({ post_reply: true })] });
+
+    const run = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama hello there", query: "hello there" });
+    expect(run.status).toBe("completed");
+    expect(run.reply).toContain("ANSWER:");
+    expect(run.l4_outcome).toBe("approval_required");
+    expect(gw.actionRequests.length).toBe(1);
+    const req = gw.actionRequests[0]!;
+    expect(req.action).toBe("send_message");
+    expect(req.source_id).toBe("demo");
+    expect(req.args).toEqual({ conversation_urn: CONV, text: run.reply });
+    expect(req.idempotency_key).toBe(`ama:${run.run_id}`);
+    expect(events.map((e) => e.type)).toEqual(["ama.run.started", "ama.run.completed"]);
+    expect(events[1]!.payload.status).toBe("completed");
+
+    // L4 deny is respected and surfaced (never bypassed).
+    gw.policy = () => ({ outcome: "denied", error: { code: "policy_denied", message: "Denied by L4 policy." } });
+    const denied = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama again", query: "again", rule_id: "demo" });
+    expect(denied.status).toBe("completed");
+    expect(denied.l4_outcome).toBe("denied");
+    expect(denied.error_code).toBe("policy_denied");
+    expect(gw.actionRequests.length).toBe(2);
+  });
+
+  it("uses a deterministic answer (never spawns CLIs) when the harness is not configured", async () => {
+    const dir = tempDir("ama-det-");
+    const gw = new InMemoryGateway();
+    const bus = new OrchestrationEventBus();
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, bus, rules: [makeRule({ harness: "codex", post_reply: false })] });
+    const run = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama explain this", query: "explain this", quote: "some context" });
+    expect(run.status).toBe("completed");
+    expect(run.reply).toContain("explain this");
+    expect(run.reply).toContain("some context");
+    expect(gw.actionRequests.length).toBe(0);
+  });
+
+  it("executes mr_status and mr_approve through the injected MR adapter", async () => {
+    const dir = tempDir("ama-mr-");
+    const gw = new InMemoryGateway();
+    const calls: Array<{ kind: string; confirm?: boolean; preview?: boolean }> = [];
+    const fakeMr = {
+      run: async (params: { kind: string; confirm?: boolean; preview?: boolean }) => {
+        calls.push({ kind: params.kind, ...(params.confirm !== undefined ? { confirm: params.confirm } : {}), ...(params.preview !== undefined ? { preview: params.preview } : {}) });
+        return { ok: true, kind: params.kind, outcome: params.kind === "mr_approve" ? "approved" : "not_approved", message: `MR 1: done (${params.preview ? "preview" : "live"})`, verified: true } as never;
+      },
+    } as unknown as MrReviewAdapter;
+    const bus = new OrchestrationEventBus();
+    const engine = new AmaEngine({
+      gateway: gw,
+      stateDir: dir,
+      bus,
+      mrAdapter: fakeMr,
+      rules: [makeRule({ id: "mr", name: "MR", trigger_prefix: "/mr", harness: "codex", mode: "mr_status", post_reply: false })],
+    });
+    const statusRun = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/mr https://devops.example.com/devops/code/detail/1", query: "https://devops.example.com/devops/code/detail/1" });
+    expect(statusRun.status).toBe("completed");
+    expect(statusRun.mr?.ok).toBe(true);
+    expect(calls[0]!.kind).toBe("mr_status");
+    expect(gw.actionRequests.length).toBe(0);
+
+    // Approve rule: preview is passed through; post_reply false => no L4 write.
+    engine.updateConfig({ rules: [makeRule({ id: "mr", name: "MR", trigger_prefix: "/mr", harness: "codex", mode: "mr_approve", post_reply: false })] });
+    const approveRun = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/mr x", query: "x", confirm: true });
+    expect(approveRun.status).toBe("completed");
+    expect(calls[1]!.kind).toBe("mr_approve");
+    expect(calls[1]!.confirm).toBe(true);
+  });
+
+  it("stopRun aborts an in-flight agent run cleanly", async () => {
+    const dir = tempDir("ama-stop-");
+    const gw = new InMemoryGateway();
+    const bus = new OrchestrationEventBus();
+    const events: string[] = [];
+    bus.on("ama.*", (e) => {
+      events.push(e.type);
+    });
+    const agent = new EchoAgent("slow");
+    agent.delayMs = 5_000;
+    const pool = new AgentPool({ adapters: [agent], bus });
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, bus, agentPool: pool, rules: [makeRule({ harness: "slow", post_reply: false })] });
+    const pending = engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama wait", query: "wait" });
+    await waitFor(() => engine.listRuns(10).some((r) => r.status === "running"));
+    const runningId = engine.listRuns(10).find((r) => r.status === "running")!.run_id;
+    expect(engine.isRunning(runningId)).toBe(true);
+    expect(engine.stopRun(runningId)).toBe(true);
+    const run = await pending;
+    expect(run.status).toBe("stopped");
+    expect(run.error_code).toBe("stopped");
+    expect(events).toContain("ama.run.stopped");
+    expect(gw.actionRequests.length).toBe(0);
+    expect(engine.stopRun("nope")).toBe(false);
+  });
+
+  it("serializes turns per session key and bounds retained run history", async () => {
+    const dir = tempDir("ama-bound-");
+    const gw = new InMemoryGateway();
+    const pool = new AgentPool({ adapters: [new EchoAgent("echo")] });
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, agentPool: pool, rules: [makeRule({ post_reply: false })] });
+    // Short session key differs by conversation.
+    const runA = await engine.executeTrigger({ conversation_urn: "op://demo/conversation/a", source_id: "demo", message: "/ama one", query: "one" });
+    const runB = await engine.executeTrigger({ conversation_urn: "op://demo/conversation/b", source_id: "demo", message: "/ama two", query: "two" });
+    expect(runA.session_key).not.toBe(runB.session_key);
+
+    for (let i = 0; i < MAX_RETAINED_RUNS + 5; i += 1) {
+      await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: `/ama q${i}`, query: `q${i}` });
+    }
+    const runs = engine.listRuns(MAX_RETAINED_RUNS + 50);
+    expect(runs.length).toBeLessThanOrEqual(MAX_RETAINED_RUNS);
+    expect(engine.listRuns(10).length).toBe(10);
+    const persisted = JSON.parse(readFileSync(join(dir, "ama.json"), "utf8")) as { runs: unknown[] };
+    expect(persisted.runs.length).toBeLessThanOrEqual(MAX_RETAINED_RUNS);
+  });
+
+  it("listHarnesses reflects registered AgentPool adapters and stop() waits for active runs", async () => {
+    const dir = tempDir("ama-harness-");
+    const gw = new InMemoryGateway();
+    const slow: AgentAdapter = {
+      id: "slow",
+      kind: "http",
+      descriptor: { id: "slow", kind: "http", label: "slow", implemented: true },
+      async isAvailable() {
+        return true;
+      },
+      run: async (task, opts) => {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 5_000);
+          opts.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(Object.assign(new Error("cancelled"), { status: "cancelled" }));
+          });
+        });
+        return { runId: task.id ?? "r", agentId: "slow", status: "completed", output: "late", elapsedMs: 1, outputBytes: 4 };
+      },
+    };
+    const agent = slow;
+    const down: AgentAdapter = {
+      id: "down",
+      kind: "http",
+      descriptor: { id: "down", kind: "http", label: "down", implemented: true },
+      async isAvailable() {
+        return false;
+      },
+      async run() {
+        throw new Error("unavailable");
+      },
+    };
+    const pool = new AgentPool({ adapters: [agent, down] });
+    const engine = new AmaEngine({ gateway: gw, stateDir: dir, agentPool: pool, rules: [makeRule({ harness: "slow", post_reply: false })] });
+    const harnesses = await engine.listHarnesses();
+    expect(harnesses.map((h) => h.id).sort()).toEqual(["down", "slow"]);
+    expect(harnesses.find((h) => h.id === "slow")?.available).toBe(true);
+    expect(harnesses.find((h) => h.id === "down")?.available).toBe(false);
+
+    const pending = engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama wait", query: "wait" });
+    await waitFor(() => engine.listRuns(5).some((r) => r.status === "running"));
+    await engine.stop();
+    const run = await pending;
+    expect(run.status).toBe("stopped");
+    // A stopped engine rejects new work.
+    const after = await engine.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama x", query: "x" });
+    expect(after.status).toBe("stopped");
+  });
+});
+
+// ===========================================================================
+// Agent Chat
+// ===========================================================================
+
+describe("Agent Chat manager", () => {
+  function seedGateway(): InMemoryGateway {
+    const gw = new InMemoryGateway();
+    gw.messages.set(CONV, [
+      makeMessage({ sourceId: "demo", nativeId: "m1", text: "Alice: the launch is Friday", sender: { id: "u1", name: "Alice" }, timestampMs: 1000 }),
+      makeMessage({ sourceId: "demo", nativeId: "m2", text: "Bob: we should freeze the roadmap", sender: { id: "u2", name: "Bob" }, timestampMs: 2000 }),
+    ]);
+    return gw;
+  }
+
+  it("validates message and count bounds", async () => {
+    const dir = tempDir("chat-valid-");
+    const gw = seedGateway();
+    const chat = new AgentChatManager({ gateway: gw, stateDir: dir });
+    await expect(chat.send({ conversation_urn: CONV, message: "   " })).rejects.toThrow(/message must be non-empty/);
+    await expect(chat.send({ conversation_urn: CONV, message: "x".repeat(4001) })).rejects.toThrow(/<= 4000/);
+    await expect(chat.send({ conversation_urn: CONV, message: "hi", count: 0 })).rejects.toThrow(/count/);
+    await expect(chat.send({ conversation_urn: CONV, message: "hi", count: 201 })).rejects.toThrow(/count/);
+    await expect(chat.send({ conversation_urn: "", message: "hi" })).rejects.toThrow(/conversation_urn/);
+    await expect(chat.send({ conversation_urn: CONV, message: "hi", session_id: "missing" })).rejects.toThrow(AgentChatNotFoundError);
+  });
+
+  it("multi-turn session: deterministic grounded reply, persistence, session isolation, propose-only", async () => {
+    const dir = tempDir("chat-multi-");
+    const gw = seedGateway();
+    const chat = new AgentChatManager({ gateway: gw, stateDir: dir });
+
+    const first = await chat.send({ conversation_urn: CONV, source_id: "demo", message: "What is the launch date?" });
+    expect(first.method).toBe("deterministic");
+    expect(first.reply.role).toBe("assistant");
+    expect(first.reply.content).toContain("Alice");
+    expect(first.reply.content).toContain("launch is Friday");
+    expect(first.session.turns.length).toBe(2);
+    // PROPOSE-ONLY: never calls requestAction.
+    expect(gw.actionRequests.length).toBe(0);
+
+    // Second turn continues the same session (prior turns included in grounding).
+    const second = await chat.send({ conversation_urn: CONV, session_id: first.session.id, message: "And the roadmap?" });
+    expect(second.session.id).toBe(first.session.id);
+    expect(second.session.turns.length).toBe(4);
+    expect(second.session.turns[2]!.content).toBe("And the roadmap?");
+    expect(second.reply.content).toContain("Continuing a conversation with 1 earlier turn");
+
+    // Persistence 0600 + reload.
+    const file = join(dir, "agent-chat.json");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const reloaded = new AgentChatManager({ gateway: gw, stateDir: dir });
+    expect(reloaded.getSession(first.session.id)?.turns.length).toBe(4);
+    expect(reloaded.listSessions(CONV).length).toBe(1);
+
+    // Session isolation: a second session in a different conversation is separate.
+    const other = await chat.send({ conversation_urn: "op://weka/conversation/c2", source_id: "weka", message: "Other convo?" });
+    expect(other.session.id).not.toBe(first.session.id);
+    expect(chat.listSessions(CONV).map((s) => s.id)).toEqual([first.session.id]);
+    expect(chat.listSessions("op://weka/conversation/c2").map((s) => s.id)).toEqual([other.session.id]);
+    await expect(chat.send({ conversation_urn: "op://weka/conversation/c2", session_id: first.session.id, message: "hijack" })).rejects.toThrow(/different conversation/);
+
+    // Delete removes the session.
+    expect(chat.deleteSession(other.session.id)).toBe(true);
+    expect(chat.deleteSession(other.session.id)).toBe(false);
+    expect(chat.getSession(other.session.id)).toBeUndefined();
+  });
+
+  it("uses an explicit responder or configured AgentPool adapter over the deterministic fallback", async () => {
+    const dir = tempDir("chat-responder-");
+    const gw = seedGateway();
+    const seen: string[] = [];
+    const chat = new AgentChatManager({
+      gateway: gw,
+      stateDir: dir,
+      responder: async (input) => {
+        seen.push(input.question);
+        return { text: `responder: ${input.question}`, harness: "custom" };
+      },
+    });
+    const res = await chat.send({ conversation_urn: CONV, message: "ping" });
+    expect(res.method).toBe("agent");
+    expect(res.reply.content).toBe("responder: ping");
+    expect(res.reply.harness).toBe("custom");
+    expect(seen).toEqual(["ping"]);
+
+    const pool = new AgentPool({ adapters: [new EchoAgent("echo")] });
+    const chat2 = new AgentChatManager({ gateway: gw, stateDir: tempDir("chat-pool-"), agentPool: pool, defaultAdapters: ["echo"] });
+    const res2 = await chat2.send({ conversation_urn: CONV, message: "pool question" });
+    expect(res2.method).toBe("agent");
+    expect(res2.reply.content).toContain("ANSWER:");
+    expect(res2.reply.harness).toBe("echo");
+  });
+
+  it("respects explicit message_ids grounding and refuses to persist on disk error (rollback)", async () => {
+    const dir = tempDir("chat-rollback-");
+    const gw = seedGateway();
+    const chat = new AgentChatManager({ gateway: gw, stateDir: dir });
+    const res = await chat.send({ conversation_urn: CONV, message: "only m1", message_ids: ["m1"] });
+    expect(res.reply.content).toContain("launch is Friday");
+    expect(res.reply.content).not.toContain("roadmap");
+
+    // Make the state directory unwritable so the atomic write fails.
+    chmodSync(dir, 0o500);
+    try {
+      let threw = false;
+      try {
+        await chat.send({ conversation_urn: CONV, session_id: res.session.id, message: "this should not persist" });
+      } catch {
+        threw = true;
+      }
+      if (threw) {
+        // Memory untouched: no new user/assistant turn for the failed send.
+        const session = chat.getSession(res.session.id)!;
+        expect(session.turns.length).toBe(2);
+        expect(session.turns.some((t) => t.content === "this should not persist")).toBe(false);
+      }
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  it("bounds sessions and turns per session", async () => {
+    const dir = tempDir("chat-bound-");
+    const gw = seedGateway();
+    const chat = new AgentChatManager({ gateway: gw, stateDir: dir });
+    // Turn bound: push beyond MAX_TURNS_PER_SESSION via repeated sends (each adds 2 turns).
+    let sessionId: string | undefined;
+    const sends = Math.ceil(MAX_TURNS_PER_SESSION / 2) + 2;
+    for (let i = 0; i < sends; i += 1) {
+      const res = await chat.send({ conversation_urn: CONV, ...(sessionId ? { session_id: sessionId } : {}), message: `turn ${i}` });
+      sessionId = res.session.id;
+    }
+    expect(chat.getSession(sessionId!)!.turns.length).toBeLessThanOrEqual(MAX_TURNS_PER_SESSION);
+    // Session bound: many conversations => at most MAX_SESSIONS retained.
+    for (let i = 0; i < MAX_SESSIONS + 5; i += 1) {
+      await chat.send({ conversation_urn: `op://demo/conversation/bulk-${i}`, message: `q${i}` });
+    }
+    expect(chat.listSessions(undefined, MAX_SESSIONS + 50).length).toBeLessThanOrEqual(MAX_SESSIONS);
+  });
+});
+
+// ===========================================================================
+// Orchestrator wiring
+// ===========================================================================
+
+describe("Orchestrator wiring", () => {
+  it("exposes mrReview/ama/agentChat and Orchestrator.stop() stops AMA active runs", async () => {
+    const dir = tempDir("orch-ama-");
+    const gw = new InMemoryGateway();
+    const agent = new EchoAgent("slow");
+    agent.delayMs = 5_000;
+    const orch = new Orchestrator({
+      gateway: gw,
+      stateDir: dir,
+      pollIntervalMs: 60_000,
+      autoStartScheduler: false,
+      agentPool: { adapters: [agent] },
+      ama: { rules: [makeRule({ harness: "slow", post_reply: false })] },
+    });
+    expect(orch.mrReview).toBeDefined();
+    expect(orch.ama).toBeDefined();
+    expect(orch.agentChat).toBeDefined();
+    const pending = orch.ama.executeTrigger({ conversation_urn: CONV, source_id: "demo", message: "/ama wait", query: "wait" });
+    await waitFor(() => orch.ama.listRuns(5).some((r) => r.status === "running"));
+    await orch.stop();
+    const run = await pending;
+    expect(run.status).toBe("stopped");
+  });
+});
+
+function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = (): void => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - start > timeoutMs) {
+        reject(new Error("waitFor timed out"));
+        return;
+      }
+      const _ = setTimeout(tick, 10);
+      void _;
+    };
+    tick();
+  });
+}

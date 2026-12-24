@@ -21,6 +21,9 @@ import {
   type TokenScope,
 } from "@one-persona/protocol";
 import {
+  AgentChatNotFoundError,
+  AgentChatValidationError,
+  AmaValidationError,
   BackfillConflictError,
   BackfillValidationError,
   CustomAnalysisValidationError,
@@ -414,6 +417,24 @@ export class InteractionGatewayServer {
     this.route("GET", "/api/v1/agents", (ctx, p) => this.handleListAgents(ctx, p));
     this.route("POST", "/api/v1/agents/run", (ctx, p) => this.handleRunAgent(ctx, p));
     this.route("GET", "/api/v1/agents/runs", (ctx, p) => this.handleListAgentRuns(ctx, p));
+
+    // ---- AMA Q&A + MR review (Phase 6C) ---------------------------------
+    // NOTE: static/prefix routes MUST precede `/api/v1/ama/runs/:id`.
+    this.route("GET", "/api/v1/ama/config", (ctx, p) => this.handleAmaConfigGet(ctx, p));
+    this.route("PATCH", "/api/v1/ama/config", (ctx, p) => this.handleAmaConfigPatch(ctx, p));
+    this.route("GET", "/api/v1/ama/harnesses", (ctx, p) => this.handleAmaHarnesses(ctx, p));
+    this.route("GET", "/api/v1/ama/runs", (ctx, p) => this.handleAmaRunsList(ctx, p));
+    this.route("GET", "/api/v1/ama/runs/:id", (ctx, p) => this.handleAmaRunGet(ctx, p));
+    this.route("POST", "/api/v1/ama/runs/:id/stop", (ctx, p) => this.handleAmaRunStop(ctx, p));
+    this.route("POST", "/api/v1/ama/mr/preview", (ctx, p) => this.handleAmaMrPreview(ctx, p));
+    this.route("POST", "/api/v1/ama/mr/run", (ctx, p) => this.handleAmaMrRun(ctx, p));
+
+    // ---- Agent Chat sessions (Phase 6C) ---------------------------------
+    // NOTE: `/agent-chat/sessions` routes precede `/agent-chat/sessions/:id`.
+    this.route("GET", "/api/v1/agent-chat/sessions", (ctx, p) => this.handleAgentChatList(ctx, p));
+    this.route("GET", "/api/v1/agent-chat/sessions/:id", (ctx, p) => this.handleAgentChatGet(ctx, p));
+    this.route("POST", "/api/v1/agent-chat/send", (ctx, p) => this.handleAgentChatSend(ctx, p));
+    this.route("DELETE", "/api/v1/agent-chat/sessions/:id", (ctx, p) => this.handleAgentChatDelete(ctx, p));
   }
 
   // =========================================================================
@@ -1495,6 +1516,167 @@ export class InteractionGatewayServer {
   }
 
   // =========================================================================
+  // AMA Q&A + MR review (Phase 6C)
+  // =========================================================================
+
+  private handleAmaConfigGet(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    sendSuccess(ctx.res, orch.ama.getConfig());
+  }
+
+  private async handleAmaConfigPatch(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    // Changing AMA trigger rules/policy requires BOTH the read scope and policy authority.
+    requireScopes(principal, [["context:read"]]);
+    requireScopes(principal, [["action:policy"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    try {
+      const config = orch.ama.updateConfig(body);
+      sendSuccess(ctx.res, config);
+    } catch (err) {
+      if (err instanceof AmaValidationError) throw ApiError.invalidRequest(err.message);
+      throw err;
+    }
+  }
+
+  private async handleAmaHarnesses(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const refresh = qsBool(ctx.query, "refresh") === true;
+    const items = await orch.ama.listHarnesses(refresh);
+    sendSuccess(ctx.res, { items });
+  }
+
+  private handleAmaRunsList(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const limit = qsInt(ctx.query, "limit", { min: 1, max: 100 }) ?? 50;
+    sendSuccess(ctx.res, { items: orch.ama.listRuns(limit) });
+  }
+
+  private handleAmaRunGet(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const run = orch.ama.getRun(ctx.params.id!);
+    if (!run) throw ApiError.notFound("ama run not found");
+    sendSuccess(ctx.res, run);
+  }
+
+  private handleAmaRunStop(ctx: HttpContext, principal: Principal | null): void {
+    // Stopping a run needs BOTH read access and proposal authority (never an approval).
+    requireScopes(principal, [["context:read"]]);
+    requireScopes(principal, [["action:propose"]]);
+    const orch = this.requireOrchestrator();
+    const id = ctx.params.id!;
+    const existing = orch.ama.getRun(id);
+    if (!existing) throw ApiError.notFound("ama run not found");
+    const stopped = orch.ama.stopRun(id);
+    sendSuccess(ctx.res, { id, stopped, run: orch.ama.getRun(id) ?? existing });
+  }
+
+  private parseMrBody(body: Record<string, unknown>): { query: string; quote?: string; confirm?: boolean; preview?: boolean } {
+    const query = typeof body.query === "string" ? body.query : "";
+    const quote = typeof body.quote === "string" ? body.quote : undefined;
+    const confirm = body.confirm === true;
+    const preview = body.preview === true;
+    if (query.trim() === "" && (quote === undefined || quote.trim() === "")) {
+      throw ApiError.invalidRequest("query is required");
+    }
+    return { query, ...(quote !== undefined ? { quote } : {}), confirm, preview };
+  }
+
+  private async handleAmaMrPreview(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    requireScopes(principal, [["action:propose"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const { query, quote } = this.parseMrBody(body);
+    // Always preview-only: never submits a write regardless of body.preview/confirm.
+    const result = await orch.mrReview.run({ kind: "mr_status", query, ...(quote !== undefined ? { quote } : {}), preview: true });
+    sendSuccess(ctx.res, sanitizeMrResult(result));
+  }
+
+  private async handleAmaMrRun(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    // Approving an MR is an action:approve operation (dual scope with context:read).
+    requireScopes(principal, [["context:read"]]);
+    requireScopes(principal, [["action:approve"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const { query, quote, confirm, preview } = this.parseMrBody(body);
+    const kind = body.kind === "mr_status" ? "mr_status" : "mr_approve";
+    const result = await orch.mrReview.run({
+      kind,
+      query,
+      ...(quote !== undefined ? { quote } : {}),
+      preview,
+      confirm,
+    });
+    sendSuccess(ctx.res, sanitizeMrResult(result));
+  }
+
+  // =========================================================================
+  // Agent Chat sessions (Phase 6C)
+  // =========================================================================
+
+  private handleAgentChatList(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const conversationUrn = qs(ctx.query, "conversation_urn");
+    const limit = qsInt(ctx.query, "limit", { min: 1, max: 100 }) ?? 20;
+    sendSuccess(ctx.res, { items: orch.agentChat.listSessions(conversationUrn ?? undefined, limit) });
+  }
+
+  private handleAgentChatGet(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["context:read"]]);
+    const orch = this.requireOrchestrator();
+    const session = orch.agentChat.getSession(ctx.params.id!);
+    if (!session) throw ApiError.notFound("agent chat session not found");
+    sendSuccess(ctx.res, session);
+  }
+
+  private async handleAgentChatSend(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    // Sending reads conversation context (context:read) and writes chat session
+    // state (memory:write): BOTH are required. PROPOSE-ONLY: never requestAction.
+    requireScopes(principal, [["context:read"]]);
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const body = await readJsonObject(ctx.req);
+    const conversationUrn = typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
+    if (!conversationUrn) throw ApiError.invalidRequest("conversation_urn is required");
+    const message = typeof body.message === "string" ? body.message : "";
+    const sessionId = typeof body.session_id === "string" && body.session_id.trim() !== "" ? body.session_id.trim() : undefined;
+    const messageIds = Array.isArray(body.message_ids)
+      ? body.message_ids.filter((m): m is string => typeof m === "string" && m.trim() !== "")
+      : undefined;
+    try {
+      const res = await orch.agentChat.send({
+        conversation_urn: conversationUrn,
+        message,
+        ...(typeof body.source_id === "string" && body.source_id ? { source_id: body.source_id } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(typeof body.harness === "string" && body.harness ? { harness: body.harness } : {}),
+        ...(typeof body.count === "number" ? { count: body.count } : {}),
+        ...(messageIds && messageIds.length > 0 ? { message_ids: messageIds } : {}),
+      });
+      sendSuccess(ctx.res, res);
+    } catch (err) {
+      if (err instanceof AgentChatNotFoundError) throw ApiError.notFound("agent chat session not found");
+      if (err instanceof AgentChatValidationError) throw ApiError.invalidRequest(err.message);
+      throw err;
+    }
+  }
+
+  private handleAgentChatDelete(ctx: HttpContext, principal: Principal | null): void {
+    requireScopes(principal, [["memory:write"]]);
+    const orch = this.requireOrchestrator();
+    const id = ctx.params.id!;
+    const removed = orch.agentChat.deleteSession(id);
+    if (!removed) throw ApiError.notFound("agent chat session not found");
+    sendSuccess(ctx.res, { id, removed: true });
+  }
+
+  // =========================================================================
   // Stream handlers
   // =========================================================================
 
@@ -1635,6 +1817,32 @@ function rejectUpgrade(socket: Socket, status: number, message: string): void {
     /* ignore */
   }
   socket.destroy();
+}
+
+/** Strip any non-safe fields from an MR result before sending over the wire (no raw CLI output). */
+function sanitizeMrResult(result: {
+  ok: boolean;
+  kind: string;
+  mr_id?: string;
+  outcome: string;
+  message: string;
+  error?: string;
+  verified?: boolean;
+  attempts?: number;
+  write_attempted?: boolean;
+}): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    ok: result.ok,
+    kind: result.kind,
+    outcome: result.outcome,
+    message: result.message,
+  };
+  if (result.mr_id !== undefined) out.mr_id = result.mr_id;
+  if (result.error !== undefined) out.error = result.error;
+  if (result.verified !== undefined) out.verified = result.verified;
+  if (result.attempts !== undefined) out.attempts = result.attempts;
+  if (result.write_attempted !== undefined) out.write_attempted = result.write_attempted;
+  return out;
 }
 
 export { ApiError };

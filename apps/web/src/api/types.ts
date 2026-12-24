@@ -457,3 +457,110 @@ export interface RunCustomAnalysisInput {
   message_ids?: string[];
   want_reply?: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 6C: AMA Q&A engine, MR review adapter & multi-turn Agent Chat
+// ---------------------------------------------------------------------------
+
+export type AmaRuleMode = "reply" | "mr_status" | "mr_approve";
+
+export interface AmaRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger_prefix: string;
+  conversation_urns?: string[];
+  harness: string;
+  model?: string;
+  system_prompt?: string;
+  max_chars?: number;
+  mode: AmaRuleMode;
+  post_reply?: boolean;
+}
+
+export interface AmaConfig {
+  enabled: boolean;
+  reply_limit: number;
+  rules: AmaRule[];
+}
+
+export interface AmaHarnessInfo {
+  id: string;
+  kind: "cli" | "http" | string;
+  label: string;
+  available: boolean;
+  implemented: boolean;
+}
+
+export interface MrReviewResult {
+  ok: boolean;
+  kind: "mr_status" | "mr_approve" | string;
+  mr_id?: string;
+  outcome: string;
+  message: string;
+  error?: string;
+  verified?: boolean;
+  attempts?: number;
+  write_attempted?: boolean;
+}
+
+export type AmaRunStatus = "running" | "completed" | "failed" | "stopped" | string;
+
+export interface AmaRunRecord {
+  run_id: string;
+  conversation_urn: string;
+  source_id: string;
+  rule_id: string;
+  rule_name: string;
+  harness: string;
+  model?: string;
+  query: string;
+  session_key?: string;
+  status: AmaRunStatus;
+  reply: string;
+  message?: string;
+  mr?: MrReviewResult;
+  l4_outcome?: string;
+  approval_id?: string;
+  error?: string;
+  error_code?: string;
+  started_at_ms: number;
+  finished_at_ms?: number;
+  duration_ms?: number;
+}
+
+export type AgentChatRole = "user" | "assistant";
+
+export interface AgentChatTurn {
+  role: AgentChatRole;
+  content: string;
+  created_at_ms: number;
+  harness?: string;
+}
+
+export interface AgentChatSession {
+  id: string;
+  conversation_urn: string;
+  source_id?: string;
+  harness: string;
+  title: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  turns: AgentChatTurn[];
+}
+
+export interface AgentChatSendInput {
+  conversation_urn: string;
+  source_id?: string;
+  session_id?: string;
+  message: string;
+  harness?: string;
+  count?: number;
+  message_ids?: string[];
+}
+
+export interface AgentChatSendResponse {
+  session: AgentChatSession;
+  reply: AgentChatTurn;
+  method?: "agent" | "deterministic" | string;
+}
