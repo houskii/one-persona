@@ -37,8 +37,9 @@ def mr_subcmd():
 
 def link_pattern():
     return re.compile(
-        r"(?<![A-Za-z0-9_?&=/])" + re.escape(mr_base_url()) + r"/devops/[1-9][0-9]{0,18}/code/detail/([1-9][0-9]{0,18})"
-        r"/?(?:[?#][^\s<>\[\]()，。；、]*)?(?=$|[\s<>\[\]()，。；、])"
+        r"(?<![A-Za-z0-9_?&=/])" + re.escape(mr_base_url())
+        + r"/(?:[A-Za-z0-9._-]+/)?devops(?:/[1-9][0-9]{0,18})?/code/detail/([1-9][0-9]{0,18})"
+        + r"/?(?:[?#][^\s<>\[\]()，。；、]*)?(?=$|[\s<>\[\]()，。；、])"
     )
 
 

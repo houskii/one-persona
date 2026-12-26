@@ -361,7 +361,7 @@ class ScenarioReplyTest(AmaFixture):
     def configure(self, *rules, **extra):
         return self.ama.update_config({"auto_enabled":True, "auto_rules":[
             {"id":str(i), "scope":"all", "scene":"private", "mode":"fixed", "enabled":True,
-             "fixed_text":"收到", "cooldown":0, **r} for i,r in enumerate(rules)], **extra})
+             "fixed_text":"收到", "cooldown":0, "reply_delay":0, **r} for i,r in enumerate(rules)], **extra})
 
     def push(self, mid, chat, sender="7", **fields):
         self.dashboard.hub.handle_pushed_ama({
@@ -470,6 +470,64 @@ class ScenarioReplyTest(AmaFixture):
         self.receipt("21",sender="7",text="你好")
         self.assertEqual(self.finished("21")["error"],"ama_auto_cancelled")
         self.send.assert_not_called()
+
+    def test_auto_reply_defaults_to_5min_delay_and_cancels_when_user_replies_manually(self):
+        # Default reply_delay is 300 seconds (5 minutes)
+        cfg = self.ama.update_config({"auto_enabled": True, "auto_rules": [
+            {"id": "d1", "scope": "all", "scene": "private", "mode": "fixed", "enabled": True, "fixed_text": "收到"}
+        ]})
+        self.assertEqual(cfg["auto_rules"][0]["reply_delay"], 300)
+
+        # 1. Human sends a message during the wait window -> cancels pending timer, never sends auto-reply
+        self.dashboard.remember_previews([{"id": "11", "type": "p2p"}])
+        self.configure({"mode": "fixed", "fixed_text": "自动回复", "reply_delay": 1})
+        stamp = ama.now_ms()
+        self.receipt("21", sender="7", text="在吗", stamp=stamp)
+        self.assertEqual(self.ama.recent(), [])
+        self.receipt("22", sender="42", text="在的，刚看到", stamp=stamp + 100)
+        time.sleep(1.25)
+        self.assertEqual(self.ama.recent(), [])
+        self.send.assert_not_called()
+
+        # 2. No human reply during wait window -> fires after reply_delay and sends
+        self.receipt("23", sender="7", text="另一个问题", stamp=ama.now_ms())
+        self.assertEqual(self.finished("23")["reply_text"], "自动回复")
+        self.assertEqual(self.send.call_count, 1)
+
+        # 3. Human replies while Codex is already generating -> aborts before sending
+        self.configure({"mode": "smart", "context_messages": 0, "reply_delay": 0})
+        t_start = ama.now_ms()
+        def slow_codex(*a, **kw):
+            self.receipt("25", sender="42", text="我自己回啦", stamp=t_start + 50)
+            return '{"reply":"助理抢答"}', "demo"
+        self.cli.side_effect = slow_codex
+        self.receipt("24", sender="7", text="口径怎么说", stamp=t_start)
+        row = self.finished("24")
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["reply_mode"], "none")
+        self.assertIn("已自主回复", row["reply_text"])
+        self.assertEqual(self.send.call_count, 1)
+
+    def test_run_detail_returns_prompt_context_thinking_tool_calls_and_raw_output(self):
+        self.dashboard.remember_previews([{"id": "11", "name": "周全", "type": "p2p"}])
+        self.configure({"mode": "smart", "context_messages": 0, "reply_delay": 0})
+        def fake_cli(*args, **kwargs):
+            trace = kwargs.get("trace")
+            if isinstance(trace, dict):
+                trace["thinking"].append("先判断对方是否提问")
+                trace["tool_calls"].append({"type": "commandExecution", "name": "Shell 命令", "input": "echo hi", "output": "hi", "status": "completed"})
+            return '{"reply":"好的"}', "demo"
+        self.cli.side_effect = fake_cli
+        self.receipt("29", sender="7", text="口径怎么说")
+        self.finished("29")
+        detail = self.ama.run_detail("29")
+        self.assertEqual(detail["chat_name"], "周全")
+        self.assertIsInstance(detail["trace"], dict)
+        self.assertIn("口径怎么说", detail["trace"]["user_prompt"])
+        self.assertIn("先判断是否需要回复", detail["trace"]["system_prompt"])
+        self.assertEqual(detail["trace"]["thinking"], ["先判断对方是否提问"])
+        self.assertEqual(len(detail["trace"]["tool_calls"]), 1)
+        self.assertEqual(detail["trace"]["raw_output"], '{"reply":"好的"}')
 
     def test_fixed_reaction_and_command_precedence(self):
         self.dashboard.remember_previews([{"id":"11","type":"p2p"}])
@@ -669,6 +727,8 @@ class AutoReplyTest(AmaFixture):
     def test_mr_action_rejects_ambiguous_targets_other_senders_and_is_readonly_in_preview(self):
         self.ama.update_config({"sender_policy": "anyone", "rules": [{"trigger": "/mr", "execution": "bits_mr_approve"}]})
         link = "https://devops.example.com/devops/123/code/detail/456"
+        self.assertEqual(ama.ama_mr.target("https://devops.example.com/bytebus/devops/code/detail/8736859"), "8736859")
+        self.assertEqual(ama.ama_mr.target("https://devops.example.com/devops/code/detail/8736859"), "8736859")
         with patch("ama_mr.invoke") as cli:
             for bad in ("", link+" "+link, link+" --yes", "不要点赞 "+link, link.replace("https://","https://fake.")):
                 with self.assertRaises(ama.AnalysisError):

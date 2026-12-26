@@ -34,6 +34,34 @@ def parse_continue(query):
     return m.group(1) or "", query[m.end():].strip() or "继续"
 
 
+def _clip(value, limit=8000):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            value = str(value)
+    return value[:limit] + ("…（已截断）" if len(value) > limit else "")
+
+
+def _extract_reasoning_text(item):
+    parts = []
+    for key in ("summary", "content", "text"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+        elif isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, str) and entry.strip():
+                    parts.append(entry.strip())
+                elif isinstance(entry, dict):
+                    t = entry.get("text") or entry.get("summary") or entry.get("content")
+                    if isinstance(t, str) and t.strip():
+                        parts.append(t.strip())
+    return "\n".join(dict.fromkeys(parts))
+
+
 class AgentPool:
     """Each key has at most one leased process. The caller serializes turns by chat."""
     def __init__(self):
@@ -65,7 +93,7 @@ class AgentPool:
             worker.close()
 
     def run(self, key, sid, rule, args, workdir, path, prompt, on_session, progress, guard,
-            *, system_prompt="", dynamic_tools=None, tool_handler=None):
+            *, system_prompt="", dynamic_tools=None, tool_handler=None, trace=None):
         signature = (tuple(args), rule["model"], rule["effort"], str(workdir), system_prompt,
                      json.dumps(dynamic_tools or [], ensure_ascii=False, sort_keys=True))
         with self.lock:
@@ -85,7 +113,7 @@ class AgentPool:
             if worker.timer:
                 worker.timer.cancel()
         try:
-            reply = worker.turn(rule, prompt, on_session, progress)
+            reply = worker.turn(rule, prompt, on_session, progress, trace=trace)
         except BaseException:
             self.discard(key, worker)
             raise
@@ -166,7 +194,7 @@ class Worker:
             raise AnalysisError("ama_native_disconnected")
         return event
 
-    def turn(self, rule, prompt, on_session, progress):
+    def turn(self, rule, prompt, on_session, progress, *, trace=None):
         self.idle = rule["timeout"]
         self.deadline = time.monotonic() + max(self.idle * 6, 1800)
         def bind(sid):
@@ -177,15 +205,16 @@ class Worker:
         if not self.first:
             bind(self.sid)
         if rule["harness"] == "agy":
-            reply = self.agy(prompt, bind, progress)
+            reply = self.agy(prompt, bind, progress, trace=trace)
         else:
-            reply = self.codex(rule, prompt, bind, progress)
+            reply = self.codex(rule, prompt, bind, progress, trace=trace)
         self.first = False
         return reply
 
-    def agy(self, prompt, bind, progress):
+    def agy(self, prompt, bind, progress, *, trace=None):
         self.send({"event": "user", "message": {"content": prompt}})
         text, current = [], None
+        thought_buf = []
         while True:
             event = self.read()
             kind = event.get("event")
@@ -197,18 +226,40 @@ class Worker:
                 step, index = update.get("step_type"), update.get("step_index")
                 if step == "user_input":
                     progress("status", "已接收任务")
+                if step not in ("thinking", "reasoning", "thought") and thought_buf:
+                    if trace is not None:
+                        trace.setdefault("thinking", []).append(_clip("".join(thought_buf).strip()))
+                    thought_buf = []
                 # Only public assistant text followed by another action is intermediate.
                 # The last response belongs solely to the final delivery.
                 if step in ("tool_call", "agent_response") and index != current and text:
-                    progress("commentary", "".join(text))
+                    chunk = "".join(text)
+                    progress("commentary", chunk)
+                    if trace is not None and chunk.strip():
+                        trace.setdefault("thinking", []).append(_clip(chunk.strip()))
                     text = []
                 if step == "agent_response":
                     current = index
                     if isinstance(update.get("text_delta"), str):
                         text.append(update["text_delta"])
+                elif step in ("thinking", "reasoning", "thought"):
+                    delta = update.get("text_delta") or update.get("text") or ""
+                    if isinstance(delta, str) and delta:
+                        thought_buf.append(delta)
                 elif step == "tool_call":
-                    progress("tool", "工具执行完成" if update.get("state") == "DONE" else "正在调用工具")
+                    done = update.get("state") == "DONE"
+                    progress("tool", "工具执行完成" if done else "正在调用工具")
+                    if done and trace is not None:
+                        trace.setdefault("tool_calls", []).append({
+                            "type": "toolCall",
+                            "name": str(update.get("tool_name") or update.get("name") or "工具调用"),
+                            "input": _clip(update.get("arguments") or update.get("input") or ""),
+                            "output": _clip(update.get("result") or update.get("output") or ""),
+                            "status": "error" if update.get("error") else "completed",
+                        })
             elif kind == "result":
+                if thought_buf and trace is not None:
+                    trace.setdefault("thinking", []).append(_clip("".join(thought_buf).strip()))
                 result = event.get("result") or {}
                 if result.get("status") != "SUCCESS":
                     raise AnalysisError("ama_agy_failed")
@@ -235,16 +286,28 @@ class Worker:
     def reject(self, event):
         self.send({"id": event["id"], "error": {"code": -32601, "message": "Interactive requests unavailable"}})
 
-    def dynamic_tool_call(self, event):
+    def dynamic_tool_call(self, event, *, trace=None):
         params = event.get("params") or {}
+        tool_name = params.get("tool") or "dynamicTool"
+        tool_args = params.get("arguments", {})
         try:
-            result = self.tool_handler(params.get("tool"), params.get("arguments", {}))
+            result = self.tool_handler(tool_name, tool_args)
             response = {"success": True, "structuredContent": result}
+            if trace is not None:
+                trace.setdefault("tool_calls", []).append({
+                    "type": "dynamicTool", "name": str(tool_name),
+                    "input": _clip(tool_args), "output": _clip(result), "status": "completed",
+                })
         except Exception as error:
             response = {"success": False, "errorMessage": str(error)}
+            if trace is not None:
+                trace.setdefault("tool_calls", []).append({
+                    "type": "dynamicTool", "name": str(tool_name),
+                    "input": _clip(tool_args), "output": _clip(str(error)), "status": "error",
+                })
         self.send({"id": event["id"], "result": response})
 
-    def codex(self, rule, prompt, bind, progress):
+    def codex(self, rule, prompt, bind, progress, *, trace=None):
         if self.first:
             self.rpc("initialize", {"clientInfo": {"name": "persona", "version": "1.0"},
                                      "capabilities": {"experimentalApi": True}})
@@ -270,11 +333,12 @@ class Worker:
         turn_id = result["turn"]["id"]
         progress("status", "已接收任务")
         final = ""
+        reasoning_deltas = {}
         while True:
             event = early.pop(0) if early else self.read()
             if "id" in event and "method" in event:
                 if event.get("method") == "item/tool/call" and self.tool_handler:
-                    self.dynamic_tool_call(event)
+                    self.dynamic_tool_call(event, trace=trace)
                 else:
                     self.reject(event)
                 continue
@@ -282,18 +346,78 @@ class Worker:
             if data.get("threadId") != self.sid:
                 continue
             if method == "turn/completed" and data["turn"]["id"] == turn_id:
+                if trace is not None and reasoning_deltas:
+                    for buf in reasoning_deltas.values():
+                        txt = "".join(buf).strip()
+                        if txt:
+                            trace.setdefault("thinking", []).append(_clip(txt))
+                    reasoning_deltas.clear()
                 if data["turn"]["status"] != "completed":
                     raise AnalysisError("ama_codex_turn_failed")
                 return final
             if data.get("turnId") != turn_id:
                 continue
+            if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta") and trace is not None:
+                item_id = data.get("itemId") or "_default"
+                delta = data.get("delta") or ""
+                if isinstance(delta, str) and delta:
+                    reasoning_deltas.setdefault(item_id, []).append(delta)
+                continue
             item = data.get("item") or {}
             kind = item.get("type")
-            if method == "item/completed" and kind == "agentMessage":
-                if item.get("phase") == "commentary":
-                    progress("commentary", item.get("text", ""))
-                else:
-                    final = item.get("text", "")
+            if method == "item/completed":
+                if kind == "agentMessage":
+                    if item.get("phase") == "commentary":
+                        text_val = item.get("text", "")
+                        progress("commentary", text_val)
+                        if trace is not None and text_val.strip():
+                            trace.setdefault("thinking", []).append(_clip(text_val.strip()))
+                    else:
+                        final = item.get("text", "")
+                elif kind == "reasoning" and trace is not None:
+                    item_id = item.get("id")
+                    buffered = "".join(reasoning_deltas.pop(item_id, [])).strip() if item_id else ""
+                    extracted = _extract_reasoning_text(item) or buffered
+                    if extracted:
+                        trace.setdefault("thinking", []).append(_clip(extracted))
+                elif kind == "commandExecution" and trace is not None:
+                    cmd = item.get("command") or ""
+                    if isinstance(cmd, list):
+                        cmd = " ".join(str(p) for p in cmd)
+                    exit_code = item.get("exitCode")
+                    trace.setdefault("tool_calls", []).append({
+                        "type": "commandExecution",
+                        "name": "Shell 命令" + (f" (exit {exit_code})" if exit_code is not None else ""),
+                        "input": _clip(cmd),
+                        "output": _clip(item.get("aggregatedOutput") or item.get("output") or ""),
+                        "status": "error" if exit_code not in (None, 0) or item.get("status") == "failed" else "completed",
+                    })
+                elif kind == "mcpToolCall" and trace is not None:
+                    name = ".".join(p for p in (item.get("server"), item.get("tool")) if p) or "MCP 工具"
+                    trace.setdefault("tool_calls", []).append({
+                        "type": "mcpToolCall",
+                        "name": name,
+                        "input": _clip(item.get("arguments") or item.get("input") or ""),
+                        "output": _clip(item.get("error") or item.get("result") or item.get("output") or ""),
+                        "status": "error" if item.get("error") or item.get("status") == "failed" else "completed",
+                    })
+                elif kind == "fileChange" and trace is not None:
+                    changes = item.get("changes") or item.get("files") or ""
+                    trace.setdefault("tool_calls", []).append({
+                        "type": "fileChange",
+                        "name": "文件修改",
+                        "input": _clip(changes),
+                        "output": _clip(item.get("status") or "completed"),
+                        "status": "error" if item.get("status") == "failed" else "completed",
+                    })
+                elif kind == "webSearch" and trace is not None:
+                    trace.setdefault("tool_calls", []).append({
+                        "type": "webSearch",
+                        "name": "Web 搜索",
+                        "input": _clip(item.get("query") or ""),
+                        "output": _clip(item.get("results") or item.get("action") or ""),
+                        "status": "completed",
+                    })
             elif method == "turn/plan/updated":
                 for step in data.get("plan", []):
                     if step.get("status") in ("inProgress", "in_progress"):

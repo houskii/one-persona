@@ -24,7 +24,9 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from account_watch import inspect_watch_state, lock_state
-from agent import AnalysisError, day_bounds_ms, is_system_message, message_day
+from agent import (AnalysisError, addressed_incoming_messages, day_bounds_ms,
+                   evaluate_reply_reminder, is_system_message, message_day,
+                   message_identity, now_ms as agent_now_ms)
 from ama import describe_error as ama_error
 import ama_tools
 import emoji
@@ -1202,9 +1204,97 @@ class Dashboard:
         self.schedule(("focus",), lambda: self.refresh_history(chat, opened=True))
         return {**cached, "cached": True, "read_state": None}
 
+    def chat_timeline_for_reply_check(self, chat, *, limit=80):
+        """Best-effort chronological non-system message timeline for dynamic reply-suppression checks."""
+        found = {}
+        if self.local:
+            try:
+                for row in self.recent_messages(chat, count=limit).get("messages") or []:
+                    if row.get("id") and not is_system_message(row):
+                        found[message_identity(row["id"])] = row
+            except (OSError, ValueError, sqlite3.Error, KeyError):
+                pass
+        try:
+            cached = self.cached("history_cache", chat) or {}
+            for row in cached.get("messages", []):
+                if row.get("id") and not is_system_message(row):
+                    found.setdefault(message_identity(row["id"]), row)
+        except (OSError, ValueError, sqlite3.Error, KeyError):
+            pass
+        try:
+            with closing(open_private_db(self.database)) as db:
+                rows = db.execute("""
+                    SELECT message FROM receipts WHERE chat=? AND type='message.created' AND json_valid(message)
+                    ORDER BY json_extract(message, '$.time') DESC, received DESC, rowid DESC LIMIT ?
+                """, (chat, limit)).fetchall()
+            for (raw,) in rows:
+                row = json.loads(raw)
+                if row.get("id") and not is_system_message(row):
+                    found.setdefault(message_identity(row["id"]), row)
+        except (OSError, ValueError, sqlite3.Error, KeyError):
+            pass
+        return sorted(found.values(), key=lambda row: (row.get("time") or 0, int(message_identity(row["id"])) if message_identity(row["id"]).isdigit() else 0))
+
+    def resolve_reply_reminders(self, records):
+        """Evaluate `needs_reply` / `suggested_reply` dynamically against live replies and unanswered timeout."""
+        if not records or not any(isinstance(rec.get("result"), dict) and rec["result"].get("needs_reply") for rec in records):
+            return records
+        config = self.hub.analyst.config() if hasattr(self, "hub") and self.hub else {}
+        remind_after = float(config.get("reply_remind_after_hours", 2))
+        now = agent_now_ms()
+        me_name = getattr(self.hub, "me_name", None) or ""
+        timelines = {}
+        resolved = []
+        for rec in records:
+            result = rec.get("result")
+            if not isinstance(result, dict) or not result.get("needs_reply"):
+                resolved.append(rec)
+                continue
+            chat = rec.get("chat")
+            if chat not in timelines:
+                timelines[chat] = self.chat_timeline_for_reply_check(chat)
+            timeline = timelines[chat]
+            by_id = {message_identity(row.get("id")): row for row in timeline if row.get("id") is not None}
+            kind = chat_kind(self.chat_metadata.get(chat, {}))
+            stored_targets = result.get("reply_target_ids")
+            if isinstance(stored_targets, list) and stored_targets:
+                targets = [by_id.get(message_identity(tid), {"id": message_identity(tid), "time": result.get("reply_ask_at")})
+                           for tid in stored_targets if tid is not None]
+                merged_timeline = timeline
+                has_batch_msgs = True
+            else:
+                msg_ids = rec.get("message_ids") or []
+                context_map = dict(by_id)
+                if any(message_identity(mid) not in context_map for mid in msg_ids):
+                    try:
+                        detail = self.hub.analyst.detail(rec["id"])
+                        for row in ((detail or {}).get("detail") or {}).get("messages") or []:
+                            if row.get("id") is not None:
+                                context_map.setdefault(message_identity(row["id"]), row)
+                    except (ValueError, KeyError, sqlite3.Error, OSError):
+                        pass
+                merged_timeline = list(context_map.values())
+                has_batch_msgs = any(message_identity(mid) in context_map for mid in msg_ids)
+                targets = addressed_incoming_messages(merged_timeline, msg_ids, kind=kind, me=me_name, me_id=self.user)
+            fallback_ask_at = result.get("reply_ask_at") or rec.get("period_end") or rec.get("created_at")
+            evaluated = evaluate_reply_reminder(
+                result, targets=targets, timeline=merged_timeline, now_ms_val=now,
+                remind_after_hours=remind_after, me=me_name, me_id=self.user,
+                fallback_ask_at=fallback_ask_at, has_batch_messages=has_batch_msgs, kind=kind,
+            )
+            if evaluated is not result:
+                updated = {**rec, "result": evaluated}
+                resolved.append(updated)
+                attn = self.hub.attention.get(chat) if hasattr(self, "hub") and self.hub else None
+                if attn and attn.get("analysis_id") == rec.get("id"):
+                    self.hub.attention[chat] = {**attn, "needs_reply": evaluated.get("needs_reply", False)}
+            else:
+                resolved.append(rec)
+        return resolved
+
     def analyses(self, chat, limit, before, date=None):
         records = self.hub.analyst.recent(chat, limit + 1, before=before, date=date)
-        analyses = records[:limit]
+        analyses = self.resolve_reply_reminders(records[:limit])
         ids = list(dict.fromkeys(record["chat"] for record in analyses))
         marks = self.read_marks(ids)
         chats = [self.chat_view(identifier, self.chat_metadata.get(identifier, {}), marks.get(identifier))
@@ -1279,6 +1369,12 @@ class Dashboard:
         chats = []
         for stats in summaries:
             identifier = stats.pop("chat")
+            if stats.get("needs_reply_count"):
+                flagged = analyst.needs_reply_records(identifier, date=date)
+                effective = self.resolve_reply_reminders(flagged)
+                stats["needs_reply_count"] = sum(
+                    1 for row in effective if isinstance(row.get("result"), dict) and row["result"].get("needs_reply")
+                )
             chat = self.chat_view(identifier, self.chat_metadata.get(identifier, {}))
             queue = queues.get(identifier)
             last_message_at = activity.get(identifier)
@@ -2222,6 +2318,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/ama/runs":
                 limit, = query.get("limit", ["30"])
                 self.send_json(200, {"runs": self.dashboard.hub.ama.recent(int(limit))})
+            elif path.startswith("/api/ama/run/"):
+                run_id = unquote(path.removeprefix("/api/ama/run/"))
+                self.send_json(200, self.dashboard.hub.ama.run_detail(run_id))
             elif path == "/api/agent":
                 hub = self.dashboard.hub
                 self.send_json(200, {"agent": hub.analyst.status(), "webhooks": hub.webhooks.hooks()})
@@ -2239,6 +2338,8 @@ class Handler(BaseHTTPRequestHandler):
                     code = 403
                 elif str(error) in ("forward_contents_unavailable", "forward_item_not_found"):
                     code = 404
+            elif path.startswith("/api/ama/run/") and str(error) == "ama_run_not_found":
+                code = 404
             self.send_json(code, {"error": str(error)})
 
     def do_POST(self):

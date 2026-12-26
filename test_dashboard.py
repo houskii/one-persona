@@ -1282,6 +1282,7 @@ class AgentAPITest(DashboardTestBase):
                "created_at": stamp - 4000, "source": "auto", "provider": "codex", "model": "fixture"}
         result = agent.parse_result(json.dumps({"summary": "历史摘要", "topics": [topic]}), {1: message})
         self.analyst.store({**old, "result": result}, {"messages": [message]})
+        self.analyst.update_config({"reply_remind_after_hours": 0})
         self.analyst.store({**old, "id": "an_reply", "chat": "12", "created_at": stamp - 2,
                             "result": {"summary": "等回复的发布讨论", "needs_reply": True, "priority": "high"}})
         self.analyst.store({**old, "id": "an_latest", "created_at": stamp - 1, "result": {"summary": "最近成功的摘要"}})
@@ -1295,6 +1296,13 @@ class AgentAPITest(DashboardTestBase):
                           first["message_count"], first["failed_count"], first["latest_overview"]),
                          ("林溪 🌱", 3, 1, stamp, 3, 1, "最近成功的摘要"))
         self.assertEqual((second["chat"]["avatar"], second["needs_reply_count"], second["high_priority_count"]), ("group_avatar", 1, 1))
+        # Verify timeout gate and live reply suppression on /api/analyses and /api/analyses/chats
+        self.analyst.update_config({"reply_remind_after_hours": 2})
+        code, gated_roster = self.request(path)
+        self.assertEqual(code, 200)
+        gated_second = next(item for item in gated_roster["chats"] if item["chat"]["id"] == "12")
+        self.assertEqual(gated_second["needs_reply_count"], 0)
+        self.analyst.update_config({"reply_remind_after_hours": 0})
         for term, expected in (("🌱", ["11"]), ("ZOË", ["11"]), ("ios 冷启动", ["11"]),
                                ("历史摘要", ["11"]), ("[坏笑]", ["12"]), ("无法匹配", [])):
             query = urlencode({"q": term})

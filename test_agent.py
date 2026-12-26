@@ -260,6 +260,64 @@ class PromptTest(unittest.TestCase):
         }
         self.assertTrue(parse_result(model_out, context=dm_ctx)["needs_reply"])
 
+    def test_reply_reminder_ignores_replied_within_5_or_quoted_and_waits_for_hours_threshold(self):
+        base = 1_700_000_000_000
+        ask = {"id": "100", "direction": "received", "author": "万鑫", "mentions_me": True,
+               "text": "@彭子沛 你搞了 persona 吗", "time": base}
+        # 1. Replied within next 5 messages -> immediately suppressed
+        timeline_within_5 = [
+            ask,
+            {"id": "101", "direction": "received", "author": "A", "text": "1", "time": base + 1000},
+            {"id": "102", "direction": "received", "author": "B", "text": "2", "time": base + 2000},
+            {"id": "103", "direction": "received", "author": "C", "text": "3", "time": base + 3000},
+            {"id": "104", "direction": "received", "author": "D", "text": "4", "time": base + 4000},
+            {"id": "105", "direction": "sent", "author": "彭子沛", "text": "搞了", "time": base + 5000},
+        ]
+        self.assertTrue(agent.message_replied_by_me(ask, timeline_within_5, me="彭子沛"))
+
+        # 2. Replied as 6th message later without quoting -> NOT considered a direct reply
+        timeline_beyond_5 = [
+            ask,
+            {"id": "101", "direction": "received", "author": "A", "text": "1", "time": base + 1000},
+            {"id": "102", "direction": "received", "author": "B", "text": "2", "time": base + 2000},
+            {"id": "103", "direction": "received", "author": "C", "text": "3", "time": base + 3000},
+            {"id": "104", "direction": "received", "author": "D", "text": "4", "time": base + 4000},
+            {"id": "105", "direction": "received", "author": "E", "text": "5", "time": base + 5000},
+            {"id": "106", "direction": "sent", "author": "彭子沛", "text": "聊别的", "time": base + 6000},
+        ]
+        self.assertFalse(agent.message_replied_by_me(ask, timeline_beyond_5, me="彭子沛"))
+
+        # 3. Direct quote even 8 messages later -> immediately suppressed
+        timeline_quoted = [
+            *timeline_beyond_5,
+            {"id": "107", "direction": "sent", "author": "彭子沛", "parent_id": "100", "text": "自己搓的", "time": base + 7000},
+        ]
+        self.assertTrue(agent.message_replied_by_me(ask, timeline_quoted, me="彭子沛"))
+
+        # 4. Unanswered within 2h -> suppressed; after 2h -> surfaced
+        raw_res = {"summary": "s", "priority": "low", "needs_reply": True,
+                   "reason": "万鑫问 persona", "suggested_reply": "还没搞", "action_items": []}
+        too_soon = agent.evaluate_reply_reminder(
+            raw_res, targets=[ask], timeline=timeline_beyond_5,
+            now_ms_val=base + 30 * 60 * 1000, remind_after_hours=2, me="彭子沛", kind="普通群",
+        )
+        self.assertFalse(too_soon["needs_reply"])
+        self.assertEqual(too_soon["suggested_reply"], "")
+
+        overdue = agent.evaluate_reply_reminder(
+            raw_res, targets=[ask], timeline=timeline_beyond_5,
+            now_ms_val=base + 2 * 3600 * 1000 + 1000, remind_after_hours=2, me="彭子沛", kind="普通群",
+        )
+        self.assertTrue(overdue["needs_reply"])
+        self.assertEqual(overdue["suggested_reply"], "还没搞")
+
+        # 5. Guardrail at parse_result suppresses when own reply is already in context
+        model_out = json.dumps(raw_res, ensure_ascii=False)
+        replied_ctx = {"kind": "普通群", "me": "彭子沛", "new_ids": ["100"], "messages": timeline_within_5}
+        parsed = parse_result(model_out, context=replied_ctx)
+        self.assertFalse(parsed["needs_reply"])
+        self.assertEqual(parsed["suggested_reply"], "")
+
     def test_saved_settings_override_the_defaults_per_provider(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "agent.json"

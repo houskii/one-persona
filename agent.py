@@ -132,6 +132,7 @@ DEFAULT_CONFIG = {
     "bypass_min_for_direct": True,
     "context_messages": 15,
     "max_per_hour": 60,
+    "reply_remind_after_hours": 2,
     "prompt_file": None,
 }
 
@@ -266,7 +267,7 @@ def public_config(config, *, prompt=None):
         providers[name] = settings
     return {**{field: config[field] for field in ("enabled", "provider", *DEBOUNCE_FIELDS, "context_messages",
                                                   "max_per_hour", "include_bots", "include_muted", "prompt_file",
-                                                  "min_messages", "bypass_min_for_direct")},
+                                                  "min_messages", "bypass_min_for_direct", "reply_remind_after_hours")},
             "providers": providers, "prompt": prompt_text(config) if prompt is None else prompt, "default_prompt": DEFAULT_PROMPT,
             "is_custom_prompt": bool(config.get("prompt_file"))}
 
@@ -288,7 +289,7 @@ def validate_config_changes(changes, config):
     booleans = {"enabled", "include_bots", "include_muted", "bypass_min_for_direct"}
     integers = {"context_messages": 200, "max_per_hour": 1000, "min_messages": 500}
     durations = {"debounce_seconds", "max_wait_seconds", "min_debounce_seconds"}
-    if changes.keys() - (booleans | integers.keys() | set(DEBOUNCE_FIELDS) | {"provider", "providers", "prompt"}):
+    if changes.keys() - (booleans | integers.keys() | set(DEBOUNCE_FIELDS) | {"provider", "providers", "prompt", "reply_remind_after_hours"}):
         raise ValueError("invalid_agent_config_field")
     for field, value in changes.items():
         if field in booleans and type(value) is not bool:
@@ -297,6 +298,8 @@ def validate_config_changes(changes, config):
             raise ValueError(f"invalid_agent_{field}")
         if field in durations and (type(value) not in (int, float) or not 0 <= value <= 86400):
             raise ValueError(f"invalid_agent_{field}")
+        if field == "reply_remind_after_hours" and (type(value) not in (int, float) or not 0 <= value <= 168):
+            raise ValueError("invalid_agent_reply_remind_after_hours")
         if field == "decay_step_messages" and (type(value) is not int or not 0 <= value <= 1000):
             raise ValueError("invalid_agent_decay_step_messages")
         if field == "max_batch_messages" and (type(value) is not int or not (value == 0 or 10 <= value <= 1000)):
@@ -857,52 +860,166 @@ def fold_micro_topics(topics, indexed_messages):
     return [*major, casual]
 
 
-def group_addresses_me(context):
-    """Return True when at least one incoming new message in a group directly addresses `me`."""
-    if not isinstance(context, dict):
+REPLY_FOLLOWUP_WINDOW = 5
+
+
+def _is_sent_by_me(row, *, me="", me_id=None):
+    if not isinstance(row, dict):
+        return False
+    if row.get("direction") == "sent":
         return True
-    if context.get("kind") == "私聊":
+    if me_id is not None and str(row.get("sender_id") or "") == str(me_id):
         return True
-    messages = context.get("messages") or []
-    new_ids = set(context.get("new_ids") or ())
-    if not new_ids:
+    if me and me != "我" and row.get("author") == me and row.get("direction") != "received":
         return True
-    me = (context.get("me") or "").strip()
+    return False
+
+
+def _timeline_sort_key(row):
+    stamp = message_timestamp(row.get("time")) or 0
+    pos = row.get("position")
+    pos_key = pos if isinstance(pos, int) else -1
+    raw_id = message_identity(row.get("id"))
+    id_key = int(raw_id) if raw_id.isdigit() else 0
+    return (stamp, pos_key, id_key)
+
+
+def addressed_incoming_messages(messages, new_ids, *, kind="", me="", me_id=None):
+    """Return incoming non-system messages in `new_ids` that expect a reply from `me`."""
+    if not messages or not new_ids:
+        return []
+    wanted = {message_identity(identifier) for identifier in new_ids if identifier is not None}
+    me = (me or "").strip()
     by_id = {message_identity(row.get("id")): row for row in messages if row.get("id") is not None}
-    for row in messages:
-        if row.get("id") not in new_ids:
+    is_direct = kind in ("私聊", "机器人")
+    targets = []
+    for row in sorted((m for m in messages if not is_system_message(m)), key=_timeline_sort_key):
+        rid = message_identity(row.get("id"))
+        if rid not in wanted or _is_sent_by_me(row, me=me, me_id=me_id):
             continue
-        if row.get("direction") == "sent":
+        if is_direct:
+            targets.append(row)
             continue
         if row.get("mentions_me") is True or row.get("mentions_direct") is True:
-            return True
-        parent_id = row.get("parent_id")
+            targets.append(row)
+            continue
+        parent_id = row.get("parent_id") or (row.get("reply_to") or {}).get("id")
         if parent_id is not None:
             parent = by_id.get(message_identity(parent_id))
-            if parent and (parent.get("direction") == "sent" or (me and me != "我" and parent.get("author") == me)):
-                return True
+            if parent and _is_sent_by_me(parent, me=me, me_id=me_id):
+                targets.append(row)
+                continue
         text = " ".join(part for part in (row.get("text") or "", row.get("forward_excerpt") or "") if part)
-        if text:
-            if "@我" in text:
+        if text and ("@我" in text or (me and me != "我" and me in text)):
+            targets.append(row)
+    return targets
+
+
+def message_replied_by_me(target, timeline, *, me="", me_id=None, window=REPLY_FOLLOWUP_WINDOW):
+    """Return True if `me` replied within `window` (5) messages below `target` or directly quoted `target`."""
+    if not isinstance(target, dict) or target.get("id") is None or not timeline:
+        return False
+    target_id = message_identity(target.get("id"))
+    ordered = sorted((m for m in timeline if isinstance(m, dict) and not is_system_message(m)), key=_timeline_sort_key)
+    target_idx = next((idx for idx, row in enumerate(ordered) if message_identity(row.get("id")) == target_id), None)
+    target_pos = target.get("position") if isinstance(target.get("position"), int) else None
+    if target_idx is not None and isinstance(ordered[target_idx].get("position"), int):
+        target_pos = ordered[target_idx]["position"]
+    for idx, row in enumerate(ordered):
+        if not _is_sent_by_me(row, me=me, me_id=me_id):
+            continue
+        rid = message_identity(row.get("id"))
+        if rid == target_id:
+            continue
+        parent = message_identity(row.get("parent_id")) if row.get("parent_id") is not None else ""
+        reply_to = message_identity((row.get("reply_to") or {}).get("id")) if isinstance(row.get("reply_to"), dict) and (row.get("reply_to") or {}).get("id") is not None else ""
+        root = message_identity(row.get("root_id")) if row.get("root_id") is not None else ""
+        if target_id in (parent, reply_to, root):
+            return True
+        if target_idx is not None:
+            if target_idx < idx <= target_idx + window:
                 return True
-            if me and me != "我" and me in text:
+        elif target_pos is not None and isinstance(row.get("position"), int):
+            if 1 <= row["position"] - target_pos <= window:
                 return True
     return False
 
 
+def unanswered_targets(targets, timeline, *, me="", me_id=None, window=REPLY_FOLLOWUP_WINDOW):
+    return [row for row in targets if not message_replied_by_me(row, timeline, me=me, me_id=me_id, window=window)]
+
+
+def _suppress_reply(result, *, clear_actions=False):
+    suppressed = dict(result)
+    suppressed["needs_reply"] = False
+    suppressed["suggested_reply"] = ""
+    if clear_actions:
+        suppressed["action_items"] = []
+    if suppressed.get("priority") == "low":
+        suppressed["reason"] = ""
+    return suppressed
+
+
+def evaluate_reply_reminder(result, *, targets, timeline, now_ms_val, remind_after_hours,
+                            me="", me_id=None, fallback_ask_at=None, has_batch_messages=False, kind=""):
+    """Dynamically suppress `needs_reply` if already replied or within the unanswered grace period."""
+    if not isinstance(result, dict) or not result.get("needs_reply"):
+        return result
+    is_direct = kind in ("私聊", "机器人")
+    if has_batch_messages and not is_direct and not targets:
+        return _suppress_reply(result, clear_actions=True)
+    if targets:
+        pending = unanswered_targets(targets, timeline, me=me, me_id=me_id)
+        if not pending:
+            return _suppress_reply(result, clear_actions=True)
+        ask_stamps = [stamp for row in pending if (stamp := message_timestamp(row.get("time"))) is not None]
+        ask_at = max(ask_stamps) if ask_stamps else fallback_ask_at
+    else:
+        ask_at = fallback_ask_at
+    threshold_ms = int(float(remind_after_hours or 0) * 3600 * 1000)
+    if threshold_ms > 0 and ask_at and (now_ms_val - ask_at) < threshold_ms:
+        return _suppress_reply(result, clear_actions=False)
+    return result
+
+
+def group_addresses_me(context):
+    """Return True when at least one incoming new message in a group directly addresses `me`."""
+    if not isinstance(context, dict):
+        return True
+    if context.get("kind") in ("私聊", "机器人"):
+        return True
+    messages = context.get("messages") or []
+    new_ids = context.get("new_ids") or ()
+    if not new_ids:
+        return True
+    return bool(addressed_incoming_messages(messages, new_ids, kind=context.get("kind") or "", me=context.get("me") or ""))
+
+
 def enforce_reply_guardrail(result, context):
-    """Prevent group-chat role-confusion where a model flags another person's @mention as needing `me` to reply."""
+    """Prevent group-chat role-confusion and suppress already-replied prompts at analysis time."""
     if not result.get("needs_reply"):
         return result
-    if group_addresses_me(context):
+    if not isinstance(context, dict):
         return result
-    guarded = dict(result)
-    guarded["needs_reply"] = False
-    guarded["suggested_reply"] = ""
-    guarded["action_items"] = []
-    if guarded.get("priority") == "low":
-        guarded["reason"] = ""
-    return guarded
+    messages = context.get("messages") or []
+    new_ids = context.get("new_ids") or ()
+    kind = context.get("kind") or ""
+    me = (context.get("me") or "").strip()
+    if new_ids:
+        targets = addressed_incoming_messages(messages, new_ids, kind=kind, me=me)
+        if kind not in ("私聊", "机器人") and not targets:
+            return _suppress_reply(result, clear_actions=True)
+        if targets:
+            pending = unanswered_targets(targets, messages, me=me)
+            if not pending:
+                return _suppress_reply(result, clear_actions=True)
+            enriched = dict(result)
+            enriched["reply_target_ids"] = [message_identity(row["id"]) for row in pending]
+            stamps = [stamp for row in pending if (stamp := message_timestamp(row.get("time"))) is not None]
+            if stamps:
+                enriched["reply_ask_at"] = max(stamps)
+            return enriched
+    return result
 
 
 def parse_result(text, indexed_messages=None, *, fold_topics=True, context=None):
@@ -2047,6 +2164,32 @@ class Analyst:
             item["usage"] = json.loads(item["usage"]) if item["usage"] else None
             result.append(item)
         return result
+
+    def needs_reply_records(self, chat, *, date=None):
+        """Return stored analyses for `chat` whose persisted result has `needs_reply=true`."""
+        conditions = ["chat=?", "json_extract(result, '$.needs_reply')=1"]
+        params = [chat]
+        if date is not None:
+            start_ms, end_ms = day_bounds_ms(date)
+            conditions.append("coalesce(period_end, period_start, created_at) >= ?")
+            conditions.append("coalesce(period_end, period_start, created_at) < ?")
+            params.extend((start_ms, end_ms))
+        where = " AND ".join(conditions)
+        with closing(open_private_db(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(f"""
+                SELECT id, chat, message_ids, last_message_id, created_at, source, provider, model, duration_ms,
+                       result, error, usage, period_start, period_end
+                FROM analysis WHERE {where} ORDER BY created_at DESC, id DESC
+            """, params).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["message_ids"] = json.loads(item["message_ids"])
+            item["result"] = json.loads(item["result"]) if item["result"] else None
+            item["usage"] = json.loads(item["usage"]) if item["usage"] else None
+            out.append(item)
+        return out
 
     def run_custom(self, chat, context, instruction, *, want_reply=True):
         """Run a user-directed ad-hoc analysis and optional reply draft over a selected batch of messages."""

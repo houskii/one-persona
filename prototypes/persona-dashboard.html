@@ -4063,6 +4063,200 @@ body[data-mode="light"] .chat-ava-wrap .count-badge.ava-badge.muted {
   height: 15px !important;
 }
 
+/* AMA 执行详情与轨迹弹窗（Apple 悬浮玻璃态） */
+.ama-trace-trigger {
+  flex: none;
+  border: 1px solid var(--hairline);
+  background: var(--glass-soft);
+  color: var(--ink-2);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.ama-trace-trigger:hover {
+  background: var(--signal-soft);
+  color: var(--signal);
+  border-color: var(--signal-ring);
+}
+.ama-trace-modal {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -48%) scale(0.97);
+  width: min(880px, calc(100vw - 32px));
+  max-height: min(84vh, 780px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 26px;
+  background: var(--glass-elev);
+  backdrop-filter: blur(42px) saturate(200%);
+  -webkit-backdrop-filter: blur(42px) saturate(200%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-pop);
+  z-index: 140;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s var(--smooth), transform 0.28s var(--spring);
+  overflow: hidden;
+}
+.ama-trace-modal.open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, -50%) scale(1);
+}
+.ama-trace-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+.ama-trace-head-main { min-width: 0; display: grid; gap: 6px; }
+.ama-trace-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ama-trace-title-row h3 { font-size: 15.5px; font-weight: 740; color: var(--ink); letter-spacing: -0.015em; margin: 0; }
+.ama-trace-modal .ama-run-trigger { padding: 2px 9px; border-radius: 999px; background: var(--signal-soft); color: var(--signal); font: 700 11px var(--mono); flex: none; }
+.ama-trace-modal .ama-state-pill { padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 660; background: var(--glass-soft); color: var(--ink-2); flex: none; }
+.ama-trace-modal .ama-state-pill.done { background: var(--ok-soft); color: var(--ok); }
+.ama-trace-modal .ama-state-pill.error { background: rgba(225, 29, 72, 0.13); color: var(--unread); }
+.ama-trace-modal .ama-state-pill.running { background: var(--signal-soft); color: var(--signal); }
+.ama-trace-modal .ama-state-pill.stopped { background: var(--warn-soft); color: var(--warn); }
+.ama-trace-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; color: var(--ink-3); }
+.ama-trace-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--glass-soft); border: 1px solid var(--hairline);
+  color: var(--ink-2); font-size: 11px; font-weight: 560;
+}
+.ama-trace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--glass-soft);
+  flex: none;
+  overflow-x: auto;
+}
+.ama-trace-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  border-radius: 999px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.ama-trace-tab:hover { background: var(--glass-hover); color: var(--ink); }
+.ama-trace-tab[aria-selected="true"] {
+  background: var(--signal);
+  color: #fff;
+  box-shadow: 0 4px 12px var(--signal-soft);
+}
+.ama-trace-tab b {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.18);
+}
+.ama-trace-tab[aria-selected="true"] b { background: rgba(255, 255, 255, 0.22); }
+.ama-trace-body {
+  padding: 18px 22px 22px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 240px;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+.ama-trace-section {
+  border-radius: 16px;
+  background: var(--glass-soft);
+  border: 1px solid var(--hairline);
+  padding: 13px 15px;
+  display: grid;
+  gap: 10px;
+}
+.ama-trace-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ama-trace-sec-head h4 {
+  font-size: 12.5px;
+  font-weight: 720;
+  color: var(--ink);
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ama-trace-pre {
+  margin: 0;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--glass);
+  border: 1px solid var(--hairline);
+  font: 12px/1.65 var(--mono);
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.ama-trace-ctx-list { display: grid; gap: 8px; }
+.ama-trace-ctx-msg {
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--glass);
+  border: 1px solid var(--hairline);
+  display: grid;
+  gap: 4px;
+}
+.ama-trace-ctx-msg.mine { border-color: var(--signal-ring); background: var(--signal-soft); }
+.ama-trace-ctx-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ink-3); }
+.ama-trace-ctx-meta strong { color: var(--ink); font-weight: 660; }
+.ama-trace-ctx-text { font-size: 12.5px; line-height: 1.6; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+.ama-trace-thought {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, var(--signal-soft) 0%, var(--glass-soft) 100%);
+  border: 1px solid var(--signal-ring);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ama-trace-tool {
+  border-radius: 14px;
+  background: var(--glass-soft);
+  border: 1px solid var(--hairline);
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+.ama-trace-tool-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ama-trace-tool-name { font: 650 12.5px var(--mono); color: var(--ink); }
+.ama-trace-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 </style>
 </head>
 <body data-mode="light" data-channel="lark">
@@ -4566,6 +4760,10 @@ body[data-mode="light"] .chat-ava-wrap .count-badge.ava-badge.muted {
                       <label class="settings-field">冷却秒数（同会话同人）
                         <input type="number" class="workbench-input" data-auto="cooldown" min="0" max="86400" required>
                         <small>0 为关闭；AI 跳过的消息不占冷却。</small>
+                      </label>
+                      <label class="settings-field">未自主回复等待（秒）
+                        <input type="number" class="workbench-input" data-auto="reply_delay" min="0" max="86400" required>
+                        <small>默认 300 秒（5 分钟）；期间你一旦主动发言即自动取消，不抢答。</small>
                       </label>
                     </div>
                     <div id="auto-ai" class="ama-grid-2">
@@ -5215,6 +5413,10 @@ body[data-mode="light"] .chat-ava-wrap .count-badge.ava-badge.muted {
                 <input class="workbench-input" id="setting-min_messages" type="number" min="1" max="500" step="1" required>
                 <small>普通群聊攒够这条数后，按上面的规则切批。达到单批上限时直接切批。</small>
               </label>
+              <label class="settings-field wide">未回复提醒阈值（小时）
+                <input class="workbench-input" id="setting-reply_remind_after_hours" type="number" min="0" max="168" step="0.5" required>
+                <small>被点名或私聊提问超过该时长仍未回复时，才展示「需要回复 / 建议回复」；若在随后 5 条内回复或直接引用回复，则自动忽略。填 0 表示立即提示。</small>
+              </label>
             </div>
           </section>
           <section class="settings-card" data-settings-pane="provider" aria-labelledby="provider-title">
@@ -5456,7 +5658,29 @@ body[data-mode="light"] .chat-ava-wrap .count-badge.ava-badge.muted {
   </footer>
 </aside>
 
-<!-- 系统浮层 4：全局 ⌘K 指令舱 -->
+<!-- 系统浮层 4：AMA 执行详情与上下文轨迹弹窗 -->
+<div class="ama-trace-modal" id="ama-trace-modal" role="dialog" aria-modal="true" aria-labelledby="ama-trace-title">
+  <header class="ama-trace-head">
+    <div class="ama-trace-head-main">
+      <div class="ama-trace-title-row">
+        <span class="ama-run-trigger" id="ama-trace-trigger">执行详情</span>
+        <h3 id="ama-trace-title">Agent 执行上下文与轨迹</h3>
+        <span class="ama-state-pill" id="ama-trace-state"></span>
+      </div>
+      <div class="ama-trace-meta" id="ama-trace-meta"></div>
+    </div>
+    <button type="button" class="collapse-icon-btn" id="ama-trace-close" title="关闭弹窗 (Esc)" aria-label="关闭执行详情">✕</button>
+  </header>
+  <nav class="ama-trace-tabs" id="ama-trace-tabs" role="tablist" aria-label="执行详情分组">
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="prompt" aria-selected="true">输入 Prompt</button>
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="thinking" aria-selected="false">Thinking <b id="ama-trace-count-thinking">0</b></button>
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="tools" aria-selected="false">Tool Calls <b id="ama-trace-count-tools">0</b></button>
+    <button type="button" class="ama-trace-tab" role="tab" data-trace-tab="output" aria-selected="false">模型返回</button>
+  </nav>
+  <div class="ama-trace-body" id="ama-trace-body"></div>
+</div>
+
+<!-- 系统浮层 5：全局 ⌘K 指令舱 -->
 <div class="cmd-modal" id="cmd-modal" role="dialog" aria-modal="true" aria-label="全局快捷指令">
   <div class="cmd-input-row">
     <span style="opacity:.55;font-size:16px">⌘</span>
@@ -8239,7 +8463,7 @@ const DEFAULT_DEMO_PROMPT = "你是会话内容分析师。按出现顺序归纳
 const DEMO_SETTINGS = {
   enabled: true, include_bots: false, include_muted: false, debounce_seconds: 600, max_wait_seconds: 1800,
   context_messages: 15, max_per_hour: 60, min_messages: 1, bypass_min_for_direct: true,
-  decay_step_messages: 0, min_debounce_seconds: 180, max_batch_messages: 100,
+  decay_step_messages: 0, min_debounce_seconds: 180, max_batch_messages: 100, reply_remind_after_hours: 2,
   provider: "magpie", providers: {
     magpie: {type: "anthropic", model: "claude-sonnet-4-5", effort: "low", base_url: "http://127.0.0.1:3425", timeout: 90},
     codex: {type: "command", model: "", command: "codex …", timeout: 240},
@@ -8248,7 +8472,7 @@ const DEMO_SETTINGS = {
 };
 const SETTINGS_TOGGLES = ["enabled", "include_bots", "include_muted", "bypass_min_for_direct"];
 const SETTINGS_NUMBERS = ["context_messages", "max_per_hour", "min_messages", "decay_step_messages",
-  "min_debounce_seconds", "max_batch_messages", "max_wait_seconds"];
+  "min_debounce_seconds", "max_batch_messages", "max_wait_seconds", "reply_remind_after_hours"];
 const PROVIDER_FIELDS = ["model", "timeout", "base_url", "effort"];
 const settings = {
   saved: null, loading: false, saving: false, testing: false, duration: 0, resetPrompt: false,
@@ -8263,6 +8487,7 @@ const AGENT_ERRORS = {
   invalid_agent_max_per_hour: "每小时分析上限应为 1 到 1000 的整数。",
   invalid_agent_min_messages: "最少积累消息数应为 1 到 500 的整数。",
   invalid_agent_max_batch_messages: "单批消息上限应为 0，或 10 到 1000 的整数。",
+  invalid_agent_reply_remind_after_hours: "未回复提醒阈值可设为 0 到 168 小时。",
   invalid_agent_timeout: "超时应大于 0 秒，最多 600 秒。",
   invalid_agent_model: "请填写模型 ID。",
   invalid_agent_base_url: "请填写有效的 HTTP 或 HTTPS 网关地址。",
@@ -8470,6 +8695,7 @@ const AMA_DEFAULT_CONTEXT = {
 };
 const AMA_ERRORS = {
   invalid_ama_auto_targets: "请选择联系人或群聊，或明确选择所有人、所有群。",
+  invalid_ama_reply_delay: "未自主回复等待秒数应为 0 到 86400 的整数。",
   invalid_ama_auto_fallback: "同一场景只能启用一条通用规则（所有或排除）。",
   invalid_ama_auto_duplicate: "同一联系人或群已在其他启用的指定规则中，请检查选择范围。",
   invalid_ama_auto_senders: "请填写数字用户 ID。",
@@ -9412,10 +9638,19 @@ function renderAmaRun(run, modes, open) {
   const summary = element("summary");
   const head = element("div", "ama-run-head");
   const titleText = (run.query || "无附加文字").trim().replace(/\s+/g, " ");
+  const inspectBtn = element("button", "ama-trace-trigger", "查看 Prompt 与轨迹");
+  inspectBtn.type = "button";
+  inspectBtn.title = "弹窗查看输入 Prompt、上下文对话、Thinking、Tool Calls 与原始返回";
+  inspectBtn.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    openAmaTraceModal(run);
+  });
   head.append(
     element("span", "ama-run-dot"),
     element("span", "ama-run-trigger", run.trigger || "/ama"),
     element("strong", "ama-run-title", titleText),
+    inspectBtn,
     element("span", "ama-state-pill " + state.key, state.label),
   );
   const metaParts = [
@@ -9470,6 +9705,10 @@ function renderAmaRun(run, modes, open) {
     body.append(eBlock);
   }
   const actions = element("div", "ama-session");
+  const traceAction = element("button", "workbench-action", "查看完整上下文 / Prompt / 轨迹");
+  traceAction.type = "button";
+  traceAction.onclick = () => openAmaTraceModal(run);
+  actions.append(traceAction);
   if (run.session_id && !run.rule_id?.startsWith("auto:")) {
     const copy = element("button", "workbench-action", "复制续接指令");
     copy.type = "button";
@@ -10016,7 +10255,7 @@ function bindAuto() {
   function create(scene, source) {
     const r = source ? structuredClone(source) : {
       name: scene === "private" ? "私聊回复" : "群聊 @我", scene, scope:"include", chats:[], senders:[],
-      mode:"smart", fixed_text:"", harness:"codex", model:"", effort:"", context_messages:6, cooldown:60,
+      mode:"smart", fixed_text:"", harness:"codex", model:"", effort:"", context_messages:6, cooldown:60, reply_delay:300,
       response:"full", response_emoji:"OK", reply_mode:"reply", reply_suffix:AMA_RULE_DEFAULTS.reply_suffix,
       system_prompt:"只回复明确向我提出、且能根据已有信息准确回答的问题。通知、寒暄、无需回答或拿不准的消息请跳过。",
     };
@@ -10486,6 +10725,13 @@ async function saveSettings(event) {
   try {
     applySettings(live ? await dashboardRequest("/api/agent/config", changes) : applyDemoSettings(changes));
     settingsFeedback("settings-save-status", live ? "设置已保存" : "已保存为本页演示设置", "ok");
+    if (live && Object.hasOwn(changes, "reply_remind_after_hours")) {
+      analysisHistory.records.clear();
+      analysisHistory.pages.clear();
+      loadAnalysisRoster(true);
+      if (selected) loadAnalyses(selected.id).then(() => syncContextIsland()).catch(() => {});
+      if (analysisWorkspace.chat) loadAnalyses(analysisWorkspace.chat);
+    }
   } catch (error) {
     settingsFeedback("settings-save-status", "保存失败 · " + agentErrorMessage(error.message), "error");
   } finally {
@@ -12714,12 +12960,199 @@ new ResizeObserver(renderMetrics).observe(byId("latency-chart"));
   const prefsDrawer = byId("prefs-drawer");
   const amaTestDrawer = byId("ama-test-drawer");
   const amaGlobalDrawer = byId("ama-global-drawer");
+  const amaTraceModal = byId("ama-trace-modal");
   const cmdModal = byId("cmd-modal");
+  const amaTraceState = { run: null, tab: "prompt" };
+
+  function renderAmaTraceBody() {
+    const body = byId("ama-trace-body");
+    const run = amaTraceState.run;
+    if (!body || !run) return;
+    const trace = run.trace || null;
+    const thinking = trace?.thinking || [];
+    const toolCalls = trace?.tool_calls || [];
+    byId("ama-trace-count-thinking").textContent = String(thinking.length);
+    byId("ama-trace-count-tools").textContent = String(toolCalls.length);
+    for (const btn of byId("ama-trace-tabs").querySelectorAll("[data-trace-tab]")) {
+      btn.setAttribute("aria-selected", String(btn.dataset.traceTab === amaTraceState.tab));
+    }
+    body.replaceChildren();
+
+    const makeSection = (title, contentNode, copyText = "") => {
+      const sec = element("section", "ama-trace-section");
+      const head = element("div", "ama-trace-sec-head");
+      head.append(element("h4", "", title));
+      if (copyText) head.append(copyButton("复制", copyText));
+      sec.append(head, contentNode);
+      return sec;
+    };
+
+    if (amaTraceState.tab === "prompt") {
+      if (!trace) {
+        body.append(
+          makeSection("触发提问（历史记录）", element("pre", "ama-trace-pre", run.query || "（无附加文字）"), run.query || ""),
+          element("p", "ama-trace-empty", "这条历史记录生成于追踪采集上线之前，未落库完整 System / User Prompt 与上下文；后续所有新执行均会自动完整记录。"),
+        );
+        return;
+      }
+      if (trace.system_prompt) {
+        body.append(makeSection("System Prompt（系统指令）", element("pre", "ama-trace-pre", trace.system_prompt), trace.system_prompt));
+      }
+      if (trace.quoted_messages?.length) {
+        const list = element("div", "ama-trace-ctx-list");
+        for (const msg of trace.quoted_messages) {
+          const card = element("div", "ama-trace-ctx-msg");
+          const meta = element("div", "ama-trace-ctx-meta");
+          meta.append(
+            element("strong", "", `${msg.author || "引用消息"}（${msg.role === "root" ? "引用链根消息" : "直接引用"}）`),
+            element("span", "num", msg.time ? messageTime(msg.time) : ""),
+          );
+          card.append(meta, element("div", "ama-trace-ctx-text", msg.text || ""));
+          list.append(card);
+        }
+        body.append(makeSection(`引用消息（${trace.quoted_messages.length} 条）`, list));
+      }
+      if (trace.context_messages?.length) {
+        const list = element("div", "ama-trace-ctx-list");
+        for (const msg of trace.context_messages) {
+          const mine = msg.direction === "sent";
+          const card = element("div", "ama-trace-ctx-msg" + (mine ? " mine" : ""));
+          const meta = element("div", "ama-trace-ctx-meta");
+          meta.append(
+            element("strong", "", (msg.author || (mine ? "我" : "对方")) + (mine ? " · 我方" : "")),
+            element("span", "num", msg.time ? messageTime(msg.time) : ""),
+          );
+          card.append(meta, element("div", "ama-trace-ctx-text", msg.text || ""));
+          list.append(card);
+        }
+        body.append(makeSection(`上下文对话（${trace.context_messages.length} 条）`, list));
+      }
+      body.append(makeSection("User Prompt（完整发给 Agent 的用户输入）",
+        element("pre", "ama-trace-pre", trace.user_prompt || run.query || "（空）"),
+        trace.user_prompt || run.query || ""));
+    } else if (amaTraceState.tab === "thinking") {
+      if (!thinking.length) {
+        body.append(element("p", "ama-trace-empty", trace
+          ? "本次执行未收到模型返回的 Thinking / 推理摘要（部分模型或低推理强度不会输出可见思考过程）。"
+          : "这条历史记录生成于追踪采集上线之前，未记录模型 Thinking。"));
+        return;
+      }
+      thinking.forEach((item, idx) => {
+        const sec = element("section", "ama-trace-section");
+        const head = element("div", "ama-trace-sec-head");
+        head.append(element("h4", "", `思考片段 #${idx + 1}`), copyButton("复制", item));
+        sec.append(head, element("div", "ama-trace-thought", item));
+        body.append(sec);
+      });
+    } else if (amaTraceState.tab === "tools") {
+      if (!toolCalls.length) {
+        body.append(element("p", "ama-trace-empty", trace
+          ? "本次执行未触发任何工具或命令调用（例如纯文本智能判断自动回复默认不调用本机工具）。"
+          : "这条历史记录生成于追踪采集上线之前，未记录工具调用明细。"));
+        return;
+      }
+      toolCalls.forEach((tc, idx) => {
+        const card = element("div", "ama-trace-tool");
+        const head = element("div", "ama-trace-tool-head");
+        head.append(
+          element("span", "ama-trace-tool-name", `#${idx + 1} · ${tc.name || tc.type || "Tool"}`),
+          element("span", "ama-state-pill " + (tc.status === "error" ? "error" : "done"), tc.status === "error" ? "失败" : "完成"),
+        );
+        card.append(head);
+        if (tc.input) {
+          card.append(element("div", "ama-trace-ctx-meta", "输入 / 命令"), element("pre", "ama-trace-pre", tc.input));
+        }
+        if (tc.output) {
+          card.append(element("div", "ama-trace-ctx-meta", "返回输出"), element("pre", "ama-trace-pre", tc.output));
+        }
+        body.append(card);
+      });
+    } else {
+      if (trace?.raw_output) {
+        body.append(makeSection("模型原始返回（Raw Output）", element("pre", "ama-trace-pre", trace.raw_output), trace.raw_output));
+      }
+      if (run.reply_text) {
+        body.append(makeSection(`最终输出（${run.reply_mode === "none" ? "未发送 · 仅记录" : "已发送至飞书"}）`,
+          element("pre", "ama-trace-pre", run.reply_text), run.reply_text));
+      }
+      if (run.error) {
+        body.append(makeSection("错误信息", element("pre", "ama-trace-pre", amaError(run.error))));
+      }
+      if (run.steps?.length) {
+        const list = element("ol", "ama-timeline");
+        for (const step of run.steps) {
+          const li = element("li");
+          li.append(
+            element("time", "num", new Date(step.created_at).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit"})),
+            element("span", "", step.text),
+          );
+          list.append(li);
+        }
+        body.append(makeSection("过程事件时间线", list));
+      }
+      if (run.command_preview) {
+        body.append(makeSection("底层执行命令", element("pre", "ama-trace-pre", run.command_preview), run.command_preview));
+      }
+    }
+  }
+
+  window.openAmaTraceModal = async function openAmaTraceModal(run) {
+    if (!amaTraceModal || !run) return;
+    const state = amaRunStateInfo(run);
+    byId("ama-trace-trigger").textContent = run.trigger || "/ama";
+    byId("ama-trace-title").textContent = (run.query || "无附加文字").trim().replace(/\s+/g, " ").slice(0, 72);
+    const pill = byId("ama-trace-state");
+    pill.className = "ama-state-pill " + state.key;
+    pill.textContent = state.label;
+
+    const meta = byId("ama-trace-meta");
+    const chips = [
+      run.chat_name || "",
+      new Date(run.created_at).toLocaleString("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"}),
+      amaToolTitle(run.harness),
+      run.model || "",
+      run.session_mode === "resume" ? "自动续接" : run.session_mode === "continue" ? "手动续接" : run.session_mode === "new" ? "新会话" : "",
+      run.duration_ms != null ? (run.duration_ms / 1000).toFixed(1) + " 秒" : "",
+    ].filter(Boolean);
+    meta.replaceChildren(...chips.map(text => element("span", "ama-trace-chip", text)));
+
+    amaTraceState.run = run;
+    amaTraceState.tab = "prompt";
+    scrim.classList.add("open");
+    amaTraceModal.classList.add("open");
+
+    if (live && run.trigger_message_id) {
+      byId("ama-trace-body").replaceChildren(element("p", "ama-trace-empty", "正在读取完整上下文与轨迹…"));
+      try {
+        const detail = await dashboardRequest("/api/ama/run/" + encodeURIComponent(run.trigger_message_id));
+        if (amaTraceState.run?.trigger_message_id === run.trigger_message_id) {
+          amaTraceState.run = detail;
+          if (detail.chat_name && !chips.includes(detail.chat_name)) {
+            meta.prepend(element("span", "ama-trace-chip", detail.chat_name));
+          }
+          renderAmaTraceBody();
+        }
+      } catch (err) {
+        byId("ama-trace-body").replaceChildren(element("p", "ama-trace-empty", "读取执行详情失败：" + (err?.message || "未知错误")));
+      }
+    } else {
+      renderAmaTraceBody();
+    }
+  };
+
+  byId("ama-trace-tabs").addEventListener("click", event => {
+    const btn = event.target.closest("[data-trace-tab]");
+    if (!btn) return;
+    amaTraceState.tab = btn.dataset.traceTab;
+    renderAmaTraceBody();
+  });
+  byId("ama-trace-close").addEventListener("click", () => closeAllOverlays());
 
   window.closeAuxiliaryModals = function closeAuxiliaryModals(keepScrim = false) {
     prefsDrawer.classList.remove("open");
     amaTestDrawer?.classList.remove("open");
     amaGlobalDrawer?.classList.remove("open");
+    amaTraceModal?.classList.remove("open");
     cmdModal.classList.remove("open");
     chPop.classList.remove("open");
     if (!keepScrim && view !== "runtime" && view !== "settings") scrim.classList.remove("open");

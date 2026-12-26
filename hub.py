@@ -527,6 +527,42 @@ class Hub:
             pass
         return sorted(found.values(), key=lambda row: row["time"])[-limit:]
 
+    def interleaved_chat_messages(self, chat, earliest, *, exclude_ids=(), limit=60):
+        """Include own `sent` (and newer) messages interleaved in/after a queued batch so replies are never invisible."""
+        found = {}
+        try:
+            with closing(open_private_db(self.dashboard.database)) as db:
+                rows = db.execute("""
+                    SELECT message FROM receipts WHERE chat=? AND type='message.created' AND json_valid(message)
+                    AND json_extract(message, '$.time') >= ?
+                    ORDER BY json_extract(message, '$.time') ASC, received ASC, rowid ASC
+                """, (chat, earliest))
+                for (raw,) in rows:
+                    row = json.loads(raw)
+                    stamp = message_timestamp(row.get("time"))
+                    if row.get("id") not in exclude_ids and stamp is not None and stamp >= earliest and not is_system_message(row):
+                        found.setdefault(row["id"], row)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            pass
+        try:
+            cached = self.dashboard.cached("history_cache", chat) or {}
+            for row in cached.get("messages", []):
+                stamp = message_timestamp(row.get("time"))
+                if row.get("id") not in exclude_ids and stamp is not None and stamp >= earliest and not is_system_message(row):
+                    found.setdefault(row["id"], row)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            pass
+        if getattr(self.dashboard, "local", False) and hasattr(self.dashboard, "recent_messages"):
+            try:
+                recent = self.dashboard.recent_messages(chat, count=limit).get("messages") or []
+                for row in recent:
+                    stamp = message_timestamp(row.get("time"))
+                    if row.get("id") not in exclude_ids and stamp is not None and stamp >= earliest and not is_system_message(row):
+                        found.setdefault(row["id"], row)
+            except (OSError, ValueError, sqlite3.Error, KeyError):
+                pass
+        return sorted(found.values(), key=lambda row: (row.get("time") or 0, row["id"]))[:limit]
+
     def analysis_context(self, chat, message_ids, limit, *, messages=None, include_prior=True):
         dashboard = self.dashboard
         if not dashboard.allowed(chat):
@@ -548,7 +584,12 @@ class Hub:
             if not new:
                 return None
             batch = sorted((snapshots[identifier] for identifier in new), key=lambda row: row.get("time") or 0)
-            messages = [*self.prior_analysis_messages(chat, batch, limit), *batch] if include_prior else batch
+            stamps = [stamp for row in batch if (stamp := message_timestamp(row.get("time"))) is not None]
+            interleaved = self.interleaved_chat_messages(chat, min(stamps), exclude_ids={row["id"] for row in batch}) if stamps else []
+            sent_interleaved = [row for row in interleaved if row.get("direction") == "sent"]
+            prior = self.prior_analysis_messages(chat, batch, limit) if include_prior else []
+            merged = {row["id"]: row for row in [*prior, *batch, *sent_interleaved]}
+            messages = sorted(merged.values(), key=lambda row: (row.get("time") or 0, row["id"]))
         info = self.chat_info(chat)
         messages = [dict(row) for row in messages]
         me = {"sender_id": dashboard.user, "direction": "sent"}
@@ -585,25 +626,26 @@ class Hub:
     def analysis_done(self, record):
         dashboard = self.dashboard
         chat = record["chat"]
-        result = record.get("result")
+        effective = dashboard.resolve_reply_reminders([record])[0] if hasattr(dashboard, "resolve_reply_reminders") else record
+        result = effective.get("result")
         if result:
-            self.attention[chat] = self.attention_of(record)
+            self.attention[chat] = self.attention_of(effective)
         marks = dashboard.read_marks([chat])
         conversation = dashboard.chat_view(chat, dashboard.chat_metadata.get(chat, {}), marks.get(chat))
-        dashboard.events.publish("analysis", {**record, "conversation": conversation})
+        dashboard.events.publish("analysis", {**effective, "conversation": conversation})
         if not result:
             return
         dashboard.events.publish("chats", {"chats": [conversation]})
         text = result["summary"]
         if result["needs_reply"] and result["suggested_reply"]:
             text += "\n建议回复：" + result["suggested_reply"]
-        self.emit("analysis.created", f"analysis.created/{record['id']}", {
+        self.emit("analysis.created", f"analysis.created/{effective['id']}", {
             "chat": self.chat_info(chat),
             # The analysis reads like a new message from the assistant, in reply to the analysed messages.
-            "message": {"id": record["id"], "sender": ASSISTANT, "text": text, "kind": "analysis",
-                        "time": record["created_at"], "in_reply_to": record["message_ids"]},
-            "analysis": {**result, "provider": record["provider"], "model": record["model"],
-                         "duration_ms": record["duration_ms"], "source": record["source"]},
+            "message": {"id": effective["id"], "sender": ASSISTANT, "text": text, "kind": "analysis",
+                        "time": effective["created_at"], "in_reply_to": effective["message_ids"]},
+            "analysis": {**result, "provider": effective["provider"], "model": effective["model"],
+                         "duration_ms": effective["duration_ms"], "source": effective["source"]},
         })
 
     def analysis_queue_changed(self, chat):
