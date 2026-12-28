@@ -14,10 +14,12 @@ import { copy, fullTime } from "../lib/copy";
 import type { ApprovalRecord } from "../api/types";
 import { ApproveIcon, CloseIcon, ShieldIcon } from "./Icons";
 
+export type ApprovalOutcome = "approved" | "rejected" | "pendingReceipt" | "failed";
+
 export interface ApprovalModalProps {
   approval: ApprovalRecord;
   onClose: () => void;
-  onResolved?: (id: string, outcome: "approved" | "rejected") => void;
+  onResolved?: (id: string, outcome: ApprovalOutcome) => void;
 }
 
 const RISK_LABEL: Record<string, string> = {
@@ -65,19 +67,22 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
     setConfirmed(false);
   }, [approval.id, approval.risk_level, approval.transport]);
 
+  const pending = live.state === "pending_approval" || live.state === "proposed";
   const canApprove = useMemo(() => {
-    if (busy) return false;
+    if (!pending || busy) return false;
     if (guarded && !confirmed) return false;
     return true;
-  }, [busy, guarded, confirmed]);
+  }, [busy, guarded, confirmed, pending]);
 
   const approve = async () => {
     if (!canApprove) return;
     setBusy("approve");
     setError(null);
     try {
-      await api.approve(live.id);
-      onResolved?.(live.id, "approved");
+      const result = await api.approve(live.id);
+      const outcome = result.outcome !== "accepted" ? "failed"
+        : result.state === "verified" ? "approved" : "pendingReceipt";
+      onResolved?.(live.id, outcome);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : copy.approvalFailed);
@@ -87,6 +92,7 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
   };
 
   const reject = async () => {
+    if (!pending || busy) return;
     setBusy("reject");
     setError(null);
     try {
@@ -215,7 +221,7 @@ export function ApprovalModal({ approval, onClose, onResolved }: ApprovalModalPr
           <button className="wb-btn" type="button" onClick={onClose} disabled={busy !== null}>
             {copy.approvalCancel}
           </button>
-          <button className="wb-btn danger" type="button" onClick={() => void reject()} disabled={busy !== null}>
+          <button className="wb-btn danger" type="button" onClick={() => void reject()} disabled={!pending || busy !== null}>
             {busy === "reject" ? copy.approvalRejecting : copy.approvalReject}
           </button>
           <button

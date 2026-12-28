@@ -81,6 +81,12 @@ const actions = [
 function handle(method, params) {
   switch (method) {
     case "plugin.initialize":
+      if (params.config?.manual_read) {
+        actions.push({
+          name: "mark_read", description: "Manual read", transport: "http",
+          risk_level: "medium", args_schema: { type: "object" },
+        });
+      }
       return { ok: true, protocol_version: "1.0" };
     case "plugin.health":
       return { status: "ok" };

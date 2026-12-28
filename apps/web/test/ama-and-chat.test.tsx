@@ -126,12 +126,13 @@ async function startMock(state: MockState): Promise<MockGateway> {
         state.sessions = state.sessions.filter((s) => s.id !== id);
         ok({ id, removed: true });
       } else if (p === "/api/v1/agent-chat/send" && method === "POST") {
-        const b = body as { conversation_urn: string; message: string; session_id?: string; source_id?: string };
+        const b = body as { anchor_urn?: string; conversation_urn: string; message: string; session_id?: string; source_id?: string };
         let session = b.session_id ? state.sessions.find((s) => s.id === b.session_id) : undefined;
         if (!session) {
           session = {
             id: `acs_${state.sessions.length + 1}`,
             conversation_urn: b.conversation_urn,
+            ...(b.anchor_urn ? {anchor_urn:b.anchor_urn} : {}),
             source_id: b.source_id ?? "demo",
             harness: "llm-api",
             title: b.message.slice(0, 40),
@@ -501,6 +502,7 @@ describe("AMA & MR Review panel", () => {
     setCsrfToken("csrf-ama");
     try {
       render(<ApprovalsView onToast={() => undefined} refreshTick={0} externalApproval={null} onClearExternalApproval={() => undefined} />);
+      fireEvent.click(screen.getByRole("tab", {name:"快捷指令 · AMA"}));
       await waitFor(() => screen.getByTestId("ama-panel"));
       await waitFor(() => expect((screen.getByTestId("ama-enabled-toggle") as HTMLInputElement).checked).toBe(true));
 
@@ -552,8 +554,9 @@ describe("AMA & MR Review panel", () => {
       // Stop the running run.
       fireEvent.click(screen.getByTestId("ama-run-stop-run_1"));
       await waitFor(() => expect(gw.requests.some((r) => r.path === "/api/v1/ama/runs/run_1/stop" && r.method === "POST")).toBe(true));
-      await waitFor(() => expect(within(screen.getByTestId("ama-run-run_1")).getByText("stopped")).toBeTruthy());
+      await waitFor(() => expect(within(screen.getByTestId("ama-run-run_1")).getByText("已停止")).toBeTruthy());
 
+      fireEvent.click(screen.getByRole("tab", {name:"快捷指令 · AMA"}));
       // MR preview is read-only.
       fireEvent.change(screen.getByTestId("mr-query-input"), { target: { value: "https://devops.example.com/org/devops/123/code/detail/456" } });
       fireEvent.click(screen.getByTestId("mr-preview-button"));
@@ -567,6 +570,11 @@ describe("AMA & MR Review panel", () => {
       expect(approveBtn.disabled).toBe(true);
       fireEvent.click(screen.getByTestId("mr-confirm-checkbox"));
       expect(approveBtn.disabled).toBe(false);
+      fireEvent.change(screen.getByTestId("mr-query-input"), {target: {value: "https://devops.example.com/org/devops/123/code/detail/789"}});
+      expect(approveBtn.disabled).toBe(true);
+      expect(screen.queryByTestId("mr-result")).toBeNull();
+      fireEvent.change(screen.getByTestId("mr-query-input"), {target: {value: "https://devops.example.com/org/devops/123/code/detail/456"}});
+      fireEvent.click(screen.getByTestId("mr-confirm-checkbox"));
       fireEvent.click(approveBtn);
       await waitFor(() => expect(gw.requests.some((r) => r.path === "/api/v1/ama/mr/run")).toBe(true));
       const runReq = gw.requests.find((r) => r.path === "/api/v1/ama/mr/run");
@@ -575,4 +583,30 @@ describe("AMA & MR Review panel", () => {
       restore();
     }
   });
+});
+
+it("keeps the quoted parent and original root when applying a topic draft", async () => {
+  const conv = "op://demo/conversation/conv-1";
+  const message = {...makeMessage(conv,"什么时候发布？"),urn:"op://demo/message/103",native_id:"103",
+    reply_to_urn:"op://demo/message/102",thread_urn:"op://demo/thread/101",ext:{demo:{root_id:"101"}}};
+  const gw = await startMock(defaultState({messagesByUrn:{[conv]:[message]}}));
+  const restore = bindFetch(gw.url);
+  setCsrfToken("csrf-topic");
+  try {
+    renderWorkbench();
+    fireEvent.click(await screen.findByText("按话题回复"));
+    fireEvent.change(await screen.findByTestId("agent-chat-input"),{target:{value:"周五发布"}});
+    fireEvent.click(screen.getByTestId("agent-chat-send"));
+    fireEvent.click(await screen.findByTestId("agent-chat-use-draft-1"));
+    expect(gw.requests.find(r=>r.path==="/api/v1/agent-chat/send")?.body).toMatchObject({anchor_urn:message.urn,conversation_urn:conv});
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toContain("周五发布");
+    const action = () => gw.requests.find(r=>r.path==="/api/v1/actions/request");
+    expect(action()).toBeUndefined();
+    fireEvent.click(screen.getByLabelText("取消引用"));
+    expect(screen.getByText(/这份草稿属于当前引用/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("send-button"));
+    await waitFor(()=>expect(action()?.body).toMatchObject({action:"reply_message",args:{
+      conversation_urn:conv,reply_to_message_urn:message.urn,root_message_urn:"op://demo/message/101",thread_urn:message.thread_urn,
+    }}));
+  } finally {restore();}
 });

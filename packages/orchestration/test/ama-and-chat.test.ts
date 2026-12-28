@@ -34,7 +34,7 @@ import {
 } from "../src/index.js";
 import { AgentPool } from "../src/agents/agent-pool.js";
 import type { AgentTask } from "../src/agents/types.js";
-import { InMemoryGateway, makeMessage } from "./helpers.js";
+import { InMemoryGateway, makeMessage, makeMessageEvent } from "./helpers.js";
 
 const tmpDirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -847,3 +847,68 @@ function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
     tick();
   });
 }
+
+it("runs opted-in commands only for fresh owner messages and deduplicates across retries", async () => {
+  const gateway = new InMemoryGateway();
+  const agent = new EchoAgent();
+  const engine = new AmaEngine({
+    stateDir: tempDir("ama-event-"), gateway, now: () => 500,
+    agentPool: new AgentPool({ adapters: [agent] }),
+    rules: [makeRule({ post_reply: true })],
+  });
+  const emit = (isMine: boolean, timestampMs = 501) => engine.onEvents([{
+    ...makeMessageEvent({ eventId: "one", sourceId: "demo",
+      message: makeMessage({ sourceId: "demo", nativeId: "m1", text: "/ama hello", timestampMs, isMine }) }),
+    seq: 1,
+  }]);
+  await emit(true);
+  engine.updateConfig({ rules: [makeRule({ listen_self: true, post_reply: true })] });
+  await emit(false);
+  await emit(true, 490);
+  expect(agent.prompts).toHaveLength(0);
+  await Promise.all([emit(true), emit(true)]);
+  expect(agent.prompts).toHaveLength(1);
+  expect(gateway.actionRequests).toHaveLength(1);
+  expect(gateway.actionRequests[0]?.args?.conversation_urn).toBe(CONV);
+  await engine.stop();
+});
+
+it("keeps the release thread separate from dinner for drafts, sessions and AMA proposals", async () => {
+  const gateway = new InMemoryGateway();
+  const root = makeMessage({sourceId:"demo", nativeId:"101", text:"发布改到周五 18:00", timestampMs:490});
+  const other = makeMessage({sourceId:"demo", nativeId:"104", text:"周二聚餐", timestampMs:502});
+  const anchor = {
+    ...makeMessage({sourceId:"demo", nativeId:"103", text:"/ama 什么时候发布？", timestampMs:501, isMine:true}),
+    reply_to_urn:"op://demo/message/102", thread_urn:"op://demo/thread/101", ext:{demo:{root_id:"101"}},
+  };
+  gateway.messages.set(CONV,[root,anchor,other,
+    {...anchor,native_id:"105",urn:"op://demo/message/105",status:"recalled",text:"取消发布"},
+    {...anchor,native_id:"106",urn:"op://demo/message/106",conversation_urn:CONV+"2",text:"另一个群"},
+  ]);
+  const params = {source_id:"demo", conversation_urn:CONV, anchor_urn:anchor.urn, message:"帮我回复"};
+  let context: string[] = [];
+  const chat = new AgentChatManager({gateway, stateDir:tempDir("topic-chat-"),responder:async input => {
+    context = input.context.map(m => m.text);
+    return context.find(t => t.includes("改到"));
+  }});
+  const result = await chat.send(params);
+  expect(context).toEqual([root.text,anchor.text]);
+  expect(result.reply.content).toBe(root.text);
+  await expect(chat.send({...params, session_id:result.session.id, anchor_urn:other.urn})).rejects.toThrow(/different topic/);
+  const local = await new AgentChatManager({gateway,stateDir:tempDir("topic-local-")}).send(params);
+  expect(local.reply.method).toBe("deterministic");
+  expect(local.reply.content).toContain("周五 18:00");
+  expect(local.reply.content).not.toContain("聚餐");
+  expect(gateway.actionRequests).toHaveLength(0);
+
+  const agent = new EchoAgent();
+  const engine = new AmaEngine({gateway,stateDir:tempDir("topic-ama-"),now:()=>500,
+    agentPool:new AgentPool({adapters:[agent]}), rules:[makeRule({listen_self:true,post_reply:true})]});
+  await engine.onEvents([{...makeMessageEvent({eventId:"launch",sourceId:"demo",message:anchor}),seq:1}]);
+  expect(agent.prompts[0]).toContain(root.text);
+  expect(agent.prompts[0]).not.toMatch(/聚餐|取消发布|另一个群/);
+  expect(gateway.actionRequests).toMatchObject([{action:"reply_message",args:{
+    conversation_urn:CONV, reply_to_message_urn:anchor.urn, root_message_urn:root.urn, thread_urn:anchor.thread_urn,
+  }}]);
+  await engine.stop();
+});

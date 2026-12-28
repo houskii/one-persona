@@ -149,8 +149,11 @@ pub fn fixture_account(tag: &str) -> FixtureAccount {
             is_shortcut INTEGER DEFAULT 0,
             create_time INTEGER,
             tenant_id TEXT
-        );",
-        "INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
+        );
+        CREATE TABLE feed_channel (id TEXT PRIMARY KEY, new_message_count INTEGER,
+                                   is_mute INTEGER, is_remind INTEGER);",
+        "INSERT INTO feed_channel VALUES ('c-pin', 7, 0, 0);
+         INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
             VALUES ('c-pin', 2, 'Pinned Group', 1735000005, 'u-bob', 'latest preview', 1, 0, 1734000000);
          INSERT INTO chats (id, type_, name, update_time, chatter_id, description, is_shortcut, is_deleted, create_time)
             VALUES ('c-dm', 1, '', 1735000001, 'u-bob', 'hi bob', 0, 0, 1734000000);

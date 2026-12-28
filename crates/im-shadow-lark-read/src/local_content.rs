@@ -266,6 +266,9 @@ pub struct Body {
     pub annotations: Vec<Annotation>,
     /// Interactive card view for type-13 cards.
     pub card: Option<Value>,
+    pub mentions: Vec<(String, String)>,
+    pub links: Vec<(String, String)>,
+    pub forwarded: Vec<Value>,
 }
 
 impl Body {
@@ -283,6 +286,16 @@ impl Body {
 /// `raw` is the protobuf-wire bytes stored in `messages.content` (a `BLOB`).
 /// Returns clean text, attachments, card and annotations.
 pub fn decode(kind: Kind, raw: &[u8]) -> Body {
+    let mut budget = ForwardBudget { entries: 50, chars: 8192 };
+    decode_entry(kind, raw, 0, &mut budget)
+}
+
+struct ForwardBudget {
+    entries: usize,
+    chars: usize,
+}
+
+fn decode_entry(kind: Kind, raw: &[u8], depth: usize, budget: &mut ForwardBudget) -> Body {
     let label = message_label(kind);
     let obj = parse_fields(raw);
     if kind == 2 || kind == 4 {
@@ -344,7 +357,40 @@ pub fn decode(kind: Kind, raw: &[u8]) -> Body {
                 } else {
                     title.chars().take(300).collect()
                 };
-                return Body::text(format!("[合并转发] {title} ({count} 条消息)"));
+                // All descendants share a single size budget for this message.
+                let mut body = Body::text(format!("[合并转发] {title} ({count} 条消息)"));
+                if depth >= 4 { return body; }
+                for raw_item in bytes_list(&forward, 1).into_iter().take(50) {
+                    if budget.entries == 0 || budget.chars == 0 { break; }
+                    if raw_item.len() > 256 * 1024 { continue; }
+                    let item = parse_fields(raw_item);
+                    let (Some(code), Some(data), Some(time)) =
+                        (first_int(&item, 2), first_bytes(&item, 8), first_int(&item, 5))
+                    else { continue };
+                    let id = string(&item, 1);
+                    if id.is_empty() || id.len() > 24 || !id.bytes().all(|b| b.is_ascii_digit()) {
+                        continue;
+                    }
+                    budget.entries -= 1;
+                    let sender = string(&item, 20);
+                    let nested = decode_entry(code as Kind, data, depth + 1, budget);
+                    let text = if code == 11 && !nested.text.starts_with("[合并转发]") {
+                        "[合并转发]".into()
+                    } else {
+                        cap_chars(nested.text, budget.chars.min(1200))
+                    };
+                    budget.chars = budget.chars.saturating_sub(text.chars().count());
+                    let mut entry = json!({
+                        "id": id, "sender_id": sender.chars().take(24).collect::<String>(),
+                        "timestamp_ms": if time < 100000000000 { time * 1000 } else { time },
+                        "text": text,
+                    });
+                    if !nested.forwarded.is_empty() {
+                        entry["forwarded"] = Value::Array(nested.forwarded);
+                    }
+                    body.forwarded.push(entry);
+                }
+                return body;
             }
             return Body::text(label);
         }
@@ -753,6 +799,8 @@ fn rich_body(obj: &Fields<'_>, kind: Kind, label: &str) -> Body {
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut pieces: Vec<String> = Vec::new();
     let mut refs: Vec<AttachmentRef> = Vec::new();
+    let mut mentions = Vec::new();
+    let mut links = Vec::new();
     while let Some(identifier) = pending.pop() {
         if seen.contains(&identifier) {
             continue;
@@ -775,12 +823,21 @@ fn rich_body(obj: &Fields<'_>, kind: Kind, label: &str) -> Body {
             let name = string(&at, 2);
             if !name.is_empty() {
                 let token = if name.starts_with('@') { name } else { format!("@{name}") };
+                let uid = string(&at, 1);
+                if !uid.is_empty() && uid.len() <= 24 && uid.bytes().all(|b| b.is_ascii_digit()) && mentions.len() < 64 {
+                    mentions.push((uid, cap_chars(token.clone(), 128)));
+                }
                 pieces.push(token);
             }
         } else if tag == 6 {
             let link = child(&properties, 7);
             let label_text = string(&link, 2);
-            pieces.push(if !label_text.is_empty() { label_text } else { string(&link, 1) });
+            let url = string(&link, 1);
+            if !label_text.is_empty() && label_text.len() <= 256 && url.len() <= 2048 && links.len() < 32
+                && (url.starts_with("https://") || url.starts_with("http://")) {
+                links.push((label_text.clone(), url.clone()));
+            }
+            pieces.push(if !label_text.is_empty() { label_text } else { url });
         } else if tag == 10 {
             let key = string(&child(&properties, 10), 1);
             if emoji::is_emoji_key(&key) {
@@ -824,7 +881,7 @@ fn rich_body(obj: &Fields<'_>, kind: Kind, label: &str) -> Body {
     if text.is_empty() {
         text = if !refs.is_empty() { "图片".to_string() } else { label.to_string() };
     }
-    Body { text, pictures: refs, ..Default::default() }
+    Body { text, pictures: refs, mentions, links, ..Default::default() }
 }
 
 /// Bounded display annotations from field 2001 (never authored text).
@@ -1040,6 +1097,9 @@ mod tests {
         };
         obj.extend_from_slice(&baike);
         let body = decode(4, &obj);
+        assert_eq!(body.mentions[0].0, "123");
+        assert_eq!(body.mentions[0].1, "@张三");
+        assert_eq!(body.links.len(), 1);
         assert!(body.text.starts_with("你好 @张三"), "text: {}", body.text);
         assert!(body.text.contains("文档"), "text: {}", body.text);
         assert!(!body.text.contains("enterprise_"), "annotation leaked: {}", body.text);
@@ -1290,4 +1350,38 @@ mod tests {
             other => panic!("expected borrowed bytes field, got {other:?}"),
         }
     }
+}
+
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    #[test]
+    fn forward_preserves_parent_on_missing_nested_payload() {
+        let mut item = vec![10, 1, b'7', 16, 11, 40, 1, 66, 0];
+        let mut data = vec![194, 37, (item.len() + 2) as u8, 10, item.len() as u8];
+        data.append(&mut item);
+        let body = decode(11, &data);
+        assert_eq!(body.forwarded.len(), 1);
+        assert_eq!(body.forwarded[0]["text"], "[合并转发]");
+        assert_eq!(body.forwarded[0]["timestamp_ms"], 1000);
+    }
+}
+
+#[test]
+fn nested_forwards_have_a_depth_limit() {
+    let mut data: Vec<u8> = vec![];
+    for _ in 0..6 {
+        let mut item = vec![10, 1, b'7', 16, 11, 40, 1, 66, data.len() as u8];
+        item.extend(data);
+        data = vec![194, 37, (item.len() + 2) as u8, 10, item.len() as u8];
+        data.extend(item);
+    }
+    let body = decode(11, &data);
+    let mut entry = &body.forwarded[0];
+    for _ in 1..4 {
+        entry = &entry["forwarded"][0];
+        assert_eq!(entry["id"], "7");
+    }
+    assert!(entry.get("forwarded").is_none());
 }

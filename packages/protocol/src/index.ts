@@ -12,3 +12,4 @@ export * from "./context-read.js";
 export * from "./write-permission.js";
 export * from "./plugin-wire.js";
 export * from "./interaction-gateway.js";
+export * from "./reply-topic.js";

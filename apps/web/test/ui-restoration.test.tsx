@@ -26,6 +26,7 @@ import type { AddressInfo } from "node:net";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { AutoReplyPanel } from "../src/components/AutoReplyPanel";
 import { AppShell } from "../src/components/AppShell";
 import { Workbench } from "../src/components/Workbench";
 import { GraphView } from "../src/components/GraphView";
@@ -39,6 +40,9 @@ interface MockData {
   memories?: Array<Record<string, unknown>>;
   graph?: { nodes: unknown[]; edges: unknown[]; updatedAtMs?: number };
   sources?: Array<Record<string, unknown>>;
+  saved?: unknown;
+  action?: {action:string;args:Record<string,unknown>};
+  analyses?: unknown[];
 }
 
 async function startMock(data: MockData): Promise<{ url: string; close: () => Promise<void>; requests: string[] }> {
@@ -59,9 +63,20 @@ async function startMock(data: MockData): Promise<{ url: string; close: () => Pr
         const urn = decodeURIComponent(p.slice("/api/v1/conversations/".length, -"/messages".length));
         ok({ items: data.messagesByUrn[urn] ?? [], has_more: false });
       } else if (p === "/api/v1/memories") ok({ items: data.memories ?? [], has_more: false });
+      else if (p === "/api/v1/analyses") ok({items:data.analyses ?? []});
       else if (p === "/api/v1/graph") ok(data.graph ?? { nodes: [], edges: [], updatedAtMs: 0 });
       else if (p === "/api/v1/sources") ok({ items: data.sources ?? [{ source_id: "wechat" }, { source_id: "demo" }] });
+      else if (p === "/api/v1/actions") ok({items:[{source_id:"lark",actions:[{name:"mark_read"}]}]});
+      else if (p === "/api/v1/actions/request") {
+        data.action = JSON.parse(body);
+        ok({outcome:"approval_required",approval_id:"manual-1"});
+      }
+      else if (p === "/api/v1/approvals/manual-1") ok({...data.action,id:"manual-1",state:"pending"});
       else if (p === "/api/v1/approvals") ok({ items: [] });
+      else if (p === "/api/v1/auto-reply/config") {
+        if (req.method === "PATCH") data.saved = JSON.parse(body);
+        ok(data.saved ?? { revision: 0, items: [], limit: 10, enabled: false });
+      }
       else if (p === "/api/v1/health") ok({ status: "ok", sources: 2, plugins: 0 });
       else ok({});
     });
@@ -245,7 +260,7 @@ describe("Defect 2 — Left roster island", () => {
     }
   });
 
-  it("roster `运行态 ›` switches to the Control/Preferences view", async () => {
+  it("roster `运行态 ›` opens system health over the active conversation", async () => {
     const gw = await startMock({
       conversations: [conv({ urn: CONV_A, title: "会话" })],
       messagesByUrn: { [CONV_A]: [] },
@@ -257,8 +272,8 @@ describe("Defect 2 — Left roster island", () => {
       await act(async () => {
         fireEvent.click(screen.getByTestId("roster-runtime"));
       });
-      await waitFor(() => expect(screen.getByTestId("control-center")).toBeTruthy());
-      expect(screen.getByTestId("tab-control").getAttribute("aria-current")).toBe("page");
+      await waitFor(() => expect(screen.getByTestId("health-popover")).toBeTruthy());
+      expect(screen.getByTestId("roster-island")).toBeTruthy();
     } finally {
       restore();
       await gw.close();
@@ -541,4 +556,160 @@ describe("Defect 5 — Legacy Intelligence Center + TopicGraph P0 regressions", 
       expect(p.y).toBeGreaterThan(0);
     }
   });
+});
+
+describe("Conversation isolation and responsive navigation", () => {
+  it("ignores a late history response, unrelated memories and unsolicited read requests", async () => {
+    const b = "op://demo/conversation/conv-b";
+    const gw = await startMock({
+      conversations: [conv({}), conv({urn:b,title:"第二个会话"})],
+      messagesByUrn: { [CONV_A]: [msg(CONV_A,{text:"旧会话的消息"})], [b]: [msg(b,{text:"新会话的消息"})] },
+      memories: [{urn:"op://demo/memory/1", parent_urn:CONV_A, text:"第二个会话", title:"其他会话摘要", tags:["无关标签"], timestamp_ms:1}],
+    });
+    const restore = bindFetch(gw.url);
+    const realFetch = globalThis.fetch;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let pending: Promise<Response> | undefined;
+    globalThis.fetch = (input, init) => {
+      const res = realFetch(input, init);
+      if (!String(input).includes(encodeURIComponent(CONV_A) + "/messages")) return res;
+      pending = res.then(async value => { await hold; return value; });
+      return pending;
+    };
+    try {
+      render(<AppShell session={null} onSignedOut={() => undefined} createStreamClient={() => null} />);
+      await waitFor(() => expect(pending).toBeDefined());
+      fireEvent.click(screen.getByTestId("conversation-" + b));
+      await screen.findByText("新会话的消息");
+      await act(async () => { release(); await pending; });
+      expect(screen.queryByText("旧会话的消息")).toBeNull();
+      expect(screen.getByTestId("context-island").textContent).not.toContain("其他会话摘要");
+      expect(screen.getByTestId("context-island").textContent).not.toContain("无关标签");
+      expect(screen.getByTestId("workbench").classList.contains("show-thread")).toBe(true);
+      fireEvent.click(screen.getByLabelText("返回会话列表"));
+      expect(screen.getByTestId("workbench").classList.contains("show-thread")).toBe(false);
+      fireEvent.click(screen.getByTestId("ctx-backfill-btn"));
+      await waitFor(() => expect((screen.getByTestId("backfill-conversation") as HTMLSelectElement).value).toBe(b));
+      expect(gw.requests.some(r => r.startsWith("POST"))).toBe(false);
+    } finally {
+      release();
+      restore();
+      await gw.close();
+    }
+  });
+
+  it("combines unread with group or watch filters without sending an invalid conversation kind", async () => {
+    const b = "op://demo/conversation/b";
+    const gw = await startMock({
+      conversations: [conv({unread_count:1}), conv({urn:b,kind:"dm",pinned:true})], messagesByUrn: {},
+    });
+    const restore = bindFetch(gw.url);
+    try {
+      render(<AppShell session={null} onSignedOut={() => undefined} createStreamClient={() => null} />);
+      await screen.findByTestId("conversation-" + b);
+      fireEvent.click(screen.getByTestId("kind-filter-unread"));
+      expect(screen.queryByTestId("conversation-" + b)).toBeNull();
+      expect(screen.getByTestId("conversation-" + CONV_A)).toBeTruthy();
+      fireEvent.click(screen.getByTestId("scope-watch"));
+      expect(screen.queryByTestId("conversation-" + CONV_A)).toBeNull();
+      fireEvent.click(screen.getByTestId("kind-filter-unread"));
+      expect(screen.getByTestId("conversation-" + b)).toBeTruthy();
+      expect(gw.requests.some(r => r.includes("kind=unread"))).toBe(false);
+    } finally {
+      restore();
+      await gw.close();
+    }
+  });
+});
+
+it("saves only an explicitly scoped auto-reply rule with both switches initially off", async () => {
+  const urn = "op://lark/conversation/100";
+  const data: MockData = {
+    conversations: [conv({ source_id: "lark", urn, kind: "dm", title: "测试私聊" }), conv({ source_id: "wechat", kind: "dm" })],
+    messagesByUrn: {},
+  };
+  const gateway = await startMock(data);
+  const restore = bindFetch(gateway.url);
+  setCsrfToken("demo");
+  try {
+    render(<AutoReplyPanel onToast={() => {}} />);
+    fireEvent.click(await screen.findByText("+ 新建私聊规则"));
+    await screen.findByRole("option", {name: /测试私聊/});
+    expect(screen.queryByRole("option", {name: /项目讨论群/})).toBeNull();
+    expect((screen.getByText("保存策略") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("指定会话"), {target:{value:urn}});
+    fireEvent.change(screen.getByLabelText("触发关键词"), {target:{value:"你好"}});
+    fireEvent.change(screen.getByLabelText("回复内容"), {target:{value:"稍后回复"}});
+    fireEvent.click(screen.getByText("保存策略"));
+    await waitFor(() => expect(data.saved).toMatchObject({
+      enabled: false, revision: 0, limit: 10, items: [{ conversation: urn, enabled: false, keyword: "你好", text: "稍后回复" }],
+    }));
+    expect(gateway.requests.filter(r => !r.startsWith("GET"))).toEqual(["PATCH /api/v1/auto-reply/config"]);
+  } finally {
+    restore();
+    await gateway.close();
+  }
+});
+
+it("indexes backfill by message day and keeps other channels out of the date suggestions", async () => {
+  const gw = await startMock({
+    conversations: [conv({})], messagesByUrn: {},
+    analyses: [
+      {id: "a", day: "2024-05-20", source_id: "demo", conversation_urn: CONV_A, topics: [], summary: "历史纪要", created_at_ms: Date.now()},
+      {id: "b", day: "2024-05-21", source_id: "wechat", conversation_urn: CONV_W, topics: [], summary: "其他通道", created_at_ms: Date.now()},
+    ],
+  });
+  const restore = bindFetch(gw.url);
+  try {
+    render(<GraphView channel="demo" initialSubView="memories" refreshTick={0} onToast={() => {}} />);
+    const day = await screen.findByRole("button", {name: "05/20"});
+    expect(screen.queryByText("历史纪要")).toBeNull();
+    expect(screen.queryByRole("button", {name: "05/21"})).toBeNull();
+    fireEvent.click(day);
+    expect(await screen.findByText("历史纪要")).toBeTruthy();
+    expect(screen.queryByText("其他通道")).toBeNull();
+  } finally {
+    restore();
+    await gw.close();
+  }
+});
+
+it("opens and scrolls locally, persists account settings, and only proposes mark_read on click", async () => {
+  const urn = "op://lark/conversation/100";
+  const data: MockData = {
+    conversations:[conv({source_id:"lark",urn,unread_count:2,ext:{ lark:{last_position:15,account_scope:"sample"} }})],
+    messagesByUrn:{[urn]:[msg(urn,{source_id:"lark",text:"[合并转发] 发布 (2 条消息)",ext:{ lark:{forwarded:[
+      {text:"周五发布",sender:"同事"},{text:"[合并转发] 细节",forwarded:[{text:"18:00"}]},
+    ]} }})]},
+  };
+  const gw = await startMock(data);
+  const restore = bindFetch(gw.url);
+  setCsrfToken("test");
+  const approvals: unknown[] = [];
+  const view = () => render(<Workbench channel="all" sources={["lark"]} selectedUrn={urn}
+    onSelectConversation={()=>undefined} onApprovalRequired={a=>approvals.push(a)}
+    onToast={()=>undefined} refreshTick={0} rightCollapsed={false} onToggleRight={()=>undefined}/>);
+  try {
+    const first = view();
+    fireEvent.scroll(await screen.findByTestId("message"));
+    expect(screen.getByText("2 条记录")).toBeTruthy();
+    fireEvent.click(screen.getByText("本地静音"));
+    fireEvent.click(screen.getByText("Pin"));
+    first.unmount();
+    view();
+    await screen.findByText("取消静音");
+    expect(screen.getByText("取消 Pin")).toBeTruthy();
+    expect(gw.requests.every(r=>r.startsWith("GET"))).toBe(true);
+    fireEvent.click(await screen.findByTestId("manual-read"));
+    await waitFor(()=>expect(approvals).toHaveLength(1));
+    expect(data.action).toMatchObject({action:"mark_read",args:{conversation_urn:urn,manual:true,position:15}});
+    expect(gw.requests.filter(r=>!r.startsWith("GET"))).toEqual(["POST /api/v1/actions/request"]);
+  } finally {
+    cleanup();
+    localStorage.removeItem("onepersona.roster.mute");
+    localStorage.removeItem("onepersona.roster.watch");
+    restore();
+    await gw.close();
+  }
 });

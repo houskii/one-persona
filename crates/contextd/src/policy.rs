@@ -160,6 +160,8 @@ struct Registry {
 /// The gateway state: store + plugin host + policy.
 pub struct ContextdState {
     pub store: Arc<Store>,
+    /// Only keep opaque message ids and measured local event commit times.
+    pub(crate) write_times: Arc<std::sync::Mutex<std::collections::VecDeque<(String, u64)>>>,
     pub state_dir: PathBuf,
     pub host: Arc<RwLock<PluginHost>>,
     registry: Arc<RwLock<Registry>>,
@@ -176,6 +178,7 @@ impl ContextdState {
     pub fn new(store: Arc<Store>, state_dir: PathBuf, host: PluginHost) -> Arc<Self> {
         Arc::new(Self {
             store,
+            write_times: Default::default(),
             state_dir,
             host: Arc::new(RwLock::new(host)),
             registry: Arc::new(RwLock::new(Registry {
@@ -379,6 +382,7 @@ impl ContextdState {
         let data_dir = self.state_dir.join("plugins").join(&manifest.id);
         let manifest_id = manifest.id.clone();
         let store = self.store.clone();
+        let times = self.write_times.clone();
         let sink: crate::plugin_host::EventSink = Arc::new(move |params: Value| {
             // P0-5: strict `event.emit` validation. Only the gateway-assigned
             // defaults (`seq` and `driver_id`) may be filled in; everything
@@ -401,7 +405,18 @@ impl ContextdState {
             if event.validate().is_err() {
                 return;
             }
-            let _ = store.append_event(&event);
+            let start = std::time::Instant::now();
+            if let Ok((_, true)) = store.append_event(&event) {
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                if event.event_type == protocol_wire::ContextEventType::MessageCreated {
+                    if let Some(urn) = event.payload.get("urn").and_then(Value::as_str) {
+                        if let Ok(mut recent) = times.lock() {
+                            if recent.len() >= 2048 { recent.pop_front(); }
+                            recent.push_back((urn.to_string(), elapsed_us));
+                        }
+                    }
+                }
+            }
         });
         let instance =
             PluginHost::start_plugin(manifest.clone(), config, &data_dir, sink)
@@ -499,7 +514,8 @@ impl ContextdState {
                 let allowed = target_urn
                     .as_deref()
                     .is_some_and(|urn| is_whitelisted(&policy.whitelist_targets, urn));
-                if !allowed {
+                if !allowed || req.action == "mark_read" {
+                    // Explicit read acknowledgements always require confirmation.
                     // Fall back to confirm when the target is not whitelisted.
                     self.request_confirm(&req, &write_driver_id, effective_transport, &action_spec)
                         .await

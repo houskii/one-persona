@@ -17,7 +17,8 @@
  * duplicate proposals.
  */
 import { createHash } from "node:crypto";
-import type { ContextEvent, Message } from "@one-persona/protocol";
+import { topicPrompt } from "../agents/reply-context.js";
+import { replyTarget, type ContextEvent, type Message } from "@one-persona/protocol";
 
 import { OrchestrationEventBus } from "../util/bus.js";
 import { readJsonFile, statePath, writeJsonAtomic } from "../util/state-file.js";
@@ -115,7 +116,38 @@ export function deterministicIdempotencyKey(ruleId: string, eventId: string): st
 
 const STATE_FILE = "auto-reply.json";
 
+export interface DashboardRule {
+  id: string;
+  conversation: string;
+  keyword: string;
+  mentionOnly?: boolean;
+  mode: "template" | "agent";
+  text: string;
+  enabled: boolean;
+}
+
+function dashboardRule(input: unknown): DashboardRule {
+  const r = input as DashboardRule;
+  if (!r || typeof r.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(r.id)
+    || typeof r.conversation !== "string" || !/^op:\/\/[a-zA-Z0-9_-]+\/conversation\/[a-zA-Z0-9_-]{1,128}$/.test(r.conversation)
+    || typeof r.keyword !== "string" || (r.mentionOnly !== true && !r.keyword.trim()) || r.keyword.length > 120
+    || typeof r.text !== "string" || !r.text.trim() || r.text.length > 4000
+    || (r.mentionOnly !== undefined && typeof r.mentionOnly !== "boolean")
+    || !["template", "agent"].includes(r.mode) || typeof r.enabled !== "boolean") {
+    throw new Error("invalid scoped auto-reply rule");
+  }
+  return { ...(r.mentionOnly ? { mentionOnly: true } : {}), id: r.id, conversation: r.conversation, keyword: r.keyword.trim(), mode: r.mode, text: r.text.trim(), enabled: r.enabled };
+}
+
 export class AutoReplyEngine {
+  private readonly dashboardPath: string;
+  private dashboard: DashboardRule[] = [];
+  private revision = 0;
+  private enabled = false;
+  private limit = 10;
+  private effectiveAt = 0;
+  private readonly drafting = new Set<string>();
+  private readonly dashboardRules = new Map<string, AutoReplyRule>();
   private readonly gateway: ContextGatewayClient;
   private readonly bus: OrchestrationEventBus;
   private readonly agentPool: AgentPool | undefined;
@@ -136,6 +168,51 @@ export class AutoReplyEngine {
     this.now = options.now ?? (() => Date.now());
     for (const rule of options.rules ?? []) this.rules.set(rule.id, normalizeRule(rule));
     this.loadState();
+    this.dashboardPath = statePath(options.stateDir, "auto-reply-dashboard.json");
+    const saved = readJsonFile<{ items: unknown[]; revision: number; enabled: boolean; limit: number; effectiveAt: number }>(this.dashboardPath);
+    if (Array.isArray(saved?.items) && Number.isSafeInteger(saved.revision)
+      && typeof saved.enabled === "boolean" && Number.isInteger(saved.limit) && saved.limit >= 1 && saved.limit <= 3600
+      && Number.isSafeInteger(saved.effectiveAt)) {
+      try { this.installDashboard(saved.items.map(dashboardRule), saved); }
+      catch { /* A malformed settings file never activates a partial rule set. */ }
+    }
+  }
+
+  private installDashboard(items: DashboardRule[], config: { revision: number; enabled: boolean; limit: number; effectiveAt: number }): void {
+    this.dashboard = items;
+    this.revision = config.revision;
+    this.enabled = config.enabled;
+    this.limit = config.limit;
+    this.effectiveAt = config.effectiveAt;
+    this.dashboardRules.clear();
+    for (const r of items) {
+      const id = "dashboard-" + r.id;
+      this.dashboardRules.set(id, {
+        id, enabled: r.enabled, keywords: [r.keyword], sourceIds: [new URL(r.conversation).hostname], conversationUrns: [r.conversation],
+        ignoreMine: true, action: "reply_message",
+        reply: r.mode === "template" ? {mode: "template", template: r.text} : {mode: "agent", agentId: "llm-api", prompt: r.text + "\n{{text}}"},
+      });
+    }
+  }
+
+  dashboardConfig() {
+    return { items: this.dashboard.map(r => ({ ...r })), revision: this.revision, enabled: this.enabled, limit: this.limit };
+  }
+
+  saveDashboard(input: Record<string, unknown>) {
+    if (typeof input.enabled !== "boolean" || typeof input.limit !== "number" || !Number.isInteger(input.limit)
+      || input.limit < 1 || input.limit > 3600 || !Array.isArray(input.items) || input.items.length > 100 || input.revision !== this.revision) {
+      throw new Error("invalid or stale configuration");
+    }
+    const items = input.items.map(dashboardRule);
+    if (new Set(items.map(r => r.id)).size !== items.length ||
+      new Set(items.map(r => r.conversation + "/" + r.keyword.toLowerCase())).size !== items.length) {
+      throw new Error("duplicate auto-reply rule");
+    }
+    const next = { items, revision: this.revision + 1, enabled: input.enabled, limit: input.limit, effectiveAt: this.now() };
+    writeJsonAtomic(this.dashboardPath, next);
+    this.installDashboard(items, next);
+    return this.dashboardConfig();
   }
 
   addRule(rule: AutoReplyRule): void {
@@ -177,15 +254,39 @@ export class AutoReplyEngine {
     const message = extractMessageFromEvent(event);
     if (!message) return [];
     const summaries: AutoReplySummary[] = [];
-    for (const rule of this.rules.values()) {
+    const managedRules = new Set(this.dashboardRules.values());
+    for (const rule of [...this.rules.values(), ...managedRules]) {
       if (rule.enabled === false) continue;
       if (rule.ignoreMine !== false && message.is_mine) continue;
       if (rule.sourceIds && rule.sourceIds.length > 0 && !rule.sourceIds.includes(message.source_id)) continue;
       if (rule.conversationUrns && rule.conversationUrns.length > 0 && !rule.conversationUrns.includes(message.conversation_urn)) continue;
-      const match = matchRule(rule, message);
+      const setting = managedRules.has(rule) ? this.dashboard.find(r => "dashboard-" + r.id === rule.id) : undefined;
+      if (setting?.mentionOnly && message.ext?.[message.source_id]?.mentioned_me !== true) continue;
+      const match = setting?.mentionOnly && !setting.keyword ? { mode: "keyword" as const, prompt: message.text } : matchRule(rule, message);
       if (!match) continue;
-      const summary = await this.proposeReply(rule, event, message, match);
-      if (summary) summaries.push(summary);
+      const managed = managedRules.has(rule);
+      if (managed) {
+        if (!this.enabled || this.dashboardRules.get(rule.id) !== rule || message.timestamp_ms < this.effectiveAt
+          || message.source_id !== event.source_id || !message.sender.id || message.sender.id === "unknown"
+          || message.sender.is_bot || message.content_type === "system" || message.status !== "normal") continue;
+        // Reserve capacity before awaiting a draft, including concurrent events.
+        let used = this.drafting.size;
+        const cutoff = this.now() - 3_600_000;
+        for (const record of this.processed.values()) {
+          if (!record.ruleId.startsWith("dashboard-")) continue;
+          if (record.eventId === event.event_id) return summaries;
+          if (record.createdAtMs > cutoff) used++;
+        }
+        if (used >= this.limit || this.drafting.has(event.event_id)) break;
+        this.drafting.add(event.event_id);
+      }
+      try {
+        const summary = await this.proposeReply(rule, event, message, match, managed);
+        if (summary) summaries.push(summary);
+      } finally {
+        if (managed) this.drafting.delete(event.event_id);
+      }
+      if (managed) break;
     }
     return summaries;
   }
@@ -195,6 +296,7 @@ export class AutoReplyEngine {
     event: ContextEvent,
     message: Message,
     match: { mode: AutoReplyMode; command?: string; prompt?: string },
+    managed: boolean,
   ): Promise<AutoReplySummary | null> {
     const idempotencyKey = deterministicIdempotencyKey(rule.id, event.event_id);
     const existing = this.processed.get(idempotencyKey);
@@ -280,11 +382,14 @@ export class AutoReplyEngine {
       return summary;
     }
     const action = rule.action ?? "reply_message";
+    // Do not submit a draft after the user disabled or changed its rule.
+    if (managed && this.dashboardRules.get(rule.id) !== rule) return null;
     const args: Record<string, unknown> = {
       conversation_urn: message.conversation_urn,
       conversation_id: nativeConversationId(message.conversation_urn),
       text: replyText,
       reply_to_urn: message.urn,
+      ...(action === "reply_message" ? replyTarget(message) : {}),
       source_id: message.source_id,
       rule_id: rule.id,
     };
@@ -405,7 +510,7 @@ export class AutoReplyEngine {
     }
     // Agent draft: prefer the rule's agentId, then the pool default.
     const promptTemplate = reply.prompt;
-    const prompt = renderTemplate(promptTemplate, {
+    const prompt = await topicPrompt(this.gateway, message) + renderTemplate(promptTemplate, {
       text: message.text,
       sender: actorLabel(message.sender),
       senderId: message.sender.id,
@@ -419,11 +524,15 @@ export class AutoReplyEngine {
       throw new Error("agentPool is not configured for agent-mode auto-reply");
     }
     const preferred = reply.agentId ?? this.defaultAgentId;
-    const result = await this.agentPool.runPreferred(preferred, {
+    // A dashboard rule must never fall back to a host CLI for incoming chat text.
+    const run = rule.reply.mode === "agent" && rule.reply.agentId
+      ? this.agentPool.run.bind(this.agentPool) : this.agentPool.runPreferred.bind(this.agentPool);
+    const result = await run(preferred, {
       prompt,
       system: "You draft a concise reply to an incoming chat message. Output only the reply text.",
       metadata: { scenario: "auto-reply", ruleId: rule.id, eventId: message.urn },
     }, { timeoutMs: rule.agentTimeoutMs ?? 30_000 });
+    if (result.status !== "completed") throw new Error("agent draft not completed");
     const text = result.output.trim();
     if (text === "") throw new Error("agent returned an empty reply");
     return text;

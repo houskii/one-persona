@@ -29,6 +29,8 @@
  */
 import { createHash } from "node:crypto";
 
+import { topicPrompt } from "./reply-context.js";
+import { MessageSchema, replyTarget, type Message, type ContextEvent } from "@one-persona/protocol";
 import type { AgentAdapter, AgentTask } from "./types.js";
 import type { AgentPool } from "./agent-pool.js";
 import type { ContextGatewayClient } from "../gateway.js";
@@ -39,6 +41,8 @@ import { MrReviewAdapter, type MrReviewAdapterOptions, type MrReviewResult } fro
 export type AmaRuleMode = "reply" | "mr_status" | "mr_approve";
 
 export interface AmaRule {
+  context_messages?: number;
+  max_per_hour?: number;
   id: string;
   name: string;
   enabled: boolean;
@@ -55,6 +59,8 @@ export interface AmaRule {
   mode: AmaRuleMode;
   /** When true (default), an outbound chat reply is proposed via L4 `requestAction`. */
   post_reply?: boolean;
+  /** Explicit opt-in. Existing API-only rules never start listening on upgrade. */
+  listen_self?: boolean;
 }
 
 export interface AmaConfig {
@@ -67,6 +73,7 @@ export interface AmaConfig {
 export type AmaRunStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 
 export interface AmaRunRecord {
+  steps?: Array<{ at: number; label: string }>;
   run_id: string;
   conversation_urn: string;
   source_id: string;
@@ -202,6 +209,9 @@ const RULE_KEYS = new Set([
   "max_chars",
   "mode",
   "post_reply",
+  "listen_self",
+  "context_messages",
+  "max_per_hour",
 ]);
 
 /** Validate a single rule strictly. Throws `AmaValidationError` on any invalid field. */
@@ -241,6 +251,14 @@ export function validateAmaRule(input: unknown): AmaRule {
     }
     if (input.system_prompt !== "") rule.system_prompt = input.system_prompt;
   }
+  for (const key of ["context_messages", "max_per_hour"] as const) {
+    const n = input[key];
+    if (n === undefined) continue;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > (key === "max_per_hour" ? 100 : 60)) {
+      throw new AmaValidationError("invalid_ama_" + key);
+    }
+    rule[key] = n;
+  }
   if (input.max_chars !== undefined) {
     if (typeof input.max_chars !== "number" || !Number.isInteger(input.max_chars) || input.max_chars < 1 || input.max_chars > MAX_REPLY_CHARS_HARD) {
       throw new AmaValidationError("invalid_ama_max_chars");
@@ -257,6 +275,10 @@ export function validateAmaRule(input: unknown): AmaRule {
       if (!urns.includes(item)) urns.push(item);
     }
     if (urns.length > 0) rule.conversation_urns = urns;
+  }
+  if (input.listen_self !== undefined) {
+    if (typeof input.listen_self !== "boolean") throw new AmaValidationError("invalid_ama_listen_self");
+    rule.listen_self = input.listen_self;
   }
   if (input.post_reply !== undefined) {
     if (typeof input.post_reply !== "boolean") throw new AmaValidationError("invalid_ama_post_reply");
@@ -342,6 +364,7 @@ export class AmaEngine {
   private harnessCache: { expiresAtMs: number; items: AmaHarnessInfo[] } | null = null;
   private harnessProbe: Promise<AmaHarnessInfo[]> | null = null;
   private stopped = false;
+  private listenSince: number;
 
   constructor(options: AmaOptions) {
     this.gateway = options.gateway;
@@ -354,6 +377,7 @@ export class AmaEngine {
     this.configPath = statePath(options.stateDir, AMA_STATE_FILE);
     this.mr = options.mrAdapter ?? new MrReviewAdapter(options.mrReview ?? {});
     this.config = this.loadConfig(options.rules);
+    this.listenSince = this.now();
   }
 
   // -------------------------------------------------------------------------
@@ -479,6 +503,7 @@ export class AmaEngine {
   updateConfig(patch: Record<string, unknown>): AmaConfig {
     const next = applyAmaConfigPatch(this.config, patch);
     this.persistConfig(next);
+    this.listenSince = this.now();
     this.bus?.emit("ama.config.updated", "agent", {
       enabled: next.enabled,
       reply_limit: next.reply_limit,
@@ -520,7 +545,35 @@ export class AmaEngine {
    * Execute a rule trigger. Serializes turns per session key; returns the
    * completed `AmaRunRecord`. The run history is bounded and persisted.
    */
-  async executeTrigger(params: AmaExecuteParams): Promise<AmaRunRecord> {
+  executeTrigger(params: AmaExecuteParams): Promise<AmaRunRecord> {
+    return this.execute(params);
+  }
+
+  async onEvents(events: ContextEvent[]): Promise<void> {
+    if (!this.config.enabled || !this.config.rules.some(r => r.enabled && r.listen_self)) return;
+    for (const event of events) {
+      if (this.stopped || event.type !== "message.created") continue;
+      const parsed = MessageSchema.safeParse(event.payload.message ?? event.payload);
+      if (!parsed.success) continue;
+      const m = parsed.data;
+      if (!m.is_mine || m.sender.is_bot || m.status !== "normal" || m.content_type !== "text"
+        || m.source_id !== event.source_id || !m.conversation_urn.startsWith("op://" + m.source_id + "/conversation/")
+        || !m.urn.startsWith("op://" + m.source_id + "/message/") || m.timestamp_ms < this.listenSince) continue;
+      const match = this.matchRule(m.text, m.conversation_urn);
+      if (!match?.rule.listen_self || !match.query) continue;
+      const runId = "ama_msg_" + createHash("sha256").update(m.urn).digest("hex").slice(0, 32);
+      if (this.runs.has(runId)) continue;
+      const cutoff = this.now() - 3_600_000;
+      const used = [...this.runs.values()].filter(r => r.rule_id === match.rule.id && r.started_at_ms >= cutoff).length;
+      if (used >= (match.rule.max_per_hour ?? 30)) continue;
+      await this.execute({
+        message: m.text, query: match.query, rule_id: match.rule.id, conversation_urn: m.conversation_urn,
+        source_id: m.source_id, preview: true, confirm: false,
+      }, runId, m);
+    }
+  }
+
+  private async execute(params: AmaExecuteParams, eventRunId?: string, anchor?: Message): Promise<AmaRunRecord> {
     if (this.stopped) {
       const rec = this.recordStartRejected(params, "stopped", "engine_stopped");
       return rec;
@@ -536,7 +589,7 @@ export class AmaEngine {
       return rec;
     }
 
-    const runId = this.nextRunId();
+    const runId = eventRunId ?? this.nextRunId();
     const nowMs = this.now();
     const record: AmaRunRecord = {
       run_id: runId,
@@ -549,6 +602,7 @@ export class AmaEngine {
       query,
       session_key: amaSessionKey(params.conversation_urn, rule),
       status: "running",
+      steps: [{ at: nowMs, label: "已匹配唤醒词 " + rule.trigger_prefix }],
       reply: "",
       started_at_ms: nowMs,
     };
@@ -575,7 +629,7 @@ export class AmaEngine {
     const previous = this.chains.get(sessionKey) ?? Promise.resolve();
     const promise = previous
       .catch(() => undefined)
-      .then(() => this.runTurn(record, rule, params, controller.signal));
+      .then(() => this.runTurn(record, rule, params, controller.signal, anchor));
     const activeRun: ActiveRun = { controller, record, promise };
     this.active.set(runId, activeRun);
     // Keep the per-session chain map bounded: remove the entry as soon as this
@@ -667,6 +721,7 @@ export class AmaEngine {
     rule: AmaRule,
     params: AmaExecuteParams,
     signal: AbortSignal,
+    anchor?: Message,
   ): Promise<AmaRunRecord> {
     const emitFinal = (kind: "completed" | "failed" | "stopped", extra: Record<string, unknown> = {}): void => {
       const type = kind === "completed" ? "ama.run.completed" : kind === "failed" ? "ama.run.failed" : "ama.run.stopped";
@@ -689,6 +744,7 @@ export class AmaEngine {
       let reply = "";
       let mr: MrReviewResult | undefined;
       if (rule.mode === "mr_status" || rule.mode === "mr_approve") {
+        record.steps?.push({ at: this.now(), label: params.preview ? "预览 MR" : "检查 MR 状态" });
         const result = await this.mr.run({
           kind: rule.mode,
           query: params.query,
@@ -714,7 +770,13 @@ export class AmaEngine {
         }
         reply = result.message;
       } else {
-        reply = await this.answer(record, rule, params, signal);
+        if (anchor) record.steps?.push({ at: this.now(), label: "读取当前话题" });
+        const context = anchor ? await topicPrompt(this.gateway, anchor, rule.context_messages) : "";
+        if (signal.aborted || (anchor && JSON.stringify(this.resolveRule(params)) !== JSON.stringify(rule))) {
+          return this.finishStopped(record, emitFinal);
+        }
+        record.steps?.push({at: this.now(), label: "调用 " + rule.harness});
+        reply = await this.answer(record, rule, params, signal, context);
         if (signal.aborted) {
           return this.finishStopped(record, emitFinal);
         }
@@ -729,20 +791,29 @@ export class AmaEngine {
         throw new AmaTurnError("empty_reply", "The selected harness returned no answer.");
       }
       record.reply = text;
+      record.steps?.push({at: this.now(), label: "生成结果"});
 
       // L4 write isolation: outbound chat replies (post_reply defaults to true
       // for reply/mr_approve modes) ALWAYS go through requestAction. Never bypass.
-      const shouldPost = rule.post_reply !== false && rule.mode !== "mr_status";
+      const fromMessage = record.run_id.startsWith("ama_msg_");
+      if (fromMessage && JSON.stringify(this.resolveRule(params)) !== JSON.stringify(rule)) {
+        return this.finishStopped(record, emitFinal);
+      }
+      // A generated command must never feed back into the listener.
+      const shouldPost = fromMessage
+        ? rule.mode === "reply" && rule.post_reply === true && !this.matchRule(text, params.conversation_urn)
+        : rule.post_reply !== false && rule.mode !== "mr_status";
       if (shouldPost && params.conversation_urn) {
         const proposalText = text;
         if (signal.aborted) {
           return this.finishStopped(record, emitFinal);
         }
         try {
+          record.steps?.push({at: this.now(), label: "提交外发策略检查"});
           const result = await this.gateway.requestAction({
             source_id: params.source_id,
-            action: "send_message",
-            args: { conversation_urn: params.conversation_urn, text: proposalText },
+            action: anchor ? "reply_message" : "send_message",
+            args: { conversation_urn: params.conversation_urn, text: proposalText, ...(anchor ? replyTarget(anchor) : {}) },
             idempotency_key: `ama:${record.run_id}`,
             requested_by: `ama:${rule.id}`,
           });
@@ -828,12 +899,12 @@ export class AmaEngine {
    * is registered AND available; otherwise a deterministic contextual answer.
    * NEVER spawns an unconfigured host CLI.
    */
-  private async answer(record: AmaRunRecord, rule: AmaRule, params: AmaExecuteParams, signal: AbortSignal): Promise<string> {
+  private async answer(record: AmaRunRecord, rule: AmaRule, params: AmaExecuteParams, signal: AbortSignal, context: string): Promise<string> {
     const adapter = await this.resolveHarness(rule.harness);
     if (adapter) {
       const task: AgentTask = {
         id: record.run_id,
-        prompt: buildAmaPrompt(params.query, params.quote),
+        prompt: context + buildAmaPrompt(params.query, params.quote),
         ...(rule.system_prompt ? { system: rule.system_prompt } : {}),
         metadata: { scenario: "ama", run_id: record.run_id, rule_id: rule.id },
       };
@@ -856,6 +927,9 @@ export class AmaEngine {
         if ((err as { status?: string })?.status === "cancelled") throw new AmaTurnError("aborted", "aborted");
         throw new AmaTurnError("harness_failed", "The harness failed to produce an answer.");
       }
+    }
+    if (record.run_id.startsWith("ama_msg_")) {
+      throw new AmaTurnError("harness_unavailable", "所选执行引擎不可用。");
     }
     return buildDeterministicAnswer(params.query, params.quote);
   }

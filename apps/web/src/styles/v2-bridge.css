@@ -384,3 +384,112 @@ body[data-channel="all"][data-mode="light"],
 @media (max-width: 1060px) {
   .wb-control-grid { grid-template-columns: 1fr; }
 }
+
+/* Match the legacy chat geometry without reserving space for hover actions. */
+.chat-row:hover .chat-time, .chat-row:focus-within .chat-time { opacity: 1; }
+.msg { position: relative; }
+.msg .msg-actions { position: absolute; top: -10px; right: 0; }
+.msg.mine .msg-actions { left: 0; right: auto; }
+.msg .quote-ref { text-align: left; }
+.thread-meta { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.thread-actions > button { white-space: nowrap; }
+.thread-title { flex: 1; }
+.thread { container-type: inline-size; }
+@container (max-width: 615px) {
+  .thread-head { flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
+  .thread-actions { flex: 1 1 100%; flex-wrap: wrap; gap: 4px; }
+  .thread-actions > button:not(.dock-reveal-btn) { padding-inline: 8px; }
+}
+@media (max-width: 720px) {
+  .transcript { padding: 12px; }
+  .composer { padding: 8px 10px 12px; }
+  .msg-body { max-width: calc(100% - 42px); }
+  .msg.mine .msg-body, .msg.follow .msg-body { max-width: 100%; }
+}
+#ama-view .ama-harness, #ama-view .ama-run { flex: none; }
+#ama-view .ama-run-body p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+#ama-view .ama-run-preview { overflow-wrap: anywhere; }
+.wb-ama-panel { max-height: none; }
+@media (max-width: 1180px) {
+  .island-anchor .stats, .island-anchor .island-sep { display: none; }
+  .topbar { grid-template-columns: auto 1fr auto; }
+}
+@media (max-width: 970px) {
+  .topbar { grid-template-columns: 1fr auto; }
+  .island-anchor, .brand-stack { display: none; }
+  .topbar, .top-left, .top-right { gap: 6px; }
+  .tabs > button { padding-inline: 10px; }
+  .chrome-btn { padding-inline: 10px; }
+  .autopilot-header-title { flex-wrap: wrap; }
+}
+@media (min-width: 376px) and (max-width: 720px) {
+  .topbar { display: flex; gap: 4px; }
+  .top-left { flex: 1; gap: 4px; }
+  .top-left .tabs { flex: 1; }
+  .tabs > button { padding-inline: 2px; flex: 1; justify-content: center; font-size: 12px; }
+  .top-right { gap: 4px; }
+  .top-right .chrome-btn { padding-inline: 5px; height: 36px; min-width: 28px; justify-content: center; }
+  .top-right .kbd, .top-right [data-testid="theme-toggle"] span:last-child { display: none; }
+  .top-right [data-testid="signout-button"] { width: 28px !important; }
+  .brand-switcher { padding-inline: 5px; }
+}
+@media (max-width: 375px) {
+  .shell-root { grid-template-rows: auto minmax(0,1fr); }
+  .topbar { display: flex; align-items: center; flex-direction: column; gap: 5px; }
+  .top-left, .top-right { width: 100%; justify-content: space-between; }
+  .top-left .tabs { flex: 1; }
+  .tabs > button { padding-inline: 3px; flex: 1; justify-content: center; font-size: 12px; }
+  .top-right .chrome-btn { height: 30px; font-size: 12px; }
+}
+@media (max-width: 720px) {
+  .channel-popover { max-width: calc(100vw - 24px); }
+  .side-island-shell.left.collapsed { width: 100% !important; opacity: 1; pointer-events: auto; }
+  .side-island-shell.left.collapsed .side-island-inner { transform: none; filter: none; }
+  .roster-title-row { min-height: 28px; }
+  .roster .collapse-icon-btn, .thread-head .dock-reveal-btn, .thread-actions [data-testid="zen-toggle"] { display: none; }
+  .analysis-sidebar { max-height: 275px; }
+  .analysis-chat-list { overflow-y: auto; }
+  .analysis-segments, .autopilot-seg { flex-wrap: wrap; }
+  .autopilot-seg button, .analysis-segments button { padding-inline: 7px; }
+  .analysis-workspace-head, .runtime-head-right { flex-wrap: wrap; }
+  .analysis-top-island, .autopilot-header { padding: 10px !important; }
+  .wb-control-grid { grid-template-columns: minmax(0, 1fr); }
+  .wb-ama-panel .wb-form-row { display: grid; grid-template-columns: 1fr; }
+}
+
+#auto-view .auto-save { margin: 0 14px 14px; justify-content: center; }
+#auto-view .auto-editor-fields { display: grid; gap: 16px; min-width: 0; }
+#auto-view .auto-editor-fields .workbench-input { width: 100%; min-width: 0; }
+#auto-view .auto-editor-fields textarea { height: auto; resize: vertical; }
+#ama-view .analysis-day { display: grid; gap: 10px; min-width: 0; }
+#ama-view .ama-harness-icon[data-tool="dsh"] { color: white; }
+#ama-view .ama-rule-top { width: 100%; border: 0; padding: 0; background: none; color: inherit; }
+#ama-view .ama-rule-meta { display: flex; align-items: center; justify-content: space-between; }
+#ama-view .ama-rule-meta label { display: flex; align-items: center; gap: 6px; }
+#ama-view .ama-core-card .wb-form-row { margin-top: 12px; }
+#ama-view .ama-core-card .workbench-input { width: 100%; min-width: 0; }
+#ama-view .ama-core-card textarea.workbench-input { height: auto; resize: vertical; }
+
+.roster .avatar img, .thread .avatar img { background: var(--glass-elev); }
+.bubble .mention-token { background: var(--signal-soft); color: var(--signal); border-radius: 5px; padding: 1px 3px; }
+.mine .bubble .mention-token { color: inherit; background: rgb(255 255 255 / 22%); }
+.ama-advanced summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+.ama-advanced .ama-chat-checks { margin-bottom: 12px; }
+.ama-advanced .ama-chat-check { overflow-wrap: anywhere; }
+.msg .msg-actions { z-index: 1; }
+.msg .msg-actions button:focus-visible { outline: 2px solid var(--signal); }
+.msg .msg-actions:focus-within { visibility: visible; opacity: 1; }
+.msg .msg-meta .event-time { color: var(--ink-3); font-size: 11px; }
+@container (max-width: 680px) {
+  .thread-head { flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
+  .thread-actions { flex: 1 1 100%; flex-wrap: wrap; gap: 4px; }
+}
+@media (max-width: 1350px) { .dynamic-island .status-latency { display: none; } }
+@media (hover: none) {
+  .msg .msg-actions { top: 0; background: var(--panel, white); border-radius: 8px; }
+  .msg .msg-actions button { min-height: 28px; }
+  .msg .msg-actions button { min-width: 44px; }
+}
+.forward-dialog { color: var(--ink); text-align: left; white-space: normal; }
+.forward-dialog .forward-items { list-style: none; padding: 0; overflow-wrap: anywhere; }
+.forward-dialog .msg-meta { flex-wrap: wrap; white-space: normal; }

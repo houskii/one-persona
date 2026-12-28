@@ -79,6 +79,7 @@ pub struct ChatRow {
     /// previews fetch only the page's last messages by PRIMARY KEY instead of
     /// scanning `messages`. Empty when unknown.
     pub last_message_id: String,
+    pub last_position: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -732,9 +733,30 @@ pub struct LarkDriver {
     pub last_error: Option<String>,
 }
 
+// Lark names its SDK directory with the MD5 of the decimal account ID.
+// Never apply a saved identity to a different account after a login switch.
+fn saved_owner(account_dir: &Path, scope: &str) -> Option<String> {
+    use md5::{Digest, Md5};
+    let id = scope.trim().rsplit('/').next()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let directory = hex::encode(Md5::digest(id.as_bytes()));
+    (account_dir.file_name()?.to_str()? == directory).then(|| id.to_owned())
+}
+
 impl LarkDriver {
-    pub fn open(config: DriverConfig, workspace: PathBuf) -> Result<Self, DriverError> {
+    pub fn open(mut config: DriverConfig, workspace: PathBuf) -> Result<Self, DriverError> {
         let resolution = resolve_account(&config)?;
+        if config.my_user_id.as_deref().is_none_or(str::is_empty) {
+            config.my_user_id = home_dir().and_then(|home| {
+                [".one-persona", ".persona"].into_iter().find_map(|root| {
+                    let path = home.join(root).join("dashboard/last-scope");
+                    let scope = std::fs::read_to_string(path).ok()?;
+                    saved_owner(&resolution.account_dir, &scope)
+                })
+            });
+        }
         let mut driver = Self {
             config,
             workspace,
@@ -933,25 +955,50 @@ impl LarkDriver {
                 .query_map([], |r| r.get::<_, String>(1))?
                 .filter_map(|r| r.ok())
                 .collect();
+            // Badge counts belong to the feed, not to individual messages.
+            // Older mirrors can lack the feed or individual notification flags.
+            let feed: HashSet<String> = conn
+                .prepare("PRAGMA table_info(feed_channel)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            let join = if feed.contains("id") {
+                "LEFT JOIN feed_channel f ON f.id = c.id"
+            } else {
+                ""
+            };
+            let feed_value = |column: &str, default: i64| {
+                if !join.is_empty() && feed.contains(column) {
+                    format!("COALESCE(f.{column}, {default})")
+                } else {
+                    default.to_string()
+                }
+            };
+            let count = feed_value("new_message_count", 0);
+            let mute = feed_value("is_mute", 0);
+            let remind = feed_value("is_remind", 1);
+            let avatar = if columns.contains("avatar_key") { "c.avatar_key" } else { "NULL" };
+            let mode = if columns.contains("chat_mode") { "c.chat_mode" } else { "NULL" };
+            let position = if columns.contains("last_message_position") { "c.last_message_position" } else { "NULL" };
             let has_last_message_id = columns.contains("last_message_id");
             let has_last_visible_id = columns.contains("last_visible_message_id");
             let last_msg_id_expr = if has_last_message_id {
-                "COALESCE(CAST(last_message_id AS TEXT), '')"
+                "COALESCE(CAST(c.last_message_id AS TEXT), '')"
             } else {
                 "''"
             };
             let last_visible_id_expr = if has_last_visible_id {
-                "COALESCE(CAST(last_visible_message_id AS TEXT), '')"
+                "COALESCE(CAST(c.last_visible_message_id AS TEXT), '')"
             } else {
                 "''"
             };
             let sql = format!(
-                "SELECT CAST(id AS TEXT), COALESCE(name, ''), type_, COALESCE(update_time, 0),
-                        COALESCE(is_shortcut, 0), COALESCE(is_archived, 0),
-                        COALESCE(CAST(chatter_id AS TEXT), ''), description,
-                        COALESCE(create_time, 0), {last_msg_id_expr}, {last_visible_id_expr}
-                 FROM chats WHERE COALESCE(is_deleted, 0) = 0
-                 ORDER BY COALESCE(update_time, 0) DESC, id ASC"
+                "SELECT CAST(c.id AS TEXT), COALESCE(c.name, ''), c.type_, COALESCE(c.update_time, 0),
+                        COALESCE(c.is_shortcut, 0), COALESCE(c.is_archived, 0),
+                        COALESCE(CAST(c.chatter_id AS TEXT), ''), c.description,
+                        COALESCE(c.create_time, 0), {last_msg_id_expr}, {last_visible_id_expr},
+                        MAX(0, CAST({count} AS INTEGER)), ({mute} != 0 OR {remind} = 0), {avatar}, {mode}, {position}
+                 FROM chats c {join} WHERE COALESCE(c.is_deleted, 0) = 0
+                 ORDER BY COALESCE(c.update_time, 0) DESC, c.id ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -968,6 +1015,11 @@ impl LarkDriver {
                         r.get::<_, i64>(8)?,
                         r.get::<_, String>(9)?,
                         r.get::<_, String>(10)?,
+                        r.get::<_, i64>(11)? as u64,
+                        r.get::<_, bool>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<i64>>(14)?,
+                        r.get::<_, Option<i64>>(15)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -984,6 +1036,11 @@ impl LarkDriver {
                 create_time,
                 last_message_id,
                 last_visible_message_id,
+                unread_count,
+                muted,
+                avatar_key,
+                chat_mode,
+                last_position,
             ) in rows
             {
                 let mut chat_name = name.trim().to_string();
@@ -1010,13 +1067,15 @@ impl LarkDriver {
                 out.push(ChatRow {
                     chat_id,
                     chat_name,
-                    chat_type: chat_kind_from_type(&type_),
+                    chat_type: if chat_mode == Some(3) { "channel".into() } else { chat_kind_from_type(&type_) },
                     last_msg_time_ms: normalize_ts_ms(update_time),
-                    unread_count: 0,
-                    muted: false,
+                    unread_count,
+                    muted,
                     pinned: is_shortcut != 0,
                     last_msg_preview: description,
-                    avatar_key: None,
+                    avatar_key: avatar_key.filter(|key| !key.is_empty())
+                        .or_else(|| chatters.get(&chatter_id).and_then(|(_, c)| c.avatar_key.clone())),
+                    last_position,
                     is_external: false,
                     thread_mode,
                     last_message_id: preferred,
@@ -1242,6 +1301,12 @@ impl LarkDriver {
         if let Some(avatar) = &chat.avatar_key {
             ns.insert("avatar_key".into(), json!(avatar));
         }
+        if let Some(scope) = self.account_dir.file_name().and_then(|name| name.to_str()) {
+            ns.insert("account_scope".into(), json!(scope));
+        }
+        if let Some(position) = chat.last_position.filter(|value| *value >= 0) {
+            ns.insert("last_position".into(), json!(position));
+        }
         ns.insert("is_external".into(), json!(chat.is_external));
         if let Some(thread_mode) = &chat.thread_mode {
             ns.insert("thread_mode".into(), json!(thread_mode));
@@ -1304,6 +1369,30 @@ impl LarkDriver {
         // `ext.lark.card` and synthesize a plain-text fallback when the
         // decoded raw text is empty or is raw card JSON.
         let mut text = row.text.clone();
+        if let Some(body) = &row.decoded {
+            if !body.mentions.is_empty() {
+                let direct = self.config.my_user_id.as_ref().is_some_and(|me|
+                    body.mentions.iter().any(|(id, _)| id == me && id != "0"));
+                ns.insert("mentioned_me".into(), json!(direct));
+                ns.insert("mentions".into(), json!(body.mentions));
+            }
+            if !body.links.is_empty() { ns.insert("links".into(), json!(body.links)); }
+            if !body.forwarded.is_empty() {
+                fn add_names(entries: &mut [Value], contacts: &HashMap<String, ContactRow>) {
+                    for entry in entries {
+                        if let Some(contact) = entry["sender_id"].as_str().and_then(|id| contacts.get(id)) {
+                            entry["sender"] = json!(contact.name);
+                        }
+                        if let Some(children) = entry.get_mut("forwarded").and_then(Value::as_array_mut) {
+                            add_names(children, contacts);
+                        }
+                    }
+                }
+                let mut entries = body.forwarded.clone();
+                add_names(&mut entries, contacts);
+                ns.insert("forwarded".into(), json!(entries));
+            }
+        }
         let decoded_card = row.decoded.as_ref().and_then(|b| b.card.clone());
         let card = decoded_card.or_else(|| build_card_for_row(row));
         if let Some(card) = card {
@@ -2472,6 +2561,15 @@ mod tests {
     }
 
     #[test]
+    fn saved_owner_is_bound_to_the_open_account() {
+        let dir = Path::new("sdk_storage/202cb962ac59075b964b07152d234b70");
+        assert_eq!(saved_owner(dir, "lark/123\n").as_deref(), Some("123"));
+        assert_eq!(saved_owner(dir, "lark/456"), None);
+        assert_eq!(saved_owner(dir, "lark/"), None);
+        assert_eq!(saved_owner(Path::new("other"), "lark/123"), None);
+    }
+
+    #[test]
     fn queries_emit_canonical_conversations_and_messages() {
         let fx = fixture_account("queries");
         let cfg = DriverConfig {
@@ -2493,6 +2591,10 @@ mod tests {
         assert_eq!(first["urn"], "op://lark/conversation/c-pin");
         assert_eq!(first["kind"], "group");
         assert_eq!(first["pinned"], true);
+        assert_eq!(first["unread_count"], 7);
+        assert_eq!(first["muted"], true);
+        assert_eq!(items[1]["unread_count"], 0);
+        assert_eq!(items[1]["muted"], false);
         assert_eq!(first["capabilities"]["can_read"], true);
 
         let msgs = driver

@@ -26,6 +26,7 @@ import {
   apiFetch,
   createApiKeyViaWeb,
   FakeContextd,
+  makeMessage,
   startTestGateway,
   webLogin,
   type GatewayTestEnv,
@@ -486,4 +487,56 @@ describe("P0-1: agent runs stderr sanitization", () => {
       await env.close();
     }
   });
+});
+
+it("requires policy scope, a concrete conversation and a fresh revision for auto-reply", async () => {
+  const ctx = await setup();
+  try {
+    const path = "/api/v1/auto-reply/config";
+    const item = { id: "one", conversation: "op://lark/conversation/100", enabled: false, mode: "template", keyword: "hi", text: "hello" };
+    const save = (key: string, conversation: string) => apiFetch(ctx.env.url, path, {
+      method: "PATCH", headers: bearer(key), body: {items:[{ ...item, conversation }],revision:0,enabled:false,limit:10},
+    });
+    expect((await save(ctx.apiKeys.read, item.conversation)).status).toBe(403);
+    expect((await save(ctx.apiKeys.readPolicy, "")).status).toBe(400);
+    expect((await save(ctx.apiKeys.readPolicy, item.conversation)).status).toBe(200);
+    expect((await save(ctx.apiKeys.readPolicy, item.conversation)).status).toBe(400);
+    const config = await apiFetch(ctx.env.url, path, { headers: bearer(ctx.apiKeys.read) });
+    expect(config.body).toMatchObject({data:{items:[item],revision:1}});
+  } finally { await closeAll(ctx); }
+});
+
+it("scopes HTTP drafts to an anchor and verifies topic membership before opening approval", async () => {
+  const ctx = await setup();
+  try {
+    const anchor = "op://source-a/message/m1";
+    const chat = (anchor_urn: string) => apiFetch(ctx.env.url,"/api/v1/agent-chat/send",{
+      method:"POST",headers:bearer(ctx.apiKeys.readMemoryWrite),
+      body:{conversation_urn:CONV,source_id:"source-a",anchor_urn,message:"按话题回复"},
+    });
+    expect((await chat("op://source-b/message/m1")).status).toBe(400);
+    const draft = await chat(anchor);
+    expect(draft.status).toBe(200);
+    expect(draft.body).toMatchObject({data:{session:{anchor_urn:anchor},reply:{content:expect.stringContaining("launch is Friday")}}});
+    const msg = {...makeMessage("lark","100","103"),ext:{ lark:{root_id:"101"} },thread_urn:"op://lark/thread/101"};
+    const state = ctx.env.fake.state;
+    state.messages.set("100",[msg]);
+    const propose = (args: Record<string,unknown>,action="reply_message") => apiFetch(ctx.env.url,"/api/v1/actions/request",{
+      method:"POST",headers:bearer(ctx.apiKeys.readPropose),
+      body:{source_id:"lark",action,idempotency_key:"test-only",args:{
+        conversation_urn:msg.conversation_urn,reply_to_message_urn:msg.urn,text:"周五发布",...args,
+      }},
+    });
+    expect((await propose({position:12},"mark_read")).status).toBe(400);
+    expect((await propose({root_message_urn:"op://lark/message/123"})).status).toBe(400);
+    expect((await propose({thread_urn:"op://lark/thread/123"})).status).toBe(400);
+    state.messages.set("200",[msg]);
+    expect((await propose({conversation_urn:"op://lark/conversation/200"})).status).toBe(400);
+    expect(state.approvals).toHaveLength(0);
+    expect((await propose({})).status).toBe(200);
+    expect(state.approvals).toMatchObject([{state:"pending_approval",args:{
+      conversation_urn:msg.conversation_urn,reply_to_message_urn:msg.urn,
+      root_message_urn:"op://lark/message/101",thread_urn:msg.thread_urn,
+    }}]);
+  } finally {await closeAll(ctx);}
 });

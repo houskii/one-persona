@@ -423,16 +423,17 @@ async fn target_read_plugins(
     state: &Arc<ContextdState>,
     source_id: Option<&str>,
 ) -> Result<Vec<String>, RequestError> {
-    let host = state.host.read().await;
     if let Some(source_id) = source_id {
         let (read_driver, _) = state.plugin_manifests_for_source(source_id).await;
         if let Some(driver) = read_driver {
-            if host.get(&driver).is_some() {
+            if state.host.read().await.get(&driver).is_some() {
                 return Ok(vec![driver]);
             }
         }
+        return Err(RequestError::not_found("requested source has no read driver"));
     }
     let mut ids: Vec<String> = state.read_plugin_ids().await;
+    let host = state.host.read().await;
     ids.retain(|id| host.get(id).is_some());
     Ok(ids)
 }
@@ -458,13 +459,26 @@ async fn read_conversations_list(
     let plugin_ids = target_read_plugins(state, source_id.as_deref()).await?;
     let host = state.host.read().await;
     let mut all_items: Vec<Value> = Vec::new();
-    let mut has_more = false;
+    // A native cursor belongs to one driver only. For an aggregate request
+    // continue each unfinished driver at its own position, skipping exhausted ones.
+    type Positions = std::collections::BTreeMap<String, String>;
+    let positions = match (source_id.as_ref(), request.cursor.as_deref()) {
+        (None, Some(raw)) => Some(serde_json::from_str::<Positions>(raw)
+            .map_err(|_| RequestError::invalid_params("invalid aggregate conversation cursor"))?),
+        _ => None,
+    };
+    let mut next = Positions::new();
     let mut succeeded = 0usize;
     let mut first_err: Option<RequestError> = None;
     for id in plugin_ids {
         let Some(instance) = host.get(&id) else { continue };
+        let mut driver_request = request_value.clone();
+        if let Some(positions) = &positions {
+            let Some(cursor) = positions.get(&id) else { continue };
+            driver_request["cursor"] = json!(cursor);
+        }
         match instance
-            .call("read.conversations.list", request_value.clone())
+            .call("read.conversations.list", driver_request)
             .await
         {
             Ok(result) => {
@@ -473,7 +487,9 @@ async fn read_conversations_list(
                     all_items.extend(items.iter().cloned());
                 }
                 if result.get("has_more").and_then(|h| h.as_bool()) == Some(true) {
-                    has_more = true;
+                    if let Some(cursor) = result["next_cursor"].as_str().filter(|s| !s.is_empty()) {
+                        next.insert(id, cursor.to_owned());
+                    }
                 }
             }
             Err(err) => {
@@ -503,7 +519,14 @@ async fn read_conversations_list(
                 ub.cmp(&ua)
             })
     });
-    let page = Page::new(all_items, None, has_more);
+    let cursor = if source_id.is_some() {
+        next.into_values().next()
+    } else if next.is_empty() {
+        None
+    } else {
+        Some(json!(next).to_string())
+    };
+    let page = Page::new(all_items, cursor.clone(), cursor.is_some());
     Ok(serde_json::to_value(page).map_err(|e| RequestError::internal(e.to_string()))?)
 }
 
@@ -554,14 +577,24 @@ async fn read_messages_list(
         .validate()
         .map_err(RequestError::invalid_params)?;
     let source_id = params.get("source_id").and_then(|v| v.as_str()).map(String::from);
-    call_read(
+    let mut page = call_read(
         state,
         "read.messages.list",
         params,
         source_id.as_deref(),
         Some(&request.conversation_id),
     )
-    .await
+    .await?;
+    if let (Some(items), Ok(recent)) = (page.get_mut("items").and_then(Value::as_array_mut), state.write_times.lock()) {
+        let lookup: std::collections::HashMap<_, _> = recent.iter().map(|(urn, us)| (urn.as_str(), *us)).collect();
+        for item in items {
+            let Some(us) = item["urn"].as_str().and_then(|urn| lookup.get(urn)) else { continue };
+            if item["ext"].is_null() || item["ext"].is_object() {
+                item["ext"]["contextd"] = json!({ "write_ms": *us as f64 / 1000.0 });
+            }
+        }
+    }
+    Ok(page)
 }
 
 async fn read_messages_get(

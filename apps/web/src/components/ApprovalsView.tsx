@@ -1,20 +1,11 @@
-/**
- * Autopilot & Approvals Engine (`分身引擎`) — 1:1 faithful restoration of
- * legacy `web/index.html#autopilot-shell` + `web/styles/dashboard.css`:
- *
- *  - `.autopilot-header`: `<h1>分身引擎</h1>` + `.autopilot-seg` segmented
- *    switcher (`全部视图` / `审批队列` / `快捷指令 · AMA & MR`) + active channel
- *    `.tag.pinned` + `刷新`.
- *  - `.autopilot-body`: houses the L4 approval queue + shared `ApprovalModal`
- *    and the `AmaMrPanel` inside matching Liquid Glass cards.
- */
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
 import { copy, relativeTime } from "../lib/copy";
 import type { ApprovalRecord } from "../api/types";
-import { ApprovalModal, riskBadgeClass } from "./ApprovalModal";
+import { type ApprovalOutcome, ApprovalModal, riskBadgeClass } from "./ApprovalModal";
 import { ApproveIcon } from "./Icons";
+import { AutoReplyPanel } from "./AutoReplyPanel";
 import { AmaMrPanel } from "./AmaMrPanel";
 
 export interface ApprovalsViewProps {
@@ -26,7 +17,7 @@ export interface ApprovalsViewProps {
   onClearExternalApproval: () => void;
 }
 
-type AutopilotSection = "all" | "approvals" | "ama";
+type AutopilotSection = "history" | "approvals" | "ama" | "auto";
 
 const STATE_ORDER = ["pending_approval", "proposed", "executing", "awaiting_receipt"];
 
@@ -37,7 +28,8 @@ export function ApprovalsView({
   externalApproval,
   onClearExternalApproval,
 }: ApprovalsViewProps) {
-  const [section, setSection] = useState<AutopilotSection>("all");
+  const [section, setSection] = useState<AutopilotSection>(externalApproval ? "approvals" : "history");
+  const [revision, setRevision] = useState(0);
   const [items, setItems] = useState<ApprovalRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -85,8 +77,13 @@ export function ApprovalsView({
     if (externalApproval) onClearExternalApproval();
   };
 
-  const onResolved = (id: string, outcome: "approved" | "rejected") => {
-    onToast(outcome === "approved" ? copy.approvalsApprovedToast : copy.approvalsRejectedToast);
+  const onResolved = (id: string, outcome: ApprovalOutcome) => {
+    onToast({
+      approved: copy.approvalsApprovedToast,
+      rejected: copy.approvalsRejectedToast,
+      pendingReceipt: "已受理，等待回执确认。请勿重复发送。",
+      failed: "执行未确认成功，请先核对审批记录。",
+    }[outcome]);
     if (externalApproval?.id === id) onClearExternalApproval();
     void load();
   };
@@ -100,18 +97,10 @@ export function ApprovalsView({
             <button
               type="button"
               role="tab"
-              aria-selected={section === "all"}
-              onClick={() => setSection("all")}
+              aria-selected={section === "history"}
+              onClick={() => setSection("history")}
             >
-              全部总览
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={section === "approvals"}
-              onClick={() => setSection("approvals")}
-            >
-              审批队列 ({pendingCount})
+              执行历史
             </button>
             <button
               type="button"
@@ -121,17 +110,29 @@ export function ApprovalsView({
             >
               快捷指令 · AMA
             </button>
+            <button type="button" role="tab" aria-selected={section === "auto"} onClick={() => setSection("auto")}>
+              自动回复策略
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={section === "approvals"}
+              onClick={() => setSection("approvals")}
+            >
+              审批队列 ({pendingCount})
+            </button>
           </div>
         </div>
         <div className="workbench-actions">
-          {channelLabel ? <span className="tag pinned">生效通道：{channelLabel}</span> : null}
-          <button type="button" className="workbench-action" onClick={() => void load()} disabled={loading}>
+          {section !== "auto" && channelLabel ? <span className="tag pinned">生效通道：{channelLabel}</span> : null}
+          <button type="button" className="workbench-action" onClick={() => { void load(); setRevision(n => n + 1); }} disabled={loading}>
             {loading ? copy.approvalsRefreshing : copy.approvalsRefresh}
           </button>
         </div>
       </header>
 
       <div className="autopilot-body">
+        {section === "auto" ? <AutoReplyPanel key={revision} onToast={onToast} /> : section !== "approvals" ? <AmaMrPanel history={section === "history"} refreshTick={refreshTick + revision} onToast={onToast} /> :
         <div className="settings-inner" style={{ maxWidth: "100%", display: "flex", flexDirection: "column", gap: 14 }}>
           {error ? (
             <div className="wb-login-error" role="alert">
@@ -139,7 +140,7 @@ export function ApprovalsView({
             </div>
           ) : null}
 
-          {section !== "ama" ? (
+
             <div className="settings-card">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
                 <h2 style={{ margin: 0 }}>
@@ -188,14 +189,11 @@ export function ApprovalsView({
                 </div>
               )}
             </div>
-          ) : null}
-
-          {section !== "approvals" ? <AmaMrPanel refreshTick={refreshTick} onToast={onToast} /> : null}
-        </div>
+        </div>}
       </div>
 
       {modalApproval ? (
-        <ApprovalModal approval={modalApproval} onClose={closeModal} onResolved={onResolved} />
+        <ApprovalModal key={modalApproval.id} approval={modalApproval} onClose={closeModal} onResolved={onResolved} />
       ) : null}
     </section>
   );

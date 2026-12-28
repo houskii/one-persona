@@ -203,6 +203,12 @@ export class FakeContextd {
   async listMessages(params: Record<string, unknown>) {
     return (await this.callImpl("read.messages.list", params)) as { items: Message[]; next_cursor: string | null; has_more: boolean };
   }
+  async getMessage(params: { conversation_id: string; message_id: string }) {
+    const all = this.state.messages.get(params.conversation_id.split("/").pop()!) ?? [];
+    const message = all.find(m => m.urn === params.message_id);
+    if (!message) throw new Error("not found");
+    return {message};
+  }
   async searchActors(_params: Record<string, unknown>) {
     return { items: [] as Array<Record<string, unknown>> };
   }

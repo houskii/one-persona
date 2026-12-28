@@ -225,9 +225,10 @@ export class Orchestrator {
       ...(options.now ? { now: options.now } : {}),
     });
 
-    // Fan-out order: curator -> auto-reply -> webhooks (critical) -> extras.
+    // Fan-out order: curator -> auto-reply -> AMA -> webhooks -> extras.
     this.eventPump.subscribe({ name: "curator", onEvents: (events) => this.curator.onEvents(events) });
     this.eventPump.subscribe({ name: "auto-reply", onEvents: (events) => this.autoReply.onEvents(events) });
+    this.eventPump.subscribe({ name: "ama", onEvents: (events) => this.ama.onEvents(events), critical: false });
     this.eventPump.subscribe({ name: "webhooks", onEvents: (events) => this.webhooks.onContextEvents(events), critical: false });
     for (const sub of this.extraSubscribers) this.eventPump.subscribe(sub);
   }

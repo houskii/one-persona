@@ -465,6 +465,8 @@ export interface RunCustomAnalysisInput {
 export type AmaRuleMode = "reply" | "mr_status" | "mr_approve";
 
 export interface AmaRule {
+  context_messages?: number;
+  max_per_hour?: number;
   id: string;
   name: string;
   enabled: boolean;
@@ -476,6 +478,7 @@ export interface AmaRule {
   max_chars?: number;
   mode: AmaRuleMode;
   post_reply?: boolean;
+  listen_self?: boolean;
 }
 
 export interface AmaConfig {
@@ -507,6 +510,7 @@ export interface MrReviewResult {
 export type AmaRunStatus = "running" | "completed" | "failed" | "stopped" | string;
 
 export interface AmaRunRecord {
+  steps?: Array<{ at: number; label: string }>;
   run_id: string;
   conversation_urn: string;
   source_id: string;
@@ -532,6 +536,7 @@ export interface AmaRunRecord {
 export type AgentChatRole = "user" | "assistant";
 
 export interface AgentChatTurn {
+  method?: "agent" | "deterministic";
   role: AgentChatRole;
   content: string;
   created_at_ms: number;
@@ -539,6 +544,7 @@ export interface AgentChatTurn {
 }
 
 export interface AgentChatSession {
+  anchor_urn?: string;
   id: string;
   conversation_urn: string;
   source_id?: string;
@@ -550,6 +556,7 @@ export interface AgentChatSession {
 }
 
 export interface AgentChatSendInput {
+  anchor_urn?: string;
   conversation_urn: string;
   source_id?: string;
   session_id?: string;

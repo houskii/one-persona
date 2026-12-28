@@ -76,7 +76,7 @@ export class ContextdClient {
   private buffer = "";
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
-  private closed = false;
+  private connecting: Socket | null = null;
   private connectPromise: Promise<void> | null = null;
 
   constructor(options: ContextdClientOptions) {
@@ -87,51 +87,60 @@ export class ContextdClient {
 
   /** Connect (idempotent). */
   async connect(): Promise<void> {
-    if (this.socket && !this.closed) return;
+    if (this.socket && !this.socket.destroyed) return;
     if (this.connectPromise) return this.connectPromise;
-    this.connectPromise = new Promise<void>((resolve, reject) => {
-      const socket = connect(this.socketPath);
+    const socket = connect(this.socketPath);
+    this.connecting = socket;
+    const attempt = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new Error(`connect timeout after ${this.connectTimeoutMs}ms to ${this.socketPath}`));
+        socket.destroy(new Error(`connect timeout after ${this.connectTimeoutMs}ms to ${this.socketPath}`));
       }, this.connectTimeoutMs);
       socket.once("connect", () => {
         clearTimeout(timer);
+        if (this.connecting !== socket) return socket.destroy();
         this.socket = socket;
-        this.closed = false;
         socket.setEncoding("utf8");
-        socket.on("data", (chunk: string) => this.onData(chunk));
-        socket.on("close", () => this.onClose(new Error("connection closed")));
-        socket.on("error", (err) => this.onClose(err));
+        socket.on("data", (chunk: string) => {
+          if (this.socket === socket) this.onData(chunk);
+        });
         resolve();
       });
-      socket.once("error", (err) => {
+      const disconnected = (err: Error) => {
         clearTimeout(timer);
         reject(err);
-      });
+        if (this.socket === socket) this.onClose(err);
+      };
+      socket.on("error", disconnected);
+      socket.once("close", () => disconnected(new Error("connection closed")));
     });
-    return this.connectPromise;
+    this.connectPromise = attempt;
+    try {
+      await attempt;
+    } finally {
+      // A failed attempt must not poison every later request during a daemon restart.
+      if (this.connectPromise === attempt) {
+        this.connectPromise = null;
+        this.connecting = null;
+      }
+    }
   }
 
-  /** Close the socket and reject pending requests. */
   close(): void {
-    this.closed = true;
-    this.onClose(new Error("client closed"));
-    this.socket?.destroy();
-    this.socket = null;
+    this.connecting?.destroy();
+    this.connecting = null;
     this.connectPromise = null;
+    this.onClose(new Error("client closed"));
   }
 
   private onClose(err: Error): void {
+    this.socket?.destroy();
+    this.socket = null;
+    this.buffer = "";
     for (const [, pending] of this.pending) {
       clearTimeout(pending.timer);
       pending.reject(err);
     }
     this.pending.clear();
-    if (!this.closed) {
-      this.closed = true;
-      this.connectPromise = null;
-    }
   }
 
   private onData(chunk: string): void {

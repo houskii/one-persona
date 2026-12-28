@@ -424,3 +424,27 @@ describe("P0-4 stdin EOF runs onShutdown exactly once (no orphaned browser group
     expect(calls).toBe(1);
   });
 });
+
+it("reconnects after a missing socket without replaying an interrupted action", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "op-restart-"));
+  const socketPath = join(dir, "gateway.sock");
+  const client = new ContextdClient({ socketPath, requestTimeoutMs: 1500 });
+  const calls: string[] = [];
+  const server = createServer(socket => socket.on("data", chunk => {
+    const frame = JSON.parse(chunk.toString());
+    calls.push(frame.method);
+    if (calls.length === 1) socket.end('{"partial":');
+    else socket.write(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: "ok" }) + "\n");
+  }));
+  try {
+    await expect(client.call("gateway.health")).rejects.toThrow();
+    await new Promise<void>(resolve => server.listen(socketPath, resolve));
+    await expect(client.call("actions.request")).rejects.toThrow();
+    await expect(client.call("gateway.health")).resolves.toBe("ok");
+    expect(calls).toEqual(["actions.request", "gateway.health"]);
+  } finally {
+    client.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

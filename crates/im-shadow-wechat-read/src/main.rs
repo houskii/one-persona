@@ -43,6 +43,7 @@ impl OutputWriter {
 /// Shared state between the RPC loop and the background poller.
 pub struct SharedState {
     pub driver: Mutex<Option<Arc<Mutex<WeChatDriver>>>>,
+    opening: Arc<Mutex<()>>,
     pub poll_interval_ms: AtomicU64,
     pub last_init_error: Mutex<Option<String>>,
     pub workspace: Mutex<Option<PathBuf>>,
@@ -52,6 +53,7 @@ impl SharedState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             driver: Mutex::new(None),
+            opening: Arc::new(Mutex::new(())),
             poll_interval_ms: AtomicU64::new(1000),
             last_init_error: Mutex::new(Some("wechat read driver not initialized".into())),
             workspace: Mutex::new(None),
@@ -76,6 +78,41 @@ fn ensure_protocol_version(params: &Value) -> Result<(), String> {
         None | Some(PROTOCOL_VERSION) => Ok(()),
         Some(other) => Err(format!("unsupported protocol_version: {other}")),
     }
+}
+
+// A slow container permission prompt must not block other sources or discard
+// the driver when macOS finally allows the original open to complete.
+async fn await_open(
+    shared: &Arc<SharedState>,
+    rx: tokio::sync::oneshot::Receiver<Result<WeChatDriver, DriverError>>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    deadline: Duration,
+) -> bool {
+    *shared.driver.lock().await = None;
+    *shared.last_init_error.lock().await = Some(
+        "Waiting for WeChat storage. Check macOS privacy prompts if this persists.".into(),
+    );
+    let state = shared.clone();
+    let finish = tokio::spawn(async move {
+        let _guard = guard;
+        match rx.await {
+            Ok(Ok(driver)) => {
+                *state.driver.lock().await = Some(Arc::new(Mutex::new(driver)));
+                *state.last_init_error.lock().await = None;
+                true
+            }
+            result => {
+                let message = match result {
+                    Ok(Err(e)) => e.to_string(),
+                    _ => "WeChat storage worker stopped".to_string(),
+                };
+                *state.last_init_error.lock().await = Some(message);
+                false
+            }
+        }
+    });
+    // Dropping a JoinHandle detaches its task, keeping the receiver alive.
+    matches!(tokio::time::timeout(deadline, finish).await, Ok(Ok(true)))
 }
 
 /// Process one JSON-RPC request; returns the response frame (if any) and
@@ -107,6 +144,10 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
                 },
                 None => DriverConfig::default(),
             };
+            let Ok(guard) = shared.opening.clone().try_lock_owned() else {
+                return (Some(rpc_error(id, json_rpc_error_codes::TRANSIENT_MIRROR_ERROR,
+                    "WeChat storage is still opening")), true);
+            };
             let data_dir = params.get("data_dir").and_then(|v| v.as_str()).map(PathBuf::from);
             let workspace = data_dir
                 .map(|d| d.join("wechat-read-mirror"))
@@ -129,47 +170,14 @@ async fn handle_frame(shared: &Arc<SharedState>, frame: &Value) -> (Option<Value
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .filter(|ms| *ms >= 500)
-                    .unwrap_or(8_000),
+                    .unwrap_or(1_500),
             );
-            match tokio::time::timeout(init_timeout, rx).await {
-                Ok(Ok(Ok(driver))) => {
-                    *shared.driver.lock().await = Some(Arc::new(Mutex::new(driver)));
-                    *shared.last_init_error.lock().await = None;
-                    (
-                        Some(rpc_result(
-                            id,
-                            json!({"ok": true, "protocol_version": PROTOCOL_VERSION}),
-                        )),
-                        true,
-                    )
-                }
-                Ok(Ok(Err(err))) => {
-                    // Auth-required is a normal degraded state: report it via
-                    // plugin.health instead of failing the handshake.
-                    *shared.last_init_error.lock().await = Some(err.to_string());
-                    *shared.driver.lock().await = None;
-                    (
-                        Some(rpc_result(
-                            id,
-                            json!({"ok": true, "protocol_version": PROTOCOL_VERSION, "status": "auth_required"}),
-                        )),
-                        true,
-                    )
-                }
-                Ok(Err(_)) | Err(_) => {
-                    *shared.last_init_error.lock().await = Some(
-                        "wechat container access timed out (macOS TCC): grant Full Disk Access to im-shadow-wechat-read / op-contextd in System Settings -> Privacy & Security -> Full Disk Access, then restart local.persona.messenger".into(),
-                    );
-                    *shared.driver.lock().await = None;
-                    (
-                        Some(rpc_result(
-                            id,
-                            json!({"ok": true, "protocol_version": PROTOCOL_VERSION, "status": "auth_required"}),
-                        )),
-                        true,
-                    )
-                }
+            let ready = await_open(shared, rx, guard, init_timeout).await;
+            let mut response = json!({"ok": true, "protocol_version": PROTOCOL_VERSION});
+            if !ready {
+                response["status"] = json!("auth_required");
             }
+            (Some(rpc_result(id, response)), true)
         }
         "plugin.health" => {
             let driver = shared.driver.lock().await.clone();
@@ -413,4 +421,19 @@ async fn main() {
         let _ = std::fs::remove_dir_all(&workspace);
     }
     *shared.driver.lock().await = None;
+}
+
+#[tokio::test]
+async fn slow_open_recovers_without_restarting_or_reopening_the_mirror() {
+    let fx = test_support::fixture_account("late-open");
+    let state = SharedState::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let guard = state.opening.clone().try_lock_owned().unwrap();
+    assert!(!await_open(&state, rx, guard, Duration::from_millis(1)).await);
+    assert!(state.opening.clone().try_lock_owned().is_err());
+    assert!(state.driver.lock().await.is_none());
+    assert!(tx.send(WeChatDriver::open(fx.config(), fx.workspace.clone())).is_ok());
+    let _done = tokio::time::timeout(Duration::from_secs(1), state.opening.lock()).await.unwrap();
+    assert!(state.driver.lock().await.is_some());
+    assert!(state.last_init_error.lock().await.is_none());
 }

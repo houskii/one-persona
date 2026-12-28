@@ -20,6 +20,7 @@ import { copy } from "../lib/copy";
 import type { AgentChatSession, AgentChatTurn } from "../api/types";
 
 export interface AgentChatDrawerProps {
+  anchor?: { urn: string; text: string; source_id: string };
   conversationUrn: string;
   conversationTitle: string;
   /** Whether the active conversation is writable; when false, "Use as draft" is disabled. */
@@ -38,7 +39,7 @@ function hhmm(ms: number): string {
 }
 
 export function AgentChatDrawer(props: AgentChatDrawerProps) {
-  const { conversationUrn, conversationTitle, canWrite, onUseAsDraft, onClose, onToast } = props;
+  const { anchor, conversationUrn, conversationTitle, canWrite, onUseAsDraft, onClose, onToast } = props;
   const [sessions, setSessions] = useState<AgentChatSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [active, setActive] = useState<AgentChatSession | null>(null);
@@ -98,7 +99,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
     try {
       const res = await api.agentChatSessions({ conversation_urn: conversationUrn, limit: 20 }, signal);
       if (!isCurrent(gen)) return;
-      const items = res.items ?? [];
+      const items = (res.items ?? []).filter(s => s.conversation_urn === conversationUrn && s.anchor_urn === anchor?.urn);
       setSessions(items);
       // Only auto-select a session on the current conversation's initial load.
       setActiveId((prev) => {
@@ -112,7 +113,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
     } finally {
       if (isCurrent(gen)) setLoading(false);
     }
-  }, [conversationUrn, isCurrent]);
+  }, [conversationUrn, anchor?.urn, isCurrent]);
 
   useEffect(() => {
     void loadSessions();
@@ -133,7 +134,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
       try {
         const s = await api.agentChatSession(activeId, signal);
         if (cancelled || !isCurrent(gen)) return;
-        if (loadedIdRef.current !== activeId && s.conversation_urn === conversationUrn) {
+        if (loadedIdRef.current !== activeId && s.conversation_urn === conversationUrn && s.anchor_urn === anchor?.urn) {
           loadedIdRef.current = activeId;
           setActive(s);
         }
@@ -166,13 +167,18 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
     try {
       const res = await api.agentChatSend({
         conversation_urn: urn,
+        ...(anchor ? { anchor_urn: anchor.urn, source_id: anchor.source_id } : {}),
         message: text,
         ...(sessionId ? { session_id: sessionId } : {}),
       });
       // Stale response (conversation switched while in flight): discard it.
       if (!isCurrent(gen)) return;
       // Never adopt a session that belongs to another conversation.
-      if (res.session.conversation_urn !== urn) return;
+      if (res.session.conversation_urn !== urn || res.session.anchor_urn !== anchor?.urn) {
+        setSending(false);
+        setError("回复话题不匹配，请重新选择消息。");
+        return;
+      }
       setActive(res.session);
       setActiveId(res.session.id);
       newSessionRef.current = false;
@@ -211,7 +217,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
   // The active session MUST belong to the currently selected conversation;
   // otherwise its turns are stale/foreign and must never be rendered or used
   // as a draft for the wrong conversation.
-  const sessionMatchesConversation = active !== null && active.conversation_urn === conversationUrn;
+  const sessionMatchesConversation = active !== null && active.conversation_urn === conversationUrn && active.anchor_urn === anchor?.urn;
   const canUseDraft = canWrite && sessionMatchesConversation;
 
   const useDraft = (turn: AgentChatTurn) => {
@@ -235,7 +241,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
         <div>
           <h3>{copy.agentChatTitle}</h3>
           <div className="wb-agentchat-sub" data-testid="agent-chat-conversation">
-            {conversationTitle}
+            {conversationTitle}{anchor && " · 当前话题 · " + anchor.text.slice(0, 48)}
           </div>
         </div>
         <button type="button" className="wb-icon-btn" onClick={onClose} aria-label={copy.agentChatCloseAria} data-testid="agent-chat-close">
@@ -297,7 +303,7 @@ export function AgentChatDrawer(props: AgentChatDrawerProps) {
             <div key={`${t.created_at_ms}-${idx}`} className={`wb-agentchat-turn ${t.role}`} data-testid={`agent-chat-turn-${t.role}`}>
               <div className="wb-agentchat-turn-meta">
                 <span>{t.role === "user" ? copy.agentChatUser : copy.agentChatAssistant}</span>
-                {t.role === "assistant" && t.harness ? <span className="wb-tag muted">{t.harness}</span> : null}
+                {t.method === "deterministic" ? <span className="wb-tag muted">本地提取 · 未调用模型</span> : t.role === "assistant" && t.harness ? <span className="wb-tag muted">{t.harness}</span> : null}
               </div>
               <div className="wb-agentchat-turn-text">{t.content}</div>
               {t.role === "assistant" ? (

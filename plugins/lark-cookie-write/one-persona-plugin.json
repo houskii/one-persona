@@ -9,7 +9,7 @@
     "kind": "stdio",
     "command": ["node", "dist/cli.js"]
   },
-  "capabilities": ["actions.send_message", "actions.reply_message", "actions.react"],
+  "capabilities": ["actions.send_message", "actions.reply_message", "actions.react", "actions.mark_read"],
   "permissions": ["net.http", "fs.read"],
   "risk_level": "medium",
   "config_schema": {
@@ -20,6 +20,8 @@
         "enum": ["http", "cdp_browser"],
         "description": "Transport mode. Defaults to http unless mode is cdp_browser or cdp_url/messenger_url is configured without gateway_base_url."
       },
+      "im_shadow_python": { "type": "string", "description": "Python interpreter for the optional local im-shadow action adapter." },
+      "im_shadow_module_dir": { "type": "string", "description": "Trusted local folder containing lark_shadow/actions.py." },
       "cookie_path": {
         "type": "string",
         "description": "HTTP mode: path to the exported web cookie file."

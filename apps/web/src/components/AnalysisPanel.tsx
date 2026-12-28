@@ -35,6 +35,8 @@ export interface BackfillFrameEvent {
 
 export interface AnalysisPanelProps {
   conversations: Conversation[];
+  selectedUrn?: string;
+  onSelection?: (urn: string) => void;
   onToast: (message: string) => void;
   /** Live `backfill.*` frames forwarded from `/api/v1/stream`. */
   backfillFrames?: BackfillFrameEvent[];
@@ -75,8 +77,16 @@ async function copyText(text: string): Promise<boolean> {
   return false;
 }
 
-export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshTick = 0 }: AnalysisPanelProps) {
-  const [conversationUrn, setConversationUrn] = useState<string>(conversations[0]?.urn ?? "");
+export function AnalysisPanel(props: AnalysisPanelProps) {
+  const [local, setLocal] = useState("");
+  const selected = props.selectedUrn || local || props.conversations[0]?.urn || "";
+  const available = props.conversations.some(c => c.urn === selected);
+  return <ConversationAnalysis key={selected} {...props} conversationUrn={available ? selected : ""}
+    onSelection={props.onSelection ?? setLocal} />;
+}
+
+function ConversationAnalysis({ conversations, conversationUrn, onSelection, onToast, backfillFrames, refreshTick = 0 }:
+  AnalysisPanelProps & { conversationUrn: string; onSelection: (urn: string) => void }) {
   const [range, setRange] = useState<RangeKey>("7d");
   const [skipAnalyzed, setSkipAnalyzed] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -93,20 +103,16 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
   const [loading, setLoading] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Default the selector to the first conversation once they arrive.
-  useEffect(() => {
-    if (!conversationUrn && conversations.length > 0) setConversationUrn(conversations[0]!.urn);
-  }, [conversationUrn, conversations]);
-
   const loadSaved = useCallback(async () => {
+    if (!conversationUrn) return;
     setLoading(true);
     try {
       const [a, c] = await Promise.all([
         api.analyses(conversationUrn ? { conversation_urn: conversationUrn, limit: 100 } : { limit: 100 }),
         api.customAnalyses(conversationUrn ? { conversation_urn: conversationUrn, limit: 50 } : { limit: 50 }),
       ]);
-      setAnalyses(a.items ?? []);
-      setCustoms(c.items ?? []);
+      setAnalyses((a.items ?? []).filter(item => item.conversation_urn === conversationUrn));
+      setCustoms((c.items ?? []).filter(item => item.conversation_urn === conversationUrn));
     } catch (err) {
       onToast(err instanceof Error ? err.message : copy.analysisLoadFailed);
     } finally {
@@ -121,8 +127,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
   // Poll the backfill status for the selected conversation; merge with SSE frames.
   const loadStatus = useCallback(async () => {
     try {
-      const res = await api.backfillStatus(conversationUrn || undefined);
-      if (res.job) setJob(res.job);
+      if (!conversationUrn) return;
+      const res = await api.backfillStatus(conversationUrn);
+      if (res.job?.conversation_urn === conversationUrn) setJob(res.job);
     } catch {
       /* non-fatal */
     }
@@ -137,12 +144,9 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
     if (!backfillFrames || backfillFrames.length === 0) return;
     for (const frame of backfillFrames) {
       const data = frame.data ?? {};
+      if (!conversationUrn || data.conversation_urn !== conversationUrn) continue;
       setJob((prev) => {
-        // Only track the frame matching our current job (or adopt the first
-        // frame for the selected conversation when we have no job yet).
-        if (prev && data.job_id && data.job_id !== prev.id && data.conversation_urn && data.conversation_urn !== prev.conversation_urn) {
-          return prev;
-        }
+        if (prev && data.job_id && data.job_id !== prev.id) return prev;
         const next: BackfillJob = {
           id: data.id ?? data.job_id ?? prev?.id ?? "",
           conversation_urn: data.conversation_urn ?? prev?.conversation_urn ?? conversationUrn,
@@ -178,6 +182,21 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
     [conversations, conversationUrn],
   );
 
+  useEffect(() => {
+    if (!job || !isActive(job)) return;
+    let stopped = false;
+    const poll = setInterval(async () => {
+      try {
+        const res = await api.backfillStatus(conversationUrn);
+        const current = res.jobs.find(j => j.id === job.id);
+        if (stopped || !current || current.conversation_urn !== conversationUrn) return;
+        setJob(prev => prev?.id === current.id && isActive(prev) ? current : prev);
+        if (!isActive(current)) void loadSaved();
+      } catch { /* retry on next tick */ }
+    }, 1500);
+    return () => { stopped = true; clearInterval(poll); };
+  }, [conversationUrn, job?.id, job?.status, loadSaved]);
+
   const startBackfill = async () => {
     if (!conversationUrn) {
       onToast(copy.analysisSelectConversation);
@@ -195,23 +214,6 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
       });
       setJob(started);
       onToast(copy.analysisBackfillStarted);
-      // Poll until the job reaches a terminal state (SSE frames make this fast,
-      // but the poll covers missed frames).
-      const poll = setInterval(async () => {
-        try {
-          const res = await api.backfillStatus(conversationUrn);
-          const current = res.jobs.find((j) => j.id === started.id) ?? res.job;
-          if (current) setJob(current);
-          if (current && !isActive(current)) {
-            clearInterval(poll);
-            void loadSaved();
-          }
-        } catch {
-          /* keep polling */
-        }
-      }, 600);
-      // Safety: never leak the interval beyond 60s.
-      setTimeout(() => clearInterval(poll), 60_000);
     } catch (err) {
       onToast(err instanceof Error ? err.message : copy.analysisStartFailed);
     } finally {
@@ -316,11 +318,11 @@ export function AnalysisPanel({ conversations, onToast, backfillFrames, refreshT
             <select
               className="wb-select"
               value={conversationUrn}
-              onChange={(e) => setConversationUrn(e.target.value)}
+              onChange={(e) => onSelection(e.target.value)}
               aria-label={copy.analysisConversationAria}
               data-testid="backfill-conversation"
             >
-              {conversations.length === 0 ? <option value="">{copy.analysisNoConversations}</option> : null}
+              {!conversationUrn ? <option value="">{copy.analysisNoConversations}</option> : null}
               {conversations.map((c) => (
                 <option key={c.urn} value={c.urn}>
                   {c.title || c.native_id}

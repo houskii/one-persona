@@ -29,6 +29,8 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { executeShadow } from "./im-shadow-action.js";
 
 import {
   JSON_RPC_ERROR_CODES,
@@ -80,6 +82,8 @@ export const ACTIONS: ActionSpec[] = [
       properties: {
         conversation_urn: { type: "string" },
         reply_to_message_urn: { type: "string" },
+        root_message_urn: { type: "string" },
+        thread_urn: { type: "string" },
         text: { type: "string" },
       },
       required: ["conversation_urn", "text"],
@@ -102,7 +106,16 @@ export const ACTIONS: ActionSpec[] = [
   },
 ];
 
+const MARK_READ: ActionSpec = {
+  name: "mark_read", description: "Mark the selected conversation read through the displayed position after manual confirmation.",
+  transport: "http", risk_level: "medium",
+  args_schema: { type: "object", properties: { conversation_urn: { type: "string" }, position: { type: "integer" }, manual: { const: true } },
+    required: ["conversation_urn", "position", "manual"] },
+};
+
 export interface CookieWriteConfig {
+  im_shadow_python?: string;
+  im_shadow_module_dir?: string;
   /** Transport mode (`"http"` default, or `"cdp_browser"`). */
   mode?: WriteBridgeMode;
   /** Path to the cookie file (defaults to `~/.im-shadow/lark/web-cookies.json`). */
@@ -339,6 +352,8 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
           (runtime.config as Record<string, unknown>)[key] = value;
         };
         setIfUnset("mode", cfg.mode === "http" || cfg.mode === "cdp_browser" ? cfg.mode : undefined);
+        setIfUnset("im_shadow_python", applyString(cfg, "im_shadow_python"));
+        setIfUnset("im_shadow_module_dir", applyString(cfg, "im_shadow_module_dir"));
         setIfUnset("cookie_path", applyString(cfg, "cookie_path"));
         setIfUnset("gateway_base_url", applyString(cfg, "gateway_base_url"));
         setIfUnset("my_user_id", applyString(cfg, "my_user_id"));
@@ -362,12 +377,16 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
     },
 
     listActions(): ActionSpec[] {
-      return ACTIONS;
+      return usesShadow(runtime) ? [...ACTIONS, MARK_READ] : ACTIONS;
     },
 
     previewAction(name: string, args: Record<string, unknown>): ActionPreview {
       const conv = typeof args.conversation_urn === "string" ? args.conversation_urn : "(unknown conversation)";
       const warnings: string[] = [];
+      if (name === "mark_read") {
+        return { action: name, summary: "将此会话标为已读，截止位置 " + args.position,
+          target: { conversation_urn: conv }, warnings: ["确认后将同步修改飞书未读状态。"] };
+      }
       if (name === "react") {
         return {
           action: name,
@@ -404,6 +423,10 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
     async executeAction(params): Promise<unknown> {
       if (runtime.mode === "cdp_browser") {
         return executeCdp(runtime, bridgeFor, params);
+      }
+      if (usesShadow(runtime)) {
+        return executeShadow(runtime.config.im_shadow_python!, runtime.config.im_shadow_module_dir!,
+          runtime.config.cookie_path || defaultCookiePath(), params);
       }
       return executeHttp(runtime, params);
     },
@@ -494,7 +517,10 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
       };
       if (name === "reply_message") {
         const replyUrn = args.reply_to_message_urn ?? args.reply_to ?? args.quote_urn;
-        body.reply_to_message_id = urnTail(replyUrn, "message/") ?? replyUrn ?? null;
+        if (typeof replyUrn !== "string" || !replyUrn) throw new PluginRpcError(JSON_RPC_ERROR_CODES.invalidParams, "Missing reply target");
+        body.reply_to_message_id = urnTail(replyUrn, "message/") ?? replyUrn;
+        if (args.root_message_urn) body.root_id = urnTail(args.root_message_urn, "message/");
+        if (args.thread_urn) body.thread_id = urnTail(args.thread_urn, "thread/");
       }
       if (params.approval_id) body.approval_id = params.approval_id;
     } else if (name === "react") {
@@ -574,6 +600,10 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
     };
   }
 
+  function usesShadow(rt: CookieWriteRuntime): boolean {
+    return rt.mode === "http" && !rt.config.gateway_base_url && !!rt.config.im_shadow_python && !!rt.config.im_shadow_module_dir;
+  }
+
   async function healthHttp(rt: CookieWriteRuntime): Promise<{
     status: "ok" | "auth_required" | "degraded";
     message?: string;
@@ -588,6 +618,7 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
       mode: "http",
       cookie_path: cookiePath,
       gateway_configured: Boolean(rt.config.gateway_base_url),
+      ...(usesShadow(rt) ? { adapter: "im-shadow" } : {}),
     };
     if (!cookie || !isUsableCookie(cookie)) {
       return {
@@ -596,6 +627,10 @@ export function createCookieWriteRuntime(options: CookieWriteOptions = {}): Cook
         details: baseDetails,
         checked_at_ms: Date.now(),
       };
+    }
+    if (!rt.config.gateway_base_url && (!usesShadow(rt) || !existsSync(rt.config.im_shadow_python!) ||
+        !existsSync(join(rt.config.im_shadow_module_dir!, "lark_shadow", "actions.py")))) {
+      return { status: "degraded" as const, message: "Write adapter unavailable", details: baseDetails };
     }
     return {
       status: "ok" as const,

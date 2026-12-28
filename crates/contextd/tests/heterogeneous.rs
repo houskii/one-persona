@@ -770,6 +770,17 @@ async fn heterogeneous_wechat_allow_whitelist_rejected_and_lark_e2e() {
     // sort_timestamp DESC: wxid_grp (..05) before wxid_bob (..01).
     assert_eq!(convs[0]["native_id"], "wxid_grp");
     assert_eq!(convs[1]["native_id"], "wxid_bob");
+    for filter in [json!({"source_id":"wechat","limit":1}), json!({"limit":1})] {
+        let first = rpc(&socket_path, json!({"jsonrpc":"2.0","id":100,"method":"read.conversations.list","params":filter})).await;
+        let mut second = filter;
+        second["cursor"] = first["result"]["next_cursor"].clone();
+        assert!(second["cursor"].is_string(), "{first}");
+        let more = rpc(&socket_path, json!({"jsonrpc":"2.0","id":101,"method":"read.conversations.list","params":second})).await;
+        assert!(more["result"]["items"].as_array().unwrap().iter().any(|c| c["native_id"] == "wxid_bob"));
+        assert_eq!(more["result"]["has_more"], false);
+    }
+    let missing = rpc(&socket_path, json!({"jsonrpc":"2.0","id":102,"method":"read.conversations.list","params":{"source_id":"absent"}})).await;
+    assert!(missing["error"].is_object(), "{missing}");
 
     let resp = rpc(
         &socket_path,

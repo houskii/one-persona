@@ -74,6 +74,7 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">(() => readStoredTheme() ?? preferredTheme());
 
+  const [readMs, setReadMs] = useState<number[]>([]);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
@@ -151,7 +152,9 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
 
   const loadHealth = useCallback(async () => {
     try {
+      const start = performance.now();
       setHealth(await api.health());
+      setReadMs(old => [...old.slice(-59), Math.round(performance.now() - start)]);
     } catch {
       /* non-fatal */
     }
@@ -301,6 +304,22 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
     onSignedOut();
   };
 
+  // The macOS permission prompt can outlive the plugin handshake. Refresh
+  // the inbox once the read driver reports that its mirror has opened.
+  const waitingForRead = sources.some(s => pluginDots.some(p => p.id === s.read_driver && p.status === "auth_required"));
+  const wasWaiting = useRef(false);
+  useEffect(() => {
+    const recovered = wasWaiting.current && !waitingForRead;
+    wasWaiting.current = waitingForRead;
+    if (recovered) {
+      bumpRefresh();
+      void loadUnread();
+    }
+    if (!waitingForRead) return;
+    const timer = window.setInterval(() => void loadHealth(), 10000);
+    return () => window.clearInterval(timer);
+  }, [waitingForRead, bumpRefresh, loadHealth, loadUnread]);
+
   const channelOptions = useMemo(() => {
     const ids = new Set<string>(sources.map((s) => s.source_id));
     const tone = (id: string, index: number) => channelIconTone(id, index);
@@ -309,14 +328,16 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
     const opts: Array<{ id: string; label: string; sub: string; glyph: string; tone: string; tag: string; tagClass: string }> = [];
     for (const [index, id] of sorted.entries()) {
       const label = sourceLabel(id);
+      const reader = sources.find(s => s.source_id === id)?.read_driver;
+      const pending = pluginDots.some(p => p.id === reader && p.status === "auth_required");
       opts.push({
         id,
         label,
-        sub: sourceSubLabel(id),
+        sub: pending ? "数据源未就绪，请检查访问权限" : sourceSubLabel(id),
         glyph: glyph(id, label),
         tone: tone(id, index),
-        tag: copy.channelTagConnected,
-        tagClass: "pinned num",
+        tag: pending ? "等待授权" : copy.channelTagConnected,
+        tagClass: pending ? "muted" : "pinned num",
       });
     }
     opts.push({
@@ -329,7 +350,7 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
       tagClass: "",
     });
     return opts;
-  }, [sources]);
+  }, [sources, pluginDots]);
 
   const activeChannel = channelOptions.find((c) => c.id === channel) ?? channelOptions[channelOptions.length - 1]!;
 
@@ -479,6 +500,7 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
                   role="tab"
                   aria-selected={tab === t.id}
                   onClick={() => {
+                    if (t.id === "graph") setGraphInitialSubView(null);
                     setTab(t.id);
                     setHealthOpen(false);
                   }}
@@ -486,7 +508,7 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
                 >
                   <span>{t.label}</span>
                   {t.badge ? (
-                    <span className="space-unread-badge">{t.badge > 99 ? "99+" : t.badge}</span>
+                    <span className="space-unread-badge">{t.badge > 299 ? "299+" : t.badge}</span>
                   ) : null}
                 </button>
               ))}
@@ -516,6 +538,9 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
               </div>
               <span className="island-sep" aria-hidden="true" />
               <div className="stats" aria-label="运行概览">
+                {readMs.length > 0 && <span className="stat status-latency" title="最近 60 次健康检查的响应时间，95% 的请求在此时间内完成">
+                  <span>响应 P95</span><b>{[...readMs].sort((a,b) => a-b)[Math.ceil(readMs.length*0.95)-1]} ms</b>
+                </span>}
                 <span className="stat" title={copy.islandSources}>
                   <span>{copy.islandSources}</span>
                   <b>{sourceCount}</b>
@@ -600,6 +625,8 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
         <main className="app">
           {tab === "messages" ? (
             <Workbench
+              key={channel}
+              connected={isConnected}
               channel={channel}
               sources={sources.map((s) => s.source_id)}
               selectedUrn={selectedUrn}
@@ -614,7 +641,7 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
               rightCollapsed={rightCollapsed}
               onToggleLeft={() => setLeftCollapsed((v) => !v)}
               onToggleRight={() => setRightCollapsed((v) => !v)}
-              onOpenControl={() => setTab("control")}
+              onOpenControl={() => setHealthOpen(true)}
               onOpenIntel={() => {
                 setGraphInitialSubView("memories");
                 setTab("graph");
@@ -633,10 +660,13 @@ export function AppShell({ onSignedOut, createStreamClient }: AppShellProps) {
 
           {tab === "graph" ? (
             <GraphView
+              key={channel}
               onToast={showToast}
               refreshTick={refreshTick}
               focusTopic={focusTopic}
-              initialSubView={graphInitialSubView ?? undefined}
+              initialSubView={graphInitialSubView ?? "memories"}
+              initialChatUrn={graphInitialSubView ? selectedUrn : null}
+              channel={channel}
               onSelectNode={() => setFocusTopic(null)}
               onOpenConversation={(urn) => {
                 setSelectedUrn(urn);

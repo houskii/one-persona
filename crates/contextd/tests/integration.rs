@@ -518,3 +518,45 @@ async fn rate_limit_enforced_per_source() {
 
 #[allow(dead_code)]
 fn _assert_unused_types_in_scope(_: WriteMode) {}
+
+#[tokio::test]
+async fn explicit_mark_read_still_waits_for_approval_on_a_whitelisted_chat() {
+    let dir = temp_dir("manual-read");
+    let log = dir.join("exec.ndjson");
+    let state = ContextdState::new(
+        Arc::new(open_state_dir(&dir).unwrap()),
+        dir.clone(),
+        PluginHost::new(),
+    );
+    let manifest = mock_manifest(
+        "mock-write",
+        DriverRole::Write,
+        vec!["actions.list", "actions.preview", "actions.execute"],
+        log.to_str(),
+    );
+    state
+        .start_plugin_manifest(manifest, json!({"manual_read": true}))
+        .await
+        .unwrap();
+    let mut pol = policy(WritePolicyMode::AllowWhitelist, Some(WriteTransport::Http));
+    pol.whitelist_targets = vec![protocol_wire::WhitelistTarget::Urn(
+        Urn::new("op://demo-im/conversation/conv-1").unwrap(),
+    )];
+    state
+        .register_source(
+            binding("demo-im", None, Some("mock-write"), true, pol),
+            Some(WriteTransport::Http),
+        )
+        .await
+        .unwrap();
+    let mut req = action_request("demo-im", "read-once");
+    req.action = "mark_read".into();
+    req.args.remove("text");
+    req.args.insert("position".into(), json!(15));
+    req.args.insert("manual".into(), json!(true));
+    let result = state.request_action(req).await.unwrap();
+    assert_eq!(result.outcome, ActionOutcome::ApprovalRequired);
+    assert!(result.approval_id.is_some());
+    assert!(!log.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

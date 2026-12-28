@@ -247,6 +247,7 @@ name = "im-shadow-lark-read"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "md-5",
  "protocol-wire",
  "rusqlite",
  "serde",

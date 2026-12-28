@@ -22,7 +22,7 @@ import type { ContextItem, Conversation, GraphNode, TopicGraph } from "../api/ty
 import { AnalysisPanel, type BackfillFrameEvent } from "./AnalysisPanel";
 import { SafeLinkifiedText } from "./SafeText";
 import { TopicGraphView } from "./TopicGraph";
-import { cleanMemoryText, cleanMemoryTitle } from "./Workbench";
+import { belongsToChat, cleanMemoryText, cleanMemoryTitle } from "./Workbench";
 
 export interface GraphViewProps {
   onToast: (message: string) => void;
@@ -31,6 +31,8 @@ export interface GraphViewProps {
   focusTopic?: string | null;
   /** Optional sub-view requested by a jump link (e.g. from right context island). */
   initialSubView?: GraphSubView;
+  initialChatUrn?: string | null;
+  channel?: string;
   /** Jump back to Messages space with the given conversation selected. */
   onOpenConversation?: (urn: string) => void;
   /** Live `backfill.*` frames forwarded from the stream client (Phase 6B). */
@@ -50,7 +52,7 @@ function avatarTone(seed: string): string {
 }
 
 function memoryKind(item: ContextItem): MemoryKind {
-  const k = (item.kind ?? "").toLowerCase();
+  const k = String(item.ext?.curator?.digest_kind ?? item.tags?.find(t => t.startsWith("kind:"))?.slice(5) ?? item.kind).toLowerCase();
   if (k.includes("decision")) return "decision";
   if (k.includes("todo")) return "todo";
   if (k.includes("summary")) return "summary";
@@ -65,25 +67,45 @@ function memoryKindLabel(item: ContextItem): string {
   return copy.graphMemoryKindAll;
 }
 
+function memoryDate(item: ContextItem & { day?: string }) {
+  return item.day || isoDay(new Date(item.timestamp_ms));
+}
+
+function isoDay(date: Date, offset = 0) {
+  date.setDate(date.getDate() + offset);
+  return date.toLocaleDateString("sv-SE");
+}
+
 export function GraphView({
   onToast,
   refreshTick,
   onSelectNode,
   focusTopic,
   initialSubView,
+  initialChatUrn,
+  channel = "all",
   onOpenConversation,
   backfillFrames,
 }: GraphViewProps) {
   const [subView, setSubView] = useState<GraphSubView>(initialSubView ?? "graph");
-  const [graph, setGraph] = useState<TopicGraph>({ nodes: [], edges: [], updatedAtMs: 0 });
+  const [fullGraph, setGraph] = useState<TopicGraph>({ nodes: [], edges: [], updatedAtMs: 0 });
+  const graph = useMemo(() => {
+    if (channel === "all") return fullGraph;
+    const nodes = fullGraph.nodes.filter(n => n.sourceId === channel || n.sourceIds?.includes(channel));
+    const ids = new Set(nodes.map(n => n.id));
+    const edges = fullGraph.edges.filter(e => ids.has(e.from) && ids.has(e.to) && e.sourceIds?.includes(channel));
+    return { ...fullGraph, nodes, edges };
+  }, [channel, fullGraph]);
   const [graphLoading, setGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [selectedChatUrn, setSelectedChatUrn] = useState<string>("__all__");
+  const [selectedChatUrn, setSelectedChatUrn] = useState<string>(initialChatUrn ?? "__all__");
 
-  const [memories, setMemories] = useState<ContextItem[]>([]);
+  const [memories, setMemories] = useState<Array<ContextItem & { day?: string }>>([]);
   const [memLoading, setMemLoading] = useState(false);
   const [memError, setMemError] = useState<string | null>(null);
+  const [day, setDay] = useState(initialSubView === "memories" && !initialChatUrn ? isoDay(new Date()) : "");
+  const today = isoDay(new Date());
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<MemoryKind>("all");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -111,19 +133,24 @@ export function GraphView({
     setMemLoading(true);
     setMemError(null);
     try {
-      const page = await api.memories({
-        ...(search.trim() ? { query: search.trim() } : {}),
-        ...(kind !== "all" ? { kinds: kind } : {}),
-        limit: 100,
-      });
-      setMemories(page.items);
+      const [page, custom, history] = await Promise.all([
+        api.memories({ limit: 100 }),
+        api.customAnalyses({ limit: 100 }).catch(() => ({ items: [] })),
+        api.analyses({ limit: 100 }).catch(() => ({ items: [] })),
+      ]);
+      const records = [...(custom.items ?? []), ...(history.items ?? [])].map(a => ({
+        urn: a.id, source_id: a.source_id, kind: "summary", parent_urn: a.conversation_urn,
+        timestamp_ms: a.created_at_ms, day: "day" in a ? a.day : undefined, title: "instruction" in a ? a.instruction : a.day,
+        tags: "topics" in a ? a.topics : [], text: a.summary,
+      }));
+      setMemories([...page.items, ...records].sort((a,b) => b.timestamp_ms - a.timestamp_ms));
     } catch (err) {
       setMemError(err instanceof Error ? err.message : copy.graphMemoriesLoadFailed);
       setMemories([]);
     } finally {
       setMemLoading(false);
     }
-  }, [search, kind]);
+  }, []);
 
   useEffect(() => {
     void loadGraph();
@@ -143,7 +170,7 @@ export function GraphView({
   useEffect(() => {
     let cancelled = false;
     void api
-      .conversations({ limit: 200 })
+      .conversations({ limit: 200, ...(channel === "all" ? {} : {source_id: channel}) })
       .then((page) => {
         if (!cancelled) setConversations(page.items ?? []);
       })
@@ -153,7 +180,7 @@ export function GraphView({
     return () => {
       cancelled = true;
     };
-  }, [refreshTick]);
+  }, [refreshTick, channel]);
 
   const flushCurator = async () => {
     setFlushing(true);
@@ -188,40 +215,36 @@ export function GraphView({
     [conversations, selectedChatUrn],
   );
 
-  const filteredConversations = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return conversations;
-    return conversations.filter((c) =>
-      `${c.title} ${c.last_message_preview ?? ""}`.toLowerCase().includes(q),
-    );
-  }, [conversations, search]);
+  const inChannel = useMemo(() => memories.filter(m => channel === "all" ||
+    (m.parent_urn?.startsWith("op://") ? m.parent_urn.startsWith("op://" + channel + "/") : m.source_id === channel)),
+    [memories, channel]);
+  const dates = [...new Set(inChannel.map(memoryDate))].filter(d => d < today).sort().reverse().slice(0,2);
+  const scoped = useMemo(() => inChannel.filter(m => {
+    if (day && memoryDate(m) !== day) return false;
+    return selectedChatUrn === "__all__" || belongsToChat(m, selectedChatUrn);
+  }), [inChannel, day, selectedChatUrn]);
 
-  const filteredMemories = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return memories.filter((m) => {
-      if (kind !== "all" && memoryKind(m) !== kind) return false;
-      if (selectedChat && m.parent_urn && m.parent_urn !== selectedChat.urn) {
-        const hay = `${m.title ?? ""} ${m.text}`.toLowerCase();
-        if (!hay.includes(selectedChat.title.toLowerCase())) return false;
-      }
-      if (!q) return true;
-      return `${m.title ?? ""} ${m.text} ${(m.tags ?? []).join(" ")}`.toLowerCase().includes(q);
-    });
-  }, [memories, kind, search, selectedChat]);
+  const query = search.trim().toLowerCase();
+  const matchesText = (m: ContextItem) => [m.title, m.text, ...m.tags ?? [], ...(m.actors ?? []).map(a => a.name)]
+    .join(" ").toLowerCase().includes(query);
+  const matchesKind = (m: ContextItem) => kind === "all" || memoryKind(m) === kind;
+  const filteredConversations = conversations.filter(c =>
+    subView !== "memories" ? c.title.toLowerCase().includes(query) : inChannel.some(m => belongsToChat(m, c.urn) && matchesKind(m)
+      && (!day || memoryDate(m) === day) && (matchesText(m) || c.title.toLowerCase().includes(query)))
+      );
+  const filteredMemories = scoped.filter(m => matchesKind(m) && (matchesText(m) || selectedChat?.title.toLowerCase().includes(query)));
+  const kindCounts: Record<MemoryKind, number> = { all: scoped.length, summary: 0, decision: 0, todo: 0 };
+  for (const m of scoped) {
+    const k = memoryKind(m);
+    if (k !== "all") kindCounts[k]++;
+  }
 
-  const kindCounts = useMemo(() => {
-    const counts: Record<MemoryKind, number> = { all: memories.length, summary: 0, decision: 0, todo: 0 };
-    for (const m of memories) {
-      const k = memoryKind(m);
-      if (k !== "all") counts[k] += 1;
-    }
-    return counts;
-  }, [memories]);
-
+  const emptyDate = subView === "memories" && !memLoading && !memError && selectedChatUrn === "__all__"
+    && !filteredConversations.length && !filteredMemories.length;
   const subTabs: Array<{ id: GraphSubView; label: string }> = [
+    { id: "memories", label: "话题纪要" },
     { id: "graph", label: copy.graphSubGraph },
-    { id: "memories", label: copy.graphSubMemories },
-    { id: "analysis", label: copy.graphSubAnalysis },
+    { id: "analysis", label: "历史补分析" },
   ];
 
   return (
@@ -233,7 +256,7 @@ export function GraphView({
             <div className="intel-title-block">
               <h1>{copy.graphTitle}</h1>
               <p className="analysis-meta num" data-testid="graph-stats">
-                {statsLine}
+                {subView === "graph" ? statsLine : (day || "全部日期") + " · " + filteredMemories.length + " 条纪要"}
               </p>
             </div>
             <div className="analysis-segments" role="tablist" aria-label={copy.graphSubTabsAria} data-testid="graph-subtabs">
@@ -251,6 +274,19 @@ export function GraphView({
               ))}
             </div>
           </div>
+          {subView === "memories" && <div className="analysis-date-bar">
+            <div className="analysis-date-pills">
+              {[today, ...dates, ""].map(d =>
+                <button type="button" key={d} aria-pressed={day === d} onClick={() => setDay(d)}>
+                  {d === today ? "今天" : d ? d.slice(5).replace("-", "/") : "全部"}
+                </button>)}
+            </div>
+            <div className="analysis-date-nav">
+              <button className="workbench-action icon-sq" aria-label="更早一天" onClick={() => setDay(isoDay(new Date((day || today) + "T12:00"), -1))}>‹</button>
+              <input type="date" aria-label="选择分析日期" value={day} max={today} onChange={e => setDay(e.target.value)} />
+              <button className="workbench-action icon-sq" aria-label="更新一天" disabled={!day || day >= today} onClick={() => setDay(isoDay(new Date(day + "T12:00"), 1))}>›</button>
+            </div>
+          </div>}
           <div className="workbench-actions">
             <button
               type="button"
@@ -288,7 +324,7 @@ export function GraphView({
             <div className="analysis-sidebar-head">
               <div className="analysis-sidebar-title">
                 <h2>按会话聚合</h2>
-                <span className="card-tag num">{conversations.length} 个会话</span>
+                <span className="card-tag num">{filteredConversations.length} 个会话</span>
               </div>
               <input
                 type="search"
@@ -324,7 +360,13 @@ export function GraphView({
               </div>
             </div>
 
-            <ul className="analysis-chat-list">
+            {emptyDate ? <>
+              <p className="empty" role="status">{query || kind !== "all" ? "没有匹配的会话" : day ? (day === today ? "今天" : day) + "没有分析记录" : "还没有分析记录"}</p>
+              <div className="analysis-roster-empty-actions">
+                {dates[0] && day !== dates[0] && <button className="workbench-action" onClick={() => setDay(dates[0]!)}>查看 {dates[0].slice(5).replace("-", "/")}</button>}
+                <button className="workbench-action" onClick={() => { setDay(""); setKind("all"); setSearch(""); }}>查看全部会话</button>
+              </div>
+            </> : <ul className="analysis-chat-list">
               <li>
                 <button
                   type="button"
@@ -338,13 +380,13 @@ export function GraphView({
                   <span style={{ minWidth: 0 }}>
                     <span className="analysis-chat-top">
                       <span className="analysis-chat-name">全部会话聚合</span>
-                      <span className="chat-time num">{memories.length}</span>
+                      <span className="chat-time num">{inChannel.filter(m => !day || memoryDate(m) === day).length}</span>
                     </span>
                     <span className="analysis-chat-preview">跨会话统一视角查看图谱与纪要</span>
                   </span>
                 </button>
               </li>
-              {filteredConversations.slice(0, 60).map((c) => (
+              {filteredConversations.map((c) => (
                 <li key={c.urn}>
                   <button
                     type="button"
@@ -366,10 +408,11 @@ export function GraphView({
                   </button>
                 </li>
               ))}
-            </ul>
+            </ul>}
           </aside>
 
           <section className="analysis-workspace" aria-label="会话分析">
+            {emptyDate ? <p className="empty" data-testid="graph-subview-memories">选择会话查看分析。</p> : <>
             <header className="analysis-workspace-head">
               <div className="analysis-workspace-chat">
                 <span className="analysis-chat-avatar">
@@ -393,10 +436,9 @@ export function GraphView({
                 <button
                   type="button"
                   className="workbench-action"
-                  onClick={() => void flushCurator()}
-                  disabled={flushing}
+                  onClick={() => setSubView("analysis")}
                 >
-                  {flushing ? copy.graphFlushing : "立即分析"}
+                  自定义分析
                 </button>
                 {selectedChat && onOpenConversation ? (
                   <button
@@ -407,13 +449,7 @@ export function GraphView({
                     打开会话
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="workbench-action"
-                  onClick={() => setSubView("analysis")}
-                >
-                  历史补分析
-                </button>
+
               </div>
             </header>
 
@@ -482,7 +518,7 @@ export function GraphView({
                       <article className="analysis-card" key={m.urn} data-testid="memory-card">
                         <div className="analysis-head">
                           <div className="record-head-left">
-                            <span className="analysis-period num">{relativeTime(m.timestamp_ms)}</span>
+                            <span className="analysis-period num">{m.day || relativeTime(m.timestamp_ms)}</span>
                             <span className="tag pinned">{memoryKindLabel(m)}</span>
                             <span className="tag">{sourceShortLabel(m.source_id)}</span>
                           </div>
@@ -521,12 +557,15 @@ export function GraphView({
               <div className="analysis-subview" role="tabpanel" aria-label={copy.graphSubAnalysis} data-testid="graph-subview-analysis">
                 <AnalysisPanel
                   conversations={conversations}
+                  selectedUrn={selectedChatUrn === "__all__" ? undefined : selectedChatUrn}
+                  onSelection={setSelectedChatUrn}
                   onToast={onToast}
                   {...(backfillFrames ? { backfillFrames } : {})}
                   refreshTick={refreshTick}
                 />
               </div>
             ) : null}
+            </>}
           </section>
         </div>
       </div>

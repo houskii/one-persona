@@ -282,9 +282,10 @@ describe("MR review executor process-group teardown", () => {
         script,
         [
           "#!/bin/sh",
-          `echo $$ >> ${pidFile}`,
-          // Fork a grandchild in the same process group that would outlive us.
-          `(echo $$ >> ${pidFile}; sleep 60) &`,
+          // In a POSIX subshell $$ is still the parent shell PID. Capture
+          // the actual child via $! and record both PIDs in one write.
+          "sleep 60 &",
+          `echo "$$ $!" > "${pidFile}"`,
           // Keep the direct child alive too.
           "sleep 60",
         ].join("\n"),
@@ -293,7 +294,7 @@ describe("MR review executor process-group teardown", () => {
       const result = await spawnMrExecutor({
         command: "/bin/sh",
         args: [script],
-        timeoutMs: 300,
+        timeoutMs: 1000,
       });
       expect(result.exitCode).toBeNull();
       // Give the filesystem a brief moment to flush the grandchild's PID.
@@ -302,7 +303,7 @@ describe("MR review executor process-group teardown", () => {
         .split(/\s+/)
         .map((x) => Number.parseInt(x, 10))
         .filter((n) => Number.isFinite(n) && n > 0);
-      expect(pids.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(pids).size).toBe(2);
       for (const pid of pids) {
         // Signal 0 probe: the process must be gone (ESRCH), NOT alive.
         let alive = true;

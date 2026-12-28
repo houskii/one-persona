@@ -603,3 +603,44 @@ describe("Curator clean topic extraction (Phase 7A)", () => {
     expect(tokenizeTopics(nasty)).toEqual([]);
   });
 });
+
+it("persists scoped dashboard rules, matches at most once and ignores own messages", async () => {
+  const stateDir = tempDir("dashboard-rule-");
+  const gateway = new InMemoryGateway();
+  const engine = new AutoReplyEngine({gateway,stateDir});
+  const message = makeMessage({sourceId:"lark", nativeId:"m4",text:"help me"});
+  const rule = { id:"test", conversation:message.conversation_urn, keyword:"help", text:"ok", enabled:true, mode:"template" };
+  engine.saveDashboard({revision:0,enabled:true,limit:1,items:[rule,{...rule,id:"also",keyword:"me"}]});
+  await engine.stop();
+  const restored = new AutoReplyEngine({gateway,stateDir});
+  const emit = (id:string, m:typeof message) => restored.handleEvent({...makeMessageEvent({eventId:id,sourceId:"lark",message:m}),seq:1});
+  await emit("past",message);
+  message.timestamp_ms = Date.now();
+  await emit("self",{...message,is_mine:true});
+  await emit("other",{...message,conversation_urn:"op://lark/conversation/other"});
+  expect(gateway.actionRequests).toHaveLength(0);
+  await Promise.all([emit("match",message), emit("capped",message)]);
+  await emit("over-limit",message);
+  expect(gateway.actionRequests).toHaveLength(1);
+  expect(gateway.actionRequests[0]?.args?.reply_to_message_urn).toBe(message.urn);
+  await restored.stop();
+});
+
+it("only matches a real direct mention and replies to its parent in the original topic", async () => {
+  const gateway = new InMemoryGateway();
+  const engine = new AutoReplyEngine({gateway,stateDir:tempDir("mention-")});
+  const message = makeMessage({sourceId:"lark", nativeId:"103", text:"@我 @所有人 什么时候发布？"});
+  engine.saveDashboard({revision:0,enabled:true,limit:1,items:[{id:"mention",conversation:message.conversation_urn,
+    keyword:"",mentionOnly:true,text:"周五",enabled:true,mode:"template"}]});
+  const emit = (id:string,is_mine:boolean,mentioned_me:boolean) => engine.handleEvent({
+    ...makeMessageEvent({eventId:id,sourceId:"lark",message:{...message,timestamp_ms:Date.now(),is_mine,
+      ext:{ lark:{mentioned_me,root_id:"101"} },reply_to_urn:"op://lark/message/102"}}),seq:1});
+  await emit("text",false,false);
+  await emit("mine",true,true);
+  expect(gateway.actionRequests).toHaveLength(0);
+  await emit("direct",false,true);
+  expect(gateway.actionRequests).toMatchObject([{action:"reply_message",args:{
+    reply_to_message_urn:message.urn,root_message_urn:"op://lark/message/101",text:"周五",
+  }}]);
+  await engine.stop();
+});

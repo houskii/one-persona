@@ -19,3 +19,4 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "signal"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 hex = "0.4"
+md-5 = "0.10"

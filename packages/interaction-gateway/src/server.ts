@@ -14,6 +14,7 @@ import type { Socket } from "node:net";
 import {
   GATEWAY_ERROR_CODES,
   parseStreamSubscription,
+  replyTarget,
   TOKEN_SCOPES,
   type ActionResult,
   type ApprovalRecord,
@@ -364,6 +365,7 @@ export class InteractionGatewayServer {
     this.route("GET", "/api/v1/conversations/:urn/messages", (ctx, p) => this.handleMessages(ctx, p));
     this.route("GET", "/api/v1/actors/search", (ctx, p) => this.handleActorsSearch(ctx, p));
     this.route("GET", "/api/v1/graph", (ctx, p) => this.handleGraph(ctx, p));
+    this.route("GET", "/api/v1/avatar", (ctx, p) => this.handleAvatar(ctx, p));
     this.route("GET", "/api/v1/media", (ctx, p) => this.handleMedia(ctx, p));
 
     // ---- Memory ----------------------------------------------------------
@@ -420,6 +422,25 @@ export class InteractionGatewayServer {
 
     // ---- AMA Q&A + MR review (Phase 6C) ---------------------------------
     // NOTE: static/prefix routes MUST precede `/api/v1/ama/runs/:id`.
+    this.route("GET", "/api/v1/auto-reply/config", (ctx, p) => {
+      requireScopes(p, [["context:read"]]);
+      sendSuccess(ctx.res, this.requireOrchestrator().autoReply.dashboardConfig());
+    });
+    this.route("PATCH", "/api/v1/auto-reply/config", async (ctx, p) => {
+      requireScopes(p, [["context:read"]]);
+      requireScopes(p, [["action:policy"]]);
+      const engine = this.requireOrchestrator().autoReply;
+      const body = await readJsonObject(ctx.req);
+      try {
+        if (!Array.isArray(body.items) || body.items.some(r => typeof r?.conversation !== "string"
+          || !r.conversation.startsWith("op://lark/conversation/"))) {
+          throw new Error("unsupported conversation");
+        }
+        sendSuccess(ctx.res, engine.saveDashboard(body));
+      } catch {
+        throw ApiError.invalidRequest("保存失败，请检查规则是否重复或刷新后重试。");
+      }
+    });
     this.route("GET", "/api/v1/ama/config", (ctx, p) => this.handleAmaConfigGet(ctx, p));
     this.route("PATCH", "/api/v1/ama/config", (ctx, p) => this.handleAmaConfigPatch(ctx, p));
     this.route("GET", "/api/v1/ama/harnesses", (ctx, p) => this.handleAmaHarnesses(ctx, p));
@@ -1007,6 +1028,41 @@ export class InteractionGatewayServer {
     ctx.res.end(decoded);
   }
 
+  private async handleAvatar(ctx: HttpContext, principal: Principal | null): Promise<void> {
+    requireScopes(principal, [["context:read"]]);
+    const key = qs(ctx.query, "key");
+    if (!key || !/^[a-zA-Z0-9_-]{1,200}$/.test(key)) throw ApiError.invalidRequest("Invalid avatar key");
+    // Same fixed public CDN as the legacy dashboard. No cookies or redirects.
+    const url = "https://s1-imfile.feishucdn.com/static-resource/v1/" + key +
+      "~?image_size=72x72&cut_type=&quality=&format=webp&sticker_format=.webp";
+    const limit = 512 * 1024;
+    try {
+      const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(5000) });
+      const mime = response.headers.get("content-type")?.split(";")[0]?.toLowerCase() ?? "";
+      if (!response.ok || !SAFE_IMAGE_MIMES.has(mime) || !response.body ||
+        Number(response.headers.get("content-length")) > limit) {
+        await response.body?.cancel();
+        throw ApiError.notFound("Avatar unavailable");
+      }
+      const reader = response.body.getReader();
+      const parts: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        size += chunk.value.byteLength;
+        if (size > limit) { await reader.cancel(); throw ApiError.notFound("Avatar unavailable"); }
+        parts.push(chunk.value);
+      }
+      if (!size) throw ApiError.notFound("Avatar unavailable");
+      ctx.res.writeHead(200, { "Content-Type": mime, "Content-Length": size, "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox", "Cache-Control": "private, max-age=86400" });
+      ctx.res.end(Buffer.concat(parts));
+    } catch {
+      throw ApiError.notFound("Avatar unavailable");
+    }
+  }
+
   private handleGraph(ctx: HttpContext, principal: Principal | null): void {
     requireScopes(principal, [["context:read"]]);
     const graph = this.orchestrator?.curator.getGraph() ?? { nodes: [], edges: [], updatedAtMs: 0 };
@@ -1129,6 +1185,26 @@ export class InteractionGatewayServer {
     }
     const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
     try {
+      if (sourceId === "lark" && action === "reply_message") {
+        requireScopes(p, [["context:read"]]);
+        const parent = args.reply_to_message_urn ?? args.reply_to ?? args.quote_urn;
+        if (typeof args.conversation_urn !== "string" || typeof parent !== "string" ||
+          !args.conversation_urn.startsWith("op://lark/conversation/") || !parent.startsWith("op://lark/message/")) {
+          throw ApiError.invalidRequest("请指定有效的会话和原消息。");
+        }
+        const { message } = await this.contextd.getMessage({ source_id: sourceId, conversation_id: args.conversation_urn, message_id: parent });
+        if (message.urn !== parent || message.source_id !== sourceId || message.conversation_urn !== args.conversation_urn ||
+          !["normal", "edited"].includes(message.status) || message.content_type === "system") {
+          throw ApiError.invalidRequest("原消息已失效或不属于当前会话。");
+        }
+        const target = replyTarget(message);
+        if ((args.root_message_urn && args.root_message_urn !== target.root_message_urn) ||
+          (args.thread_urn && args.thread_urn !== target.thread_urn)) throw ApiError.invalidRequest("回复话题已变化，请重新选择。");
+        Object.assign(args, target);
+      }
+      if (action === "mark_read" && (args.manual !== true || !Number.isSafeInteger(args.position) || Number(args.position) < 0)) {
+        throw ApiError.invalidRequest("需要手动选择标为已读的位置。");
+      }
       const result: ActionResult = await this.contextd.requestAction({
         source_id: sourceId,
         action,
@@ -1697,6 +1773,7 @@ export class InteractionGatewayServer {
       : undefined;
     try {
       const res = await orch.agentChat.send({
+        ...(typeof body.anchor_urn === "string" && body.anchor_urn ? { anchor_urn: body.anchor_urn } : {}),
         conversation_urn: conversationUrn,
         message,
         ...(typeof body.source_id === "string" && body.source_id ? { source_id: body.source_id } : {}),
