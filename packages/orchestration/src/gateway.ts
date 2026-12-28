@@ -24,6 +24,8 @@ import type {
 } from "@one-persona/protocol";
 
 export interface PullEventsParams {
+  since_ms?: number;
+  until_ms?: number;
   after_cursor?: string | null;
   limit?: number;
 }

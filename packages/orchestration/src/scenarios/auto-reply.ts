@@ -117,6 +117,16 @@ export function deterministicIdempotencyKey(ruleId: string, eventId: string): st
 const STATE_FILE = "auto-reply.json";
 
 export interface DashboardRule {
+  name?: string;
+  scope?: "include" | "exclude" | "all";
+  senders?: string[];
+  chats?: string[];
+  agent?: "codex" | "llm-api";
+  context?: number;
+  cooldown?: number;
+  delay?: number;
+  suffix?: string;
+  brief?: boolean;
   id: string;
   conversation: string;
   keyword: string;
@@ -126,17 +136,33 @@ export interface DashboardRule {
   enabled: boolean;
 }
 
-function dashboardRule(input: unknown): DashboardRule {
+export function dashboardRule(input: unknown): DashboardRule {
   const r = input as DashboardRule;
+  if (r?.scope !== undefined) {
+    if (!["all","include","exclude"].includes(r.scope) || r.conversation !== "" || r.mentionOnly ||
+        ![r.senders,r.chats].every(ids => Array.isArray(ids) && ids.length <= 500 && ids.every(id => typeof id === "string" && /^[0-9]{1,32}$/.test(id))) ||
+        (r.scope !== "all" && !r.senders?.length && !r.chats?.length)) throw Error("invalid private scope");
+  }
+  for (const [key,max] of [["context",60],["cooldown",86400],["delay",86400]] as const) {
+    const n = r?.[key];
+    if (n !== undefined && (!Number.isInteger(n) || n < 0 || n > max)) throw Error("invalid bounds");
+  }
   if (!r || typeof r.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(r.id)
-    || typeof r.conversation !== "string" || !/^op:\/\/[a-zA-Z0-9_-]+\/conversation\/[a-zA-Z0-9_-]{1,128}$/.test(r.conversation)
-    || typeof r.keyword !== "string" || (r.mentionOnly !== true && !r.keyword.trim()) || r.keyword.length > 120
+    || typeof r.conversation !== "string" || !r.scope && !/^op:\/\/[a-zA-Z0-9_-]+\/conversation\/[a-zA-Z0-9_-]{1,128}$/.test(r.conversation)
+    || typeof r.keyword !== "string" || (!r.scope && r.mentionOnly !== true && !r.keyword.trim()) || r.keyword.length > 120
     || typeof r.text !== "string" || !r.text.trim() || r.text.length > 4000
     || (r.mentionOnly !== undefined && typeof r.mentionOnly !== "boolean")
+    || (r.name !== undefined && (typeof r.name !== "string" || r.name.length > 100))
+    || (r.suffix !== undefined && (typeof r.suffix !== "string" || r.suffix.length > 500))
+    || (r.brief !== undefined && typeof r.brief !== "boolean")
+    || (r.agent !== undefined && !["codex","llm-api"].includes(r.agent))
     || !["template", "agent"].includes(r.mode) || typeof r.enabled !== "boolean") {
     throw new Error("invalid scoped auto-reply rule");
   }
-  return { ...(r.mentionOnly ? { mentionOnly: true } : {}), id: r.id, conversation: r.conversation, keyword: r.keyword.trim(), mode: r.mode, text: r.text.trim(), enabled: r.enabled };
+  return {
+    ...(r.scope ? {scope:r.scope, senders:[...r.senders!], chats:[...r.chats!]} : {}),
+    name:r.name, context:r.context, cooldown:r.cooldown, delay:r.delay, agent:r.agent, suffix:r.suffix, brief:r.brief,
+    ...(r.mentionOnly ? { mentionOnly: true } : {}), id: r.id, conversation: r.conversation, keyword: r.keyword.trim(), mode: r.mode, text: r.text.trim(), enabled: r.enabled };
 }
 
 export class AutoReplyEngine {
@@ -157,7 +183,25 @@ export class AutoReplyEngine {
   private readonly rules = new Map<string, AutoReplyRule>();
   /** Dedupe across restarts: `${idempotencyKey}` -> proposal record. */
   private readonly processed = new Map<string, AutoReplyProposalRecord>();
-  private readonly eventQueue: Promise<void>[] = [];
+  private readonly pending = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly running = new Set<Promise<void>>();
+  private cancelPending(chat: string) {
+    clearTimeout(this.pending.get(chat));
+    this.pending.delete(chat);
+  }
+  private async allowsPrivate(setting: DashboardRule, m: Message) {
+    if (!setting.scope || m.source_id !== "lark" || !m.text.trim() || m.text.trimStart().startsWith("/") ||
+        m.content_type !== "text" || !/^\d+$/.test(m.sender.id) || m.sender.id === "1") return false;
+    const selected = setting.senders!.includes(m.sender.id) || setting.chats!.includes(nativeConversationId(m.conversation_urn));
+    if (setting.scope !== "all" && (setting.scope === "include") !== selected) return false;
+    const page = await this.gateway.listConversations({ source_id:m.source_id, limit:200 }).catch(() => null);
+    return page?.items.some(c => c.urn === m.conversation_urn && c.kind === "dm" && c.source_id === m.source_id) === true;
+  }
+  private async alreadyAnswered(m: Message) {
+    const page = await this.gateway.listMessages({source_id:m.source_id,conversation_id:m.conversation_urn,limit:80}).catch(() => null);
+    return !page || !page.items.some(x => x.urn === m.urn) ||
+      page.items.some(x => x.conversation_urn === m.conversation_urn && x.is_mine && x.timestamp_ms >= m.timestamp_ms);
+  }
 
   constructor(options: AutoReplyOptions) {
     this.gateway = options.gateway;
@@ -184,13 +228,14 @@ export class AutoReplyEngine {
     this.enabled = config.enabled;
     this.limit = config.limit;
     this.effectiveAt = config.effectiveAt;
+    for (const chat of this.pending.keys()) this.cancelPending(chat);
     this.dashboardRules.clear();
     for (const r of items) {
       const id = "dashboard-" + r.id;
       this.dashboardRules.set(id, {
-        id, enabled: r.enabled, keywords: [r.keyword], sourceIds: [new URL(r.conversation).hostname], conversationUrns: [r.conversation],
+        id, enabled: r.enabled, keywords: [r.keyword], sourceIds: [r.scope ? "lark" : new URL(r.conversation).hostname], conversationUrns: r.scope ? [] : [r.conversation],
         ignoreMine: true, action: "reply_message",
-        reply: r.mode === "template" ? {mode: "template", template: r.text} : {mode: "agent", agentId: "llm-api", prompt: r.text + "\n{{text}}"},
+        reply: r.mode === "template" ? {mode: "template", template: r.text} : {mode: "agent", agentId: r.agent ?? "llm-api", prompt: r.text + (r.brief ? "\n用简短的一句话回复。" : "") + "\n{{text}}"},
       });
     }
   }
@@ -206,7 +251,7 @@ export class AutoReplyEngine {
     }
     const items = input.items.map(dashboardRule);
     if (new Set(items.map(r => r.id)).size !== items.length ||
-      new Set(items.map(r => r.conversation + "/" + r.keyword.toLowerCase())).size !== items.length) {
+      new Set(items.map(r => (r.scope ? r.id : r.conversation) + "/" + r.keyword.toLowerCase())).size !== items.length) {
       throw new Error("duplicate auto-reply rule");
     }
     const next = { items, revision: this.revision + 1, enabled: input.enabled, limit: input.limit, effectiveAt: this.now() };
@@ -253,6 +298,7 @@ export class AutoReplyEngine {
     if (event.type !== "message.created") return [];
     const message = extractMessageFromEvent(event);
     if (!message) return [];
+    if (message.is_mine) this.cancelPending(message.conversation_urn);
     const summaries: AutoReplySummary[] = [];
     const managedRules = new Set(this.dashboardRules.values());
     for (const rule of [...this.rules.values(), ...managedRules]) {
@@ -262,7 +308,9 @@ export class AutoReplyEngine {
       if (rule.conversationUrns && rule.conversationUrns.length > 0 && !rule.conversationUrns.includes(message.conversation_urn)) continue;
       const setting = managedRules.has(rule) ? this.dashboard.find(r => "dashboard-" + r.id === rule.id) : undefined;
       if (setting?.mentionOnly && message.ext?.[message.source_id]?.mentioned_me !== true) continue;
-      const match = setting?.mentionOnly && !setting.keyword ? { mode: "keyword" as const, prompt: message.text } : matchRule(rule, message);
+      if (setting && !this.enabled) continue;
+      if (setting?.scope && !await this.allowsPrivate(setting, message)) continue;
+      const match = (setting?.mentionOnly || setting?.scope) && !setting.keyword ? { mode: "keyword" as const, prompt: message.text } : matchRule(rule, message);
       if (!match) continue;
       const managed = managedRules.has(rule);
       if (managed) {
@@ -274,10 +322,35 @@ export class AutoReplyEngine {
         const cutoff = this.now() - 3_600_000;
         for (const record of this.processed.values()) {
           if (!record.ruleId.startsWith("dashboard-")) continue;
+          if (setting?.cooldown && record.ruleId === rule.id && record.conversationUrn === message.conversation_urn &&
+            this.now() - record.createdAtMs < setting.cooldown * 1000) return summaries;
           if (record.eventId === event.event_id) return summaries;
           if (record.createdAtMs > cutoff) used++;
         }
         if (used >= this.limit || this.drafting.has(event.event_id)) break;
+        if (setting?.delay) {
+          const chat = message.conversation_urn;
+          this.cancelPending(chat);
+          const timer = setTimeout(() => {
+            if (this.pending.get(chat) !== timer) return;
+            this.pending.delete(chat);
+            const used = [...this.processed.values()].filter(r => r.ruleId.startsWith("dashboard-") && r.createdAtMs > this.now() - 3600000).length;
+            if (used + this.drafting.size >= this.limit) return;
+            this.drafting.add(event.event_id);
+            const task = (async () => {
+              if (!await this.alreadyAnswered(message) && this.dashboardRules.get(rule.id) === rule) {
+                await this.proposeReply(rule, event, message, match, true);
+              }
+            })().catch(() => {}).finally(() => {
+              this.drafting.delete(event.event_id);
+              this.running.delete(task);
+            });
+            this.running.add(task);
+          }, setting.delay * 1000);
+          timer.unref();
+          this.pending.set(chat,timer);
+          break;
+        }
         this.drafting.add(event.event_id);
       }
       try {
@@ -322,9 +395,10 @@ export class AutoReplyEngine {
       };
     }
 
+    const setting = managed ? this.dashboard.find(r => "dashboard-" + r.id === rule.id) : undefined;
     let replyText: string;
     try {
-      replyText = await this.draftReply(rule, message, match);
+      replyText = await this.draftReply(rule, message, match, setting) + (setting?.suffix ?? "");
     } catch (err) {
       // A failed draft MUST NEVER become a chat message. Record the failure
       // and return early without ever calling `gateway.requestAction`.
@@ -383,6 +457,7 @@ export class AutoReplyEngine {
     }
     const action = rule.action ?? "reply_message";
     // Do not submit a draft after the user disabled or changed its rule.
+    if (setting && (setting.delay || setting.scope || rule.reply.mode === "agent") && await this.alreadyAnswered(message)) return null;
     if (managed && this.dashboardRules.get(rule.id) !== rule) return null;
     const args: Record<string, unknown> = {
       conversation_urn: message.conversation_urn,
@@ -494,6 +569,7 @@ export class AutoReplyEngine {
     rule: AutoReplyRule,
     message: Message,
     match: { mode: AutoReplyMode; command?: string; prompt?: string },
+    setting?: DashboardRule,
   ): Promise<string> {
     const reply = rule.reply;
     if (reply.mode === "template") {
@@ -510,7 +586,7 @@ export class AutoReplyEngine {
     }
     // Agent draft: prefer the rule's agentId, then the pool default.
     const promptTemplate = reply.prompt;
-    const prompt = await topicPrompt(this.gateway, message) + renderTemplate(promptTemplate, {
+    const prompt = (setting?.context === 0 ? "" : await topicPrompt(this.gateway, message, setting?.context)) + renderTemplate(promptTemplate, {
       text: message.text,
       sender: actorLabel(message.sender),
       senderId: message.sender.id,
@@ -524,7 +600,7 @@ export class AutoReplyEngine {
       throw new Error("agentPool is not configured for agent-mode auto-reply");
     }
     const preferred = reply.agentId ?? this.defaultAgentId;
-    // A dashboard rule must never fall back to a host CLI for incoming chat text.
+    // Use only the explicitly configured adapter for dashboard rules.
     const run = rule.reply.mode === "agent" && rule.reply.agentId
       ? this.agentPool.run.bind(this.agentPool) : this.agentPool.runPreferred.bind(this.agentPool);
     const result = await run(preferred, {
@@ -555,7 +631,9 @@ export class AutoReplyEngine {
   }
 
   async stop(): Promise<void> {
-    await Promise.allSettled(this.eventQueue);
+    for (const chat of this.pending.keys()) this.cancelPending(chat);
+    this.dashboardRules.clear();
+    await Promise.allSettled(this.running);
   }
 }
 

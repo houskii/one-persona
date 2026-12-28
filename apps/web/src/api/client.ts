@@ -174,6 +174,19 @@ function qs(params: Record<string, string | number | undefined | null>): string 
   return s ? `?${s}` : "";
 }
 
+// The top bar, conversation list and intelligence panel frequently request
+// the same page in the same tick. Share only active requests in this session.
+const rosterReads = new Map<string, Promise<Page<Conversation>>>();
+function loadRoster(params: {source_id?: string; query?: string; kind?: string; cursor?: string; limit?: number} = {}) {
+  const path = "/api/v1/conversations" + qs(params);
+  const key = JSON.stringify([getCsrfToken(),path]);
+  const active = rosterReads.get(key);
+  if (active) return active;
+  const request = apiPage<Conversation>(path).finally(() => rosterReads.delete(key));
+  rosterReads.set(key, request);
+  return request;
+}
+
 export const api = {
   // ---- Auth -----------------------------------------------------------
   session: () => apiRequest<SessionInfo>("/api/v1/auth/session"),
@@ -195,16 +208,17 @@ export const api = {
   // ---- Context read ---------------------------------------------------
   sources: () => apiRequest<{ items: SourceInfo[] }>("/api/v1/sources"),
   plugins: () => apiRequest<{ items: PluginInfo[] }>("/api/v1/plugins"),
-  conversations: (params: { source_id?: string; query?: string; kind?: string; cursor?: string; limit?: number } = {}) =>
-    apiPage<Conversation>(`/api/v1/conversations${qs(params)}`),
+  conversations: loadRoster,
   messages: (
     urn: string,
     params: { source_id?: string; before_cursor?: string; after_cursor?: string; limit?: number } = {},
   ) => apiPage<Message>(`/api/v1/conversations/${encodeURIComponent(urn)}/messages${qs(params)}`),
-  graph: () => apiRequest<TopicGraph & { nodes: GraphNode[] }>("/api/v1/graph"),
+  graph: (scope: Record<string, string | number | undefined> = {}, agent?: string) =>
+    apiRequest<TopicGraph & { nodes: GraphNode[] }>(`/api/v1/graph${agent ? "/analyze" : ""}${qs(scope)}`,
+      agent ? { method: "POST", body: { agent } } : {}),
 
   // ---- Memory ---------------------------------------------------------
-  memories: (params: { query?: string; kinds?: string; cursor?: string; limit?: number } = {}) =>
+  memories: (params: { order?: string; since_ms?: number; until_ms?: number; parent_urn?: string; query?: string; kinds?: string; cursor?: string; limit?: number } = {}) =>
     apiPage<ContextItem>(`/api/v1/memories${qs(params)}`),
   createMemory: (item: Partial<ContextItem>) =>
     apiRequest<{ urn: string; stored: boolean }>("/api/v1/memories", { method: "POST", body: { item } }),

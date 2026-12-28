@@ -117,7 +117,7 @@ export class LlmApiAdapter implements AgentAdapter {
           method: "POST",
           headers,
           body: JSON.stringify({
-            model: this.config.model,
+            model: task.model || this.config.model,
             messages,
             ...(this.config.extraBody ?? {}),
           }),

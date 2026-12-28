@@ -13,16 +13,17 @@
  *    - Right `section.analysis-workspace`: `.analysis-workspace-head` +
  *      mutually exclusive sub-view (`话题纪要` / `聚类关系图` / `历史补分析`).
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import { copy, hhmm, relativeTime, sourceShortLabel } from "../lib/copy";
-import { initialOf } from "../lib/security";
+import { AvatarContent } from "./MessageContent";
+import { exportGraph } from "../lib/export-graph";
 import type { ContextItem, Conversation, GraphNode, TopicGraph } from "../api/types";
 import { AnalysisPanel, type BackfillFrameEvent } from "./AnalysisPanel";
 import { SafeLinkifiedText } from "./SafeText";
 import { TopicGraphView } from "./TopicGraph";
-import { belongsToChat, cleanMemoryText, cleanMemoryTitle } from "./Workbench";
+import { splitDigest, belongsToChat, cleanMemoryText, cleanMemoryTitle } from "./Workbench";
 
 export interface GraphViewProps {
   onToast: (message: string) => void;
@@ -71,6 +72,11 @@ function memoryDate(item: ContextItem & { day?: string }) {
   return item.day || isoDay(new Date(item.timestamp_ms));
 }
 
+function midnight(day: string, offset = 0) {
+  const date = new Date(day + "T00:00:00");
+  return date.setDate(date.getDate() + offset);
+}
+
 function isoDay(date: Date, offset = 0) {
   date.setDate(date.getDate() + offset);
   return date.toLocaleDateString("sv-SE");
@@ -88,14 +94,26 @@ export function GraphView({
   backfillFrames,
 }: GraphViewProps) {
   const [subView, setSubView] = useState<GraphSubView>(initialSubView ?? "graph");
-  const [fullGraph, setGraph] = useState<TopicGraph>({ nodes: [], edges: [], updatedAtMs: 0 });
-  const graph = useMemo(() => {
-    if (channel === "all") return fullGraph;
-    const nodes = fullGraph.nodes.filter(n => n.sourceId === channel || n.sourceIds?.includes(channel));
-    const ids = new Set(nodes.map(n => n.id));
-    const edges = fullGraph.edges.filter(e => ids.has(e.from) && ids.has(e.to) && e.sourceIds?.includes(channel));
-    return { ...fullGraph, nodes, edges };
-  }, [channel, fullGraph]);
+  const [graphDay, setGraphDay] = useState(isoDay(new Date()));
+  const [span, setSpan] = useState(1);
+  const [hideCasual, setHideCasual] = useState(true);
+  const [overlap, setOverlap] = useState(true);
+  const [engines, setEngines] = useState<string[]>([]);
+  const [engine, setEngine] = useState("");
+  const [snapshot, setSnapshot] = useState<{ key: string; graph: TopicGraph }>();
+  const graphRequest = useRef(0);
+  const memoryRequest = useRef(0);
+  const [chatMemories, setChatMemories] = useState<ContextItem[]>([]);
+  const paged = useRef(false);
+  const [memoryCursor, setMemoryCursor] = useState<string | null>(null);
+  const graphBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    void api.amaHarnesses().then(result => {
+      const available = result.items.filter(h => h.available).map(h => h.id);
+      setEngines(available);
+      setEngine(available.includes("codex") ? "codex" : available[0] ?? "");
+    }).catch(() => setEngines([]));
+  }, []);
   const [graphLoading, setGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -109,33 +127,60 @@ export function GraphView({
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<MemoryKind>("all");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [topicLimit, setTopicLimit] = useState<number>(20);
+  const [topicLimit, setTopicLimit] = useState<number>(10);
   const [flushing, setFlushing] = useState(false);
 
   useEffect(() => {
     if (initialSubView) setSubView(initialSubView);
   }, [initialSubView]);
 
-  const loadGraph = useCallback(async () => {
+  useEffect(() => {
+    if (selectedChatUrn === "__all__" || subView !== "memories") return;
+    let current = true;
+    void api.memories({limit:300,order:"newest",parent_urn:selectedChatUrn,
+      ...(day ? { since_ms: midnight(day), until_ms: midnight(day,1) } : {})}).then(page => {
+        if (current) setChatMemories(page.items.flatMap(splitDigest).filter(m=>belongsToChat(m,selectedChatUrn)));
+      }).catch(() => { if (current) setMemError("当前会话纪要读取失败"); });
+    return () => { current=false; };
+  },[selectedChatUrn,day,subView,refreshTick]);
+
+  const graphKey = JSON.stringify([selectedChatUrn,channel,graphDay,span]);
+  const graph = useMemo<TopicGraph>(() => {
+    if (snapshot?.key !== graphKey) return { nodes: [], edges: [], updatedAtMs: 0 };
+    const g = snapshot.graph;
+    if (!hideCasual || !g.casualTopics?.length) return g;
+    const hidden = new Set(g.casualTopics);
+    const edges = g.edges.filter(e => !hidden.has(e.to));
+    const people = new Set(edges.map(e => e.from));
+    return { ...g, edges, nodes: g.nodes.filter(n => n.kind === "person" ? people.has(n.id) : !hidden.has(n.id)) };
+  }, [snapshot, graphKey, hideCasual]);
+  const loadGraph = useCallback(async (agent?: string) => {
+    const seq = ++graphRequest.current;
     setGraphLoading(true);
     setGraphError(null);
     try {
-      const g = await api.graph();
-      setGraph({ nodes: g.nodes ?? [], edges: g.edges ?? [], updatedAtMs: g.updatedAtMs, version: g.version });
+      const g = await api.graph({
+        conversation_urn: selectedChatUrn === "__all__" ? undefined : selectedChatUrn,
+        source_id: channel === "all" ? undefined : channel,
+        since_ms: midnight(graphDay, 1 - span), until_ms: midnight(graphDay, 1),
+      }, agent);
+      if (seq === graphRequest.current) setSnapshot({ key: graphKey, graph: g });
     } catch (err) {
-      setGraphError(err instanceof Error ? err.message : copy.graphLoadFailed);
+      if (seq === graphRequest.current) setGraphError(err instanceof Error ? err.message : copy.graphLoadFailed);
     } finally {
-      setGraphLoading(false);
+      if (seq === graphRequest.current) setGraphLoading(false);
     }
-  }, []);
+  }, [graphDay,span,channel,selectedChatUrn,graphKey]);
 
-  const loadMemories = useCallback(async () => {
+  const loadMemories = useCallback(async (cursor?: string) => {
+    const seq = ++memoryRequest.current;
     setMemLoading(true);
     setMemError(null);
     try {
       const [page, custom, history] = await Promise.all([
-        api.memories({ limit: 100 }),
-        api.customAnalyses({ limit: 100 }).catch(() => ({ items: [] })),
+        api.memories({ limit: 300, cursor, order: "newest",
+          ...(day ? { since_ms: midnight(day), until_ms: midnight(day, 1) } : {}) }),
+        api.customAnalyses({ limit: 50 }).catch(() => ({ items: [] })),
         api.analyses({ limit: 100 }).catch(() => ({ items: [] })),
       ]);
       const records = [...(custom.items ?? []), ...(history.items ?? [])].map(a => ({
@@ -143,22 +188,37 @@ export function GraphView({
         timestamp_ms: a.created_at_ms, day: "day" in a ? a.day : undefined, title: "instruction" in a ? a.instruction : a.day,
         tags: "topics" in a ? a.topics : [], text: a.summary,
       }));
-      setMemories([...page.items, ...records].sort((a,b) => b.timestamp_ms - a.timestamp_ms));
+      if (seq !== memoryRequest.current) return;
+      paged.current = !!cursor;
+      setMemoryCursor(page.next_cursor ?? null);
+      setMemories(prev => [...new Map([...(cursor ? prev : records), ...page.items.flatMap(splitDigest)].map(m => [m.urn,m])).values()]
+        .sort((a,b) => b.timestamp_ms - a.timestamp_ms));
     } catch (err) {
-      setMemError(err instanceof Error ? err.message : copy.graphMemoriesLoadFailed);
-      setMemories([]);
+      if (seq === memoryRequest.current) setMemError(err instanceof Error ? err.message : copy.graphMemoriesLoadFailed);
     } finally {
-      setMemLoading(false);
+      if (seq === memoryRequest.current) setMemLoading(false);
     }
-  }, []);
+  }, [day]);
 
   useEffect(() => {
-    void loadGraph();
-  }, [loadGraph, refreshTick]);
+    setSelectedNodeId(null);
+    setGraphError(null);
+    if (subView === "graph" && snapshot?.key !== graphKey) void loadGraph();
+    return () => { graphRequest.current++; setGraphLoading(false); };
+  }, [loadGraph, subView]);
 
   useEffect(() => {
-    void loadMemories();
-  }, [loadMemories, refreshTick]);
+    if (subView === "memories") void loadMemories();
+  }, [loadMemories, subView]);
+  useEffect(() => {
+    if (subView !== "memories" || paged.current || !refreshTick) return;
+    const timer = setTimeout(() => { if (!paged.current) void loadMemories(); }, 1500);
+    return () => clearTimeout(timer);
+  }, [refreshTick, loadMemories, subView]);
+
+  useEffect(() => {
+    if (channel !== "all" && !selectedChatUrn.startsWith("op://" + channel + "/")) setSelectedChatUrn("__all__");
+  }, [channel]);
 
   useEffect(() => {
     if (focusTopic) {
@@ -167,27 +227,38 @@ export function GraphView({
     }
   }, [focusTopic]);
 
+  const [rosterError, setRosterError] = useState(false);
+  const [rosterRetry, setRosterRetry] = useState(0);
   useEffect(() => {
     let cancelled = false;
-    void api
-      .conversations({ limit: 200, ...(channel === "all" ? {} : {source_id: channel}) })
-      .then((page) => {
-        if (!cancelled) setConversations(page.items ?? []);
-      })
-      .catch(() => {
-        /* non-fatal */
-      });
-    return () => {
-      cancelled = true;
+    let active = false;
+    setRosterError(false);
+    const refresh = async () => {
+      if (active) return;
+      active = true;
+      try {
+        const page = await api.conversations({ limit: 200, ...(channel === "all" ? {} : {source_id:channel}) });
+        if (!cancelled) {
+          setConversations(page.items ?? []);
+          setRosterError(false);
+        }
+      } catch {
+        if (!cancelled) setRosterError(true);
+      } finally { active = false; }
     };
-  }, [refreshTick, channel]);
+    void refresh();
+    // Keep the initial request alive even on busy channels. Repeated stream
+    // updates used to invalidate every response before it reached the rail.
+    const timer = setInterval(refresh, 15000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [channel, rosterRetry]);
 
   const flushCurator = async () => {
     setFlushing(true);
     try {
       await api.curatorFlush();
       onToast(copy.graphCuratorDone);
-      await Promise.all([loadGraph(), loadMemories()]);
+      await loadMemories();
     } catch (err) {
       onToast(err instanceof Error ? err.message : copy.graphCuratorFailed);
     } finally {
@@ -206,19 +277,26 @@ export function GraphView({
     for (const n of graph.nodes) for (const id of n.sourceIds ?? []) s.add(id);
     return s.size;
   }, [graph.nodes]);
-  const statsLine = graphLoading
+  const statsLine = graphLoading && !graph.updatedAtMs
     ? copy.graphRefreshing
-    : `${topicNodes.length} ${copy.graphSubtitleNodes} · ${personNodes.length} 位人物 · ${sourceCount} ${copy.graphSubtitleSources} · ${crossSourceCount} ${copy.graphSubtitleCrossSource}`;
+    : `${topicNodes.length} 个话题 · ${personNodes.length} 位人物 · ${sourceCount} ${copy.graphSubtitleSources} · ${crossSourceCount} ${copy.graphSubtitleCrossSource}`;
 
+  const activeChatUrn = subView === "analysis" && selectedChatUrn === "__all__" ? conversations[0]?.urn ?? "__all__" : selectedChatUrn;
   const selectedChat = useMemo(
-    () => (selectedChatUrn === "__all__" ? null : conversations.find((c) => c.urn === selectedChatUrn) ?? null),
-    [conversations, selectedChatUrn],
+    () => conversations.find(c => c.urn === activeChatUrn) ?? null,
+    [conversations, activeChatUrn],
   );
 
-  const inChannel = useMemo(() => memories.filter(m => channel === "all" ||
+  const combined = useMemo<Array<ContextItem & {day?: string}>>(() => {
+    if (!chatMemories.length || selectedChatUrn === "__all__") return memories;
+    return [...new Map([...memories,...chatMemories.filter(m=>belongsToChat(m,selectedChatUrn))].map(m=>[m.urn,m])).values()]
+      .sort((a,b)=>b.timestamp_ms-a.timestamp_ms);
+  },[memories,chatMemories,selectedChatUrn]);
+  const inChannel = useMemo(() => combined.filter(m => channel === "all" ||
     (m.parent_urn?.startsWith("op://") ? m.parent_urn.startsWith("op://" + channel + "/") : m.source_id === channel)),
-    [memories, channel]);
+    [combined, channel]);
   const dates = [...new Set(inChannel.map(memoryDate))].filter(d => d < today).sort().reverse().slice(0,2);
+  if (!dates.length) dates.push(isoDay(new Date(), -1), isoDay(new Date(), -2));
   const scoped = useMemo(() => inChannel.filter(m => {
     if (day && memoryDate(m) !== day) return false;
     return selectedChatUrn === "__all__" || belongsToChat(m, selectedChatUrn);
@@ -229,10 +307,11 @@ export function GraphView({
     .join(" ").toLowerCase().includes(query);
   const matchesKind = (m: ContextItem) => kind === "all" || memoryKind(m) === kind;
   const filteredConversations = conversations.filter(c =>
-    subView !== "memories" ? c.title.toLowerCase().includes(query) : inChannel.some(m => belongsToChat(m, c.urn) && matchesKind(m)
+    subView !== "memories" || c.urn === selectedChatUrn || (!day && kind === "all" && !query) ? c.title.toLowerCase().includes(query) : inChannel.some(m => belongsToChat(m, c.urn) && matchesKind(m)
       && (!day || memoryDate(m) === day) && (matchesText(m) || c.title.toLowerCase().includes(query)))
       );
-  const filteredMemories = scoped.filter(m => matchesKind(m) && (matchesText(m) || selectedChat?.title.toLowerCase().includes(query)));
+  const byUrn = useMemo(() => new Map(conversations.map(c => [c.urn,c])), [conversations]);
+  const filteredMemories = scoped.filter(m => matchesKind(m) && (matchesText(m) || byUrn.get(m.parent_urn ?? "")?.title.toLowerCase().includes(query)));
   const kindCounts: Record<MemoryKind, number> = { all: scoped.length, summary: 0, decision: 0, todo: 0 };
   for (const m of scoped) {
     const k = memoryKind(m);
@@ -240,7 +319,7 @@ export function GraphView({
   }
 
   const emptyDate = subView === "memories" && !memLoading && !memError && selectedChatUrn === "__all__"
-    && !filteredConversations.length && !filteredMemories.length;
+    && !memoryCursor && !filteredConversations.length && !filteredMemories.length;
   const subTabs: Array<{ id: GraphSubView; label: string }> = [
     { id: "memories", label: "话题纪要" },
     { id: "graph", label: copy.graphSubGraph },
@@ -255,8 +334,8 @@ export function GraphView({
           <div className="intel-bar-left">
             <div className="intel-title-block">
               <h1>{copy.graphTitle}</h1>
-              <p className="analysis-meta num" data-testid="graph-stats">
-                {subView === "graph" ? statsLine : (day || "全部日期") + " · " + filteredMemories.length + " 条纪要"}
+              <p className="analysis-meta num" title={subView === "graph" ? statsLine : undefined} data-testid="graph-stats">
+                {subView === "graph" ? statsLine : subView === "analysis" ? "历史补分析与自定义分析" : (day || "全部日期") + " · " + filteredMemories.length + (memoryCursor ? "+ 条纪要" : " 条纪要")}
               </p>
             </div>
             <div className="analysis-segments" role="tablist" aria-label={copy.graphSubTabsAria} data-testid="graph-subtabs">
@@ -266,7 +345,7 @@ export function GraphView({
                   type="button"
                   role="tab"
                   aria-selected={subView === t.id}
-                  onClick={() => setSubView(t.id)}
+                  onClick={() => { if (t.id === "graph" && subView === "memories" && day) setGraphDay(day); setSubView(t.id); }}
                   data-testid={`graph-subtab-${t.id}`}
                 >
                   {t.label}
@@ -292,8 +371,9 @@ export function GraphView({
               type="button"
               className="workbench-action"
               onClick={() => {
-                void loadGraph();
-                void loadMemories();
+                setRosterRetry(n => n + 1);
+                if (subView === "graph") void loadGraph();
+                else void loadMemories();
               }}
               disabled={graphLoading}
               data-testid="graph-refresh"
@@ -303,11 +383,11 @@ export function GraphView({
             <button
               type="button"
               className="workbench-action primary"
-              onClick={() => void flushCurator()}
-              disabled={flushing}
+              onClick={() => subView === "graph" ? void loadGraph(engine) : void flushCurator()}
+              disabled={flushing || graphLoading || (subView === "graph" && !engine)}
               data-testid="curator-flush"
             >
-              {flushing ? copy.graphFlushing : copy.graphFlushCurator}
+              {subView === "graph" ? graphLoading ? "分析中…" : "Agent 聚类" : flushing ? copy.graphFlushing : copy.graphFlushCurator}
             </button>
           </div>
         </div>
@@ -336,7 +416,7 @@ export function GraphView({
                 aria-label={copy.graphMemorySearchAria}
                 data-testid="memory-search"
               />
-              <div className="workbench-actions" id="analysis-filters" role="group" aria-label={copy.graphMemoryKindAria}>
+              {subView === "memories" && <div className="workbench-actions" id="analysis-filters" role="group" aria-label={copy.graphMemoryKindAria}>
                 {(
                   [
                     ["all", copy.graphMemoryKindAll],
@@ -357,9 +437,10 @@ export function GraphView({
                     <span className="num">{kindCounts[k]}</span>
                   </button>
                 ))}
-              </div>
+              </div>}
             </div>
 
+            {rosterError && <button className="workbench-action" onClick={()=>setRosterRetry(n=>n+1)}>会话加载失败，点击重试</button>}
             {emptyDate ? <>
               <p className="empty" role="status">{query || kind !== "all" ? "没有匹配的会话" : day ? (day === today ? "今天" : day) + "没有分析记录" : "还没有分析记录"}</p>
               <div className="analysis-roster-empty-actions">
@@ -367,7 +448,7 @@ export function GraphView({
                 <button className="workbench-action" onClick={() => { setDay(""); setKind("all"); setSearch(""); }}>查看全部会话</button>
               </div>
             </> : <ul className="analysis-chat-list">
-              <li>
+              {subView !== "analysis" && <li>
                 <button
                   type="button"
                   className="analysis-chat-button"
@@ -380,22 +461,22 @@ export function GraphView({
                   <span style={{ minWidth: 0 }}>
                     <span className="analysis-chat-top">
                       <span className="analysis-chat-name">全部会话聚合</span>
-                      <span className="chat-time num">{inChannel.filter(m => !day || memoryDate(m) === day).length}</span>
+                      <span className="chat-time num">{subView === "graph" ? "" : inChannel.filter(m => !day || memoryDate(m) === day).length}</span>
                     </span>
                     <span className="analysis-chat-preview">跨会话统一视角查看图谱与纪要</span>
                   </span>
                 </button>
-              </li>
+              </li>}
               {filteredConversations.map((c) => (
                 <li key={c.urn}>
                   <button
                     type="button"
                     className="analysis-chat-button"
-                    aria-current={selectedChatUrn === c.urn ? "true" : undefined}
+                    aria-current={activeChatUrn === c.urn ? "true" : undefined}
                     onClick={() => setSelectedChatUrn(c.urn)}
                   >
                     <span className="analysis-chat-avatar">
-                      <span className={`avatar ${avatarTone(c.urn)}`}>{initialOf(c.title)}</span>
+                      <span className={`avatar ${avatarTone(c.urn)}`}><AvatarContent label={c.title} image={c.ext?.lark?.avatar_key} /></span>
                       <span className="analysis-kind-badge">{c.kind === "dm" ? "私" : "群"}</span>
                     </span>
                     <span style={{ minWidth: 0 }}>
@@ -417,7 +498,7 @@ export function GraphView({
               <div className="analysis-workspace-chat">
                 <span className="analysis-chat-avatar">
                   <span className={`avatar ${selectedChat ? avatarTone(selectedChat.urn) : "ocean"}`}>
-                    {selectedChat ? initialOf(selectedChat.title) : "全"}
+                    {selectedChat ? <AvatarContent label={selectedChat.title} image={selectedChat.ext?.lark?.avatar_key} /> : "全"}
                   </span>
                   {selectedChat ? (
                     <span className="analysis-kind-badge">{selectedChat.kind === "dm" ? "私" : "群"}</span>
@@ -425,9 +506,10 @@ export function GraphView({
                 </span>
                 <div className="analysis-workspace-title">
                   <div>
-                    <h2>{selectedChat ? selectedChat.title : "全渠道智能情报"}</h2>
+                    <h2>{selectedChat?.title ?? (selectedChatUrn === "__all__" ? (subView === "analysis" ? conversations[0]?.title || "选择会话" : "全渠道智能情报") : "所选会话")}</h2>
                     <p className="analysis-meta num">
-                      {topicNodes.length} 个话题 · {filteredMemories.length} 条纪要
+                      {subView === "analysis" ? "历史补分析与自定义分析" : subView === "graph"
+                        ? topicNodes.length + " 个话题 · " + (graph.messageCount ?? 0) + " 条消息" : filteredMemories.length + (memoryCursor ? "+ 条纪要" : " 条纪要")}
                     </p>
                   </div>
                 </div>
@@ -436,7 +518,10 @@ export function GraphView({
                 <button
                   type="button"
                   className="workbench-action"
-                  onClick={() => setSubView("analysis")}
+                  onClick={() => {
+                    setSubView("analysis");
+                    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("#analysis-view .wb-analysis-panel textarea")?.focus());
+                  }}
                 >
                   自定义分析
                 </button>
@@ -454,8 +539,25 @@ export function GraphView({
             </header>
 
             {subView === "graph" ? (
-              <div className="analysis-subview" role="tabpanel" aria-label={copy.graphSubGraph} data-testid="graph-subview-graph">
+              <div ref={graphBox} className="analysis-subview" role="tabpanel" aria-label={copy.graphSubGraph} data-testid="graph-subview-graph">
                 <div className="analysis-graph-toolbar">
+                  <div className="workbench-actions">
+                    <div className="analysis-segments" role="group" aria-label="时间维度">
+                      {[1,7].map(n => <button key={n} aria-pressed={span === n} onClick={() => setSpan(n)}>{n === 1 ? "按天" : "按周"}</button>)}
+                    </div>
+                    <button className="workbench-action" aria-label="上一周期" onClick={() => setGraphDay(isoDay(new Date(midnight(graphDay,-span))))}>‹</button>
+                    <input type="date" aria-label="图谱截止日期" max={today} value={graphDay} onChange={e => { if (e.target.value && e.target.value <= today) setGraphDay(e.target.value); }}/>
+                    <button className="workbench-action" aria-label="下一周期" disabled={graphDay >= today} onClick={() => {
+                      const next = isoDay(new Date(midnight(graphDay,span)));
+                      setGraphDay(next > today ? today : next);
+                    }}>›</button>
+                    <select className="workbench-action" value={engine} onChange={e => setEngine(e.target.value)} aria-label="聚类引擎">
+                      {!engines.length && <option value="">无可用 Agent</option>}
+                      {engines.map(id => <option key={id}>{id}</option>)}
+                    </select>
+                    <span className="card-tag">{graph.agent ? graph.agent + " · 已归类 " + graph.assigned + " 条" : "本地关键词 · Agent 取最近 100 条"}</span>
+                    {graph.truncated && <span className="card-tag">部分消息</span>}
+                  </div>
                   <div className="workbench-actions">
                     <select
                       className="workbench-action"
@@ -466,11 +568,17 @@ export function GraphView({
                       <option value="20">Top 20 话题</option>
                       <option value="10">Top 10 话题</option>
                       <option value="8">Top 8 话题</option>
+                      <option value="80">全部话题</option>
                     </select>
-                    <span className="card-tag">脚本直出 · 0 Token</span>
+                    <label><input type="checkbox" checked={hideCasual} onChange={e => setHideCasual(e.target.checked)}/>隐藏闲聊</label>
+                    <label><input type="checkbox" checked={overlap} onChange={e => setOverlap(e.target.checked)}/>高亮重叠人物</label>
+                    {(["PNG","SVG","HTML"] as const).map(f => <button className="workbench-action" key={f}
+                      disabled={!topicNodes.length} onClick={() => void exportGraph(graphBox.current, f).catch(() => onToast("导出图谱失败"))}>导出 {f}</button>)}
                   </div>
                 </div>
-                <TopicGraphView
+                {!graphError && snapshot?.key !== graphKey ? <p className="empty">正在读取所选范围的消息…</p> : <TopicGraphView
+                  key={graphKey + (graph.runId ?? "")}
+                  showOverlap={overlap}
                   graph={graph}
                   selectedNodeId={selectedNodeId}
                   maxTopics={topicLimit}
@@ -479,10 +587,12 @@ export function GraphView({
                     onSelectNode?.(n);
                   }}
                   onFocusTopic={(t: string) => {
+                    setDay(span === 1 ? graphDay : "");
+                    setKind("all");
                     setSearch(t);
                     setSubView("memories");
                   }}
-                />
+                />}
               </div>
             ) : null}
 
@@ -499,7 +609,8 @@ export function GraphView({
                   ) : null}
                   {filteredMemories.map((m, idx) => {
                     const color = TOPIC_COLORS[idx % TOPIC_COLORS.length]!;
-                    const title = cleanMemoryTitle(m.title, m.kind || "话题纪要");
+                    const chat = byUrn.get(m.parent_urn ?? "");
+                    const title = cleanMemoryTitle(m.title, "话题纪要").replace(/^conversation update$/i, "会话动态");
                     const text = cleanMemoryText(m.text);
                     const tags = (m.tags ?? []).filter((t) => {
                       const lower = t.toLowerCase();
@@ -520,7 +631,10 @@ export function GraphView({
                           <div className="record-head-left">
                             <span className="analysis-period num">{m.day || relativeTime(m.timestamp_ms)}</span>
                             <span className="tag pinned">{memoryKindLabel(m)}</span>
-                            <span className="tag">{sourceShortLabel(m.source_id)}</span>
+                            <span className="tag">{sourceShortLabel(chat?.source_id ?? m.parent_urn?.split("/")[2] ?? m.source_id)}</span>
+                            {chat && selectedChatUrn === "__all__" && <button className="tag memory-chat" onClick={()=>setSelectedChatUrn(chat.urn)}>
+                              <span className="avatar"><AvatarContent label={chat.title} image={chat.ext?.lark?.avatar_key}/></span>{chat.title}
+                            </button>}
                           </div>
                         </div>
                         <div className="analysis-topics">
@@ -549,6 +663,7 @@ export function GraphView({
                       </article>
                     );
                   })}
+                  {memoryCursor && <button className="workbench-action" disabled={memLoading} onClick={() => void loadMemories(memoryCursor)}>加载更早的分析</button>}
                 </div>
               </div>
             ) : null}

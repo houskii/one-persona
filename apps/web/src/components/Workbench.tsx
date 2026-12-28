@@ -124,6 +124,20 @@ function listTime(ms: number) {
   return date.toDateString() === today.toDateString() ? "昨天" : date.toLocaleDateString("zh-CN");
 }
 
+// Older extractive batches may contain multiple conversations while parent_urn
+// only names the first. Never present another group's lines as this chat's.
+export function splitDigest(item: ContextItem): ContextItem[] {
+  if (!item.tags?.includes("curator") || !item.text.startsWith("[op://")) return [item];
+  const sections = item.text.split(/\n(?=\[op:\/\/[^/\s]+\/conversation\/[^\]\n]+\]\n)/);
+  if (sections.length === 1) return [item];
+  return sections.map((section, index) => {
+    const parent = /^\[([^\]]+)\]/.exec(section)?.[1] ?? item.parent_urn;
+    const text = cleanMemoryText(section);
+    return { ...item, urn:item.urn + "-" + index, parent_urn:parent, text, title:text.slice(0,42),
+      tags:item.tags?.filter(tag=>tag==="curator" || tag.startsWith("kind:")) };
+  });
+}
+
 // Older curator records embedded the exact conversation URN as a leading marker.
 export function belongsToChat(item: ContextItem, urn: string) {
   return item.parent_urn ? item.parent_urn === urn : item.text.trimStart().startsWith("[" + urn + "]");
@@ -392,8 +406,8 @@ export function Workbench(props: WorkbenchProps) {
       void api.customAnalyses({ conversation_urn: selectedUrn, limit: 5 }).then(({ items }) => {
         if (request === memoryRequest.current) setAnalyses((items ?? []).filter(a => a.conversation_urn === selectedUrn));
       }).catch(() => {});
-      void api.memories({ limit: 100 }).then(({ items }) => {
-        if (request === memoryRequest.current) setMemories(items);
+      void api.memories({ limit: 100, order:"newest", parent_urn:selectedUrn }).then(({ items }) => {
+        if (request === memoryRequest.current) setMemories(items.flatMap(splitDigest));
       }).catch(() => {});
     }
     return () => { memoryRequest.current++; };

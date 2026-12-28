@@ -493,3 +493,53 @@ body[data-channel="all"][data-mode="light"],
 .forward-dialog { color: var(--ink); text-align: left; white-space: normal; }
 .forward-dialog .forward-items { list-style: none; padding: 0; overflow-wrap: anywhere; }
 .forward-dialog .msg-meta { flex-wrap: wrap; white-space: normal; }
+
+/* Keep both the navigation and the toolbar anchored across all subviews. */
+#analysis-view .analysis-top-island { display: grid; grid-template-columns: minmax(0,1fr) auto auto; align-items: center; }
+#analysis-view .intel-bar-left { display: grid; grid-template-columns: 145px max-content; min-width: 0; }
+#analysis-view .intel-title-block { display: grid; gap: 2px; min-width: 0; }
+#analysis-view .intel-title-block p { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; margin: 0; }
+#analysis-view .analysis-top-island > .workbench-actions { grid-column: 3; grid-row: 1; }
+#analysis-view .analysis-graph-toolbar .workbench-actions { flex-wrap: wrap; min-width: 0; }
+#analysis-view .analysis-graph-toolbar input[type=date] { color: inherit; background: transparent; font: inherit; border: 0; }
+#analysis-view .cluster-list { grid-template-columns: minmax(0,1fr); }
+#analysis-view .cluster-person-label > span:last-child { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#analysis-view .cluster-avatar { flex-shrink: 0; }
+#analysis-view .analysis-chat-button { width: 100%; }
+@media(min-width: 1320px) {
+  #analysis-view .intel-bar-left { grid-template-columns: 310px max-content; }
+}
+@media(max-width: 1170px) {
+  #analysis-view .analysis-date-bar { grid-row: 2; grid-column: 1/-1; justify-content: start; flex-wrap: wrap; }
+}
+@media(max-width: 760px) {
+  #analysis-view .analysis-top-island { grid-template-columns: minmax(0,1fr); }
+  #analysis-view .intel-bar-left { grid-template-columns: minmax(0,1fr); justify-items: start; gap: 8px; }
+  #analysis-view .intel-title-block { width: 100%; grid-template-columns: auto minmax(0,1fr); gap: 8px; align-items: center; }
+  #analysis-view .analysis-top-island > .workbench-actions { grid-column: 1; grid-row: 2; }
+  #analysis-view .analysis-date-bar { grid-row: 3; }
+}
+.agent-flow, .agent-step { display: grid; gap: 10px; margin-block: 12px; }
+.agent-step { padding: 12px; border-radius: 14px; border: 1px solid var(--line); background: var(--glass); }
+.agent-flow .workbench-actions { flex-wrap: wrap; }
+.agent-step .workbench-input { flex: 1 1 120px; min-width: 0; }
+.agent-flow button[aria-pressed=true] { color: white; background: var(--accent); }
+#analysis-view .wb-analysis-panel, #analysis-view .wb-analysis-saved { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; }
+#analysis-view :is(.wb-side-head,.wb-analysis-row,.wb-analysis-actions,.wb-analysis-progress-head,.wb-memory-head,.wb-analysis-draft-head) { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#analysis-view :is(.wb-side-head,.wb-analysis-draft-head) { justify-content: space-between; }
+#analysis-view :is(.wb-side-head h2,.wb-analysis-subhead) { font-size: 15px; font-weight: 700; }
+#analysis-view .wb-analysis-form { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); background: var(--glass-soft); border: 1px solid var(--glass-border); border-radius: var(--r-card); padding: 16px; }
+#analysis-view .wb-analysis-field { flex: 1 1 160px; min-width: 0; display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; font-weight: 600; }
+#analysis-view :is(.wb-analysis-field,.wb-analysis-toggle,.wb-analysis-progress,.wb-empty,.wb-memory-meta) { font-size: 12px; color: var(--ink-2); }
+#analysis-view .wb-analysis-field .workbench-input { width: 100%; min-width: 0; }
+#analysis-view .wb-analysis-field textarea { min-height: 92px; height: auto; resize: vertical; }
+#analysis-view .wb-analysis-bar { margin-top: 8px; border-radius: 4px; background: var(--hairline); overflow: hidden; }
+#analysis-view .wb-analysis-bar-fill { height: 5px; background: var(--signal); }
+#analysis-view .wb-analysis-error { color: var(--unread); }
+#analysis-view .wb-memory-text { margin-block: 8px; font-size: 14px; white-space: pre-wrap; }
+#analysis-view .memory-chat { border: none; max-width: 100%; gap: 5px; }
+#analysis-view .memory-chat .avatar { width: 18px; height: 18px; font-size: 9px; }
+#analysis-view .analysis-card { content-visibility: auto; contain-intrinsic-size: auto 115px; }
+#analysis-view .analysis-card .record-head-left { flex-wrap: wrap; }
+#analysis-view .analysis-workspace { min-width: 0; }
+#analysis-view .wb-analysis-panel .wb-analysis-card { content-visibility: visible; }

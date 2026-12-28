@@ -33,3 +33,4 @@ export * from "./scenarios/auto-reply.js";
 export * from "./scenarios/backfill.js";
 export * from "./scenarios/custom-analysis.js";
 export * from "./orchestrator.js";
+export * from "./scenarios/scoped-graph.js";

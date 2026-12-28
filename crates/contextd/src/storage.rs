@@ -272,13 +272,17 @@ impl Store {
 
     /// Fetch a batch of events with `seq > after_seq`, ordered by `seq`.
     pub fn pull_events(&self, after_seq: u64, limit: u32) -> Result<Vec<ContextEvent>, StorageError> {
+        self.events_between(after_seq, limit, 0, i64::MAX as u64)
+    }
+
+    pub fn events_between(&self, after_seq: u64, limit: u32, start: u64, end: u64) -> Result<Vec<ContextEvent>, StorageError> {
         let limit = limit.clamp(1, 1000);
         let guard = self.lock()?;
         let mut stmt = guard.prepare(
             "SELECT seq, event_id, source_id, driver_id, event_type, timestamp_ms, payload_json
-             FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+             FROM events WHERE seq > ?1 AND timestamp_ms >= ?3 AND timestamp_ms < ?4 ORDER BY seq ASC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![after_seq as i64, limit as i64], |row| {
+        let rows = stmt.query_map(params![after_seq as i64, limit as i64, start as i64, end as i64], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -494,6 +498,29 @@ impl Store {
             None
         };
         Ok(Page::new(items, next_cursor, has_more))
+    }
+
+    /// Dashboard timeline. The original chronological replay API stays unchanged.
+    pub fn recent_memories(&self, since: u64, until: u64, parent: Option<&str>,
+        cursor: Option<&str>, limit: u32) -> Result<Page<ContextItem>, StorageError> {
+        let limit = limit.clamp(1, 500) as i64;
+        let offset = decode_cursor(cursor)?;
+        let guard = self.lock()?;
+        let mut stmt = guard.prepare(
+            "SELECT urn, source_id, kind, title, text, timestamp_ms,
+                    actors_json, parent_urn, tags_json, ext_json FROM memories
+             WHERE timestamp_ms >= ?1 AND timestamp_ms < ?2 AND (?3 IS NULL OR parent_urn = ?3)
+             ORDER BY timestamp_ms DESC, urn DESC LIMIT ?4 OFFSET ?5",
+        )?;
+        let rows = stmt.query_map(params![since as i64, until as i64, parent, limit + 1, offset], map_memory_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            if items.len() == limit as usize {
+                return Ok(Page::new(items, Some(encode_cursor(offset + limit)), true));
+            }
+            items.push(row?.map_err(StorageError::Invalid)?);
+        }
+        Ok(Page::new(items, None, false))
     }
 
     pub fn memory_count(&self) -> Result<u64, StorageError> {
@@ -1272,6 +1299,12 @@ mod tests {
         assert_eq!(all.items[0].urn.as_str(), "op://memory-local/item/m0");
         let since = store.query_memories("", None, Some(1020), None, 10).unwrap();
         assert_eq!(since.items.len(), 3);
+        let page = store.recent_memories(1010, 1040, None, None, 2).unwrap();
+        assert_eq!(page.items[0].timestamp_ms, 1030);
+        let next = store.recent_memories(1010, 1040, None, page.next_cursor.as_deref(), 2).unwrap();
+        assert_eq!(next.items.len(), 1);
+        assert_eq!(next.items[0].timestamp_ms, 1010);
+        assert!(!next.has_more);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

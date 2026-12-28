@@ -22,6 +22,7 @@ import {
   type TokenScope,
 } from "@one-persona/protocol";
 import {
+  scopedMessages, buildScopedGraph, analyzeGraph,
   AgentChatNotFoundError,
   AgentChatValidationError,
   AmaValidationError,
@@ -364,6 +365,7 @@ export class InteractionGatewayServer {
     this.route("GET", "/api/v1/conversations", (ctx, p) => this.handleConversations(ctx, p));
     this.route("GET", "/api/v1/conversations/:urn/messages", (ctx, p) => this.handleMessages(ctx, p));
     this.route("GET", "/api/v1/actors/search", (ctx, p) => this.handleActorsSearch(ctx, p));
+    this.route("POST", "/api/v1/graph/analyze", (ctx,p) => this.handleGraph(ctx,p,true));
     this.route("GET", "/api/v1/graph", (ctx, p) => this.handleGraph(ctx, p));
     this.route("GET", "/api/v1/avatar", (ctx, p) => this.handleAvatar(ctx, p));
     this.route("GET", "/api/v1/media", (ctx, p) => this.handleMedia(ctx, p));
@@ -433,7 +435,7 @@ export class InteractionGatewayServer {
       const body = await readJsonObject(ctx.req);
       try {
         if (!Array.isArray(body.items) || body.items.some(r => typeof r?.conversation !== "string"
-          || !r.conversation.startsWith("op://lark/conversation/"))) {
+          || (r.scope === undefined && !r.conversation.startsWith("op://lark/conversation/")))) {
           throw new Error("unsupported conversation");
         }
         sendSuccess(ctx.res, engine.saveDashboard(body));
@@ -550,7 +552,7 @@ export class InteractionGatewayServer {
   // Auth endpoints
   // =========================================================================
 
-  private handleHealth(ctx: HttpContext, principal: Principal | null): void {
+  private async handleHealth(ctx: HttpContext, principal: Principal | null): Promise<void> {
     // Public minimal health (no sensitive details).
     if (!principal) {
       sendSuccess(ctx.res, { status: "ok" });
@@ -558,7 +560,7 @@ export class InteractionGatewayServer {
     }
     // Authenticated but requires context:read for the full plugin health view.
     if (principal.scopes.includes("context:read")) {
-      void this.sendFullHealth(ctx);
+      await this.sendFullHealth(ctx);
       return;
     }
     sendSuccess(ctx.res, { status: "ok" });
@@ -1063,8 +1065,38 @@ export class InteractionGatewayServer {
     }
   }
 
-  private handleGraph(ctx: HttpContext, principal: Principal | null): void {
+  private async handleGraph(ctx: HttpContext, principal: Principal | null, analyze = false): Promise<void> {
     requireScopes(principal, [["context:read"]]);
+    if (analyze) requireScopes(principal, [["action:propose"]]);
+    const since = qsInt(ctx.query, "since_ms", { min: 0 });
+    const until = qsInt(ctx.query, "until_ms", { min: 0 });
+    const conversation = qs(ctx.query, "conversation_urn");
+    const source = qs(ctx.query, "source_id");
+    if (analyze || conversation || source || since !== undefined || until !== undefined) {
+      if (since === undefined || until === undefined || since >= until || until - since > 8 * 86400000 ||
+          (conversation && (!/^op:\/\/[^/]+\/conversation\/[^/]+$/.test(conversation) ||
+            (source && !conversation.startsWith("op://" + source + "/"))))) {
+        throw ApiError.invalidRequest("请指定有效会话和日期范围");
+      }
+      const { messages, truncated } = await scopedMessages(this.contextd, {
+        since, until, conversation, source: source || conversation?.split("/")[2],
+      });
+      if (!analyze || !messages.length) {
+        sendSuccess(ctx.res, { ...buildScopedGraph(messages), truncated });
+        return;
+      }
+      const { agent } = await readJsonObject(ctx.req);
+      const pool = this.requireOrchestrator().agentPool;
+      if (typeof agent !== "string" || !(await pool.getAdapter(agent)?.isAvailable())) {
+        throw ApiError.invalidRequest("所选 Agent 不可用");
+      }
+      try {
+        sendSuccess(ctx.res, { ...await analyzeGraph(pool, agent, messages), truncated: truncated || messages.length > 100 });
+      } catch {
+        throw ApiError.invalidRequest("Agent 未返回有效的聚类结果，请重试或切换引擎。");
+      }
+      return;
+    }
     const graph = this.orchestrator?.curator.getGraph() ?? { nodes: [], edges: [], updatedAtMs: 0 };
     sendSuccess(ctx.res, graph);
   }
@@ -1077,6 +1109,10 @@ export class InteractionGatewayServer {
     requireScopes(principal, [["memory:read"]]);
     try {
       const page = await this.contextd.queryMemory({
+        newest: qs(ctx.query, "order") === "newest",
+        since_ms: qsInt(ctx.query, "since_ms", { min: 0 }),
+        until_ms: qsInt(ctx.query, "until_ms", { min: 0 }),
+        parent_urn: qs(ctx.query, "parent_urn") ?? undefined,
         ...(qs(ctx.query, "query") ? { query: qs(ctx.query, "query")! } : {}),
         ...(qs(ctx.query, "kinds") ? { kinds: qs(ctx.query, "kinds")!.split(",").filter(Boolean) } : {}),
         ...(qs(ctx.query, "cursor") ? { cursor: qs(ctx.query, "cursor")! } : {}),
@@ -1351,6 +1387,11 @@ export class InteractionGatewayServer {
     requireScopes(principal, [["context:read", "memory:write"]]);
     const orch = this.requireOrchestrator();
     const body = await readJsonObject(ctx.req);
+    const agent = typeof body.agent === "string" ? body.agent : undefined;
+    if (agent) {
+      requireScopes(principal, [["action:propose"]]);
+      if (!(await orch.agentPool.getAdapter(agent)?.isAvailable())) throw ApiError.invalidRequest("所选分析引擎不可用");
+    }
     const conversationUrn =
       typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
     if (!conversationUrn) throw ApiError.invalidRequest("conversation_urn is required");
@@ -1364,6 +1405,7 @@ export class InteractionGatewayServer {
     }
     try {
       const job = orch.backfill.startBackfill({
+        ...(agent ? {agent} : {}),
         conversation_urn: conversationUrn,
         ...(typeof body.source_id === "string" && body.source_id ? { source_id: body.source_id } : {}),
         start_ms: startMs,
@@ -1410,6 +1452,11 @@ export class InteractionGatewayServer {
     requireScopes(principal, [["context:read", "memory:write"]]);
     const orch = this.requireOrchestrator();
     const body = await readJsonObject(ctx.req);
+    const agent = typeof body.agent === "string" ? body.agent : undefined;
+    if (agent) {
+      requireScopes(principal, [["action:propose"]]);
+      if (!(await orch.agentPool.getAdapter(agent)?.isAvailable())) throw ApiError.invalidRequest("所选分析引擎不可用");
+    }
     const conversationUrn = typeof body.conversation_urn === "string" ? body.conversation_urn.trim() : "";
     if (!conversationUrn) throw ApiError.invalidRequest("conversation_urn is required");
     const instruction = typeof body.instruction === "string" ? body.instruction : "";
@@ -1419,6 +1466,7 @@ export class InteractionGatewayServer {
       : undefined;
     try {
       const record = await orch.customAnalysis.analyze({
+        ...(agent ? {agent} : {}),
         conversation_urn: conversationUrn,
         ...(typeof body.source_id === "string" && body.source_id ? { source_id: body.source_id } : {}),
         instruction,

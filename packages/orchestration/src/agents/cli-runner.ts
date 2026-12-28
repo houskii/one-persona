@@ -141,6 +141,12 @@ export function buildArgv(config: CliAgentConfig, task: AgentTask, taskId: strin
 } {
   const hasPromptToken = (config.argsTemplate ?? []).some((a) => a.includes("{{prompt}}"));
   const argv: string[] = [...(config.args ?? [])];
+  if (task.model) {
+    if (!["codex", "claude"].includes(config.id) || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(task.model)) {
+      throw new Error("unsupported model override");
+    }
+    argv.push("--model", task.model);
+  }
   if (config.argsTemplate && config.argsTemplate.length > 0) {
     const ctx: CliTemplateContext = { prompt: task.prompt, system: task.system, cwd, taskId };
     for (const token of config.argsTemplate) argv.push(renderArgTemplate(token, ctx));
@@ -214,7 +220,8 @@ export class CliAgentRunner {
       args: argv,
       cwd,
       env,
-      stdin: usesStdinPrompt ? task.prompt : undefined,
+      stdin: usesStdinPrompt ? (task.system && !this.config.argsTemplate?.some(t => t.includes("{{system}}"))
+        ? task.system + "\n\n" + task.prompt : task.prompt) : undefined,
       killGraceMs,
     });
 

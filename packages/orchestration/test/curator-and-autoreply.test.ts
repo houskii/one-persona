@@ -644,3 +644,26 @@ it("only matches a real direct mention and replies to its parent in the original
   }}]);
   await engine.stop();
 });
+
+it("restores private exclusions, checks chat kind and suppresses an already answered draft",async()=>{
+  const gateway = new InMemoryGateway();
+  const engine = new AutoReplyEngine({gateway,stateDir:tempDir("private-policy-"),now:()=>100});
+  const m = makeMessage({sourceId:"lark",nativeId:"42",conversationNativeId:"55",sender:{id:"7",name:"A"},text:"help",timestampMs:110});
+  const emit = (id:string,sender="7")=>engine.handleEvent(gateway.appendEvent(makeMessageEvent({eventId:id,
+    sourceId:"lark",message:{...m,sender:{id:sender,name:"A"}}})));
+  gateway.conversations.push({urn:m.conversation_urn,native_id:"55",source_id:"lark",kind:"group",title:"demo",updated_at_ms:1,
+    muted:false,pinned:false,unread_count:0,capabilities:{can_read:true,can_write:true,write_mode:"confirm"}});
+  gateway.messages.set(m.conversation_urn,[m]);
+  const item = {id:"demo",scope:"exclude",senders:["8"],chats:[],conversation:"",keyword:"",mode:"template",text:"OK",enabled:true};
+  engine.saveDashboard({revision:0,enabled:true,limit:3,items:[item]});
+  await emit("group");
+  gateway.conversations[0]!.kind="dm";
+  await emit("excluded","8");
+  gateway.messages.set(m.conversation_urn,[m,{...m,urn:"op://lark/message/43",is_mine:true,timestamp_ms:115}]);
+  await emit("answered");
+  expect(gateway.actionRequests).toHaveLength(0);
+  gateway.messages.set(m.conversation_urn,[m]);
+  await emit("allowed");
+  expect(gateway.actionRequests).toHaveLength(1);
+  await engine.stop();
+});

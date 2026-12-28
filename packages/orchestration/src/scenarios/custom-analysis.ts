@@ -30,6 +30,7 @@ import { readJsonFile, statePath, writeJsonAtomic } from "../util/state-file.js"
 import { extractTopicsFromTexts } from "./curator.js";
 
 export interface CustomAnalysisRecord {
+  agent?: string;
   id: string;
   conversation_urn: string;
   source_id: string;
@@ -42,6 +43,7 @@ export interface CustomAnalysisRecord {
 }
 
 export interface CustomAnalysisParams {
+  agent?: string;
   conversation_urn: string;
   source_id?: string;
   instruction: string;
@@ -248,7 +250,7 @@ export class CustomAnalysisScenario {
       })),
       wantReply: params.want_reply === true,
     };
-    const output = await this.runAnalyzer(input);
+    const output = await this.runAnalyzer(input, params.agent);
     const nowMs = this.now();
     const record: CustomAnalysisRecord = {
       id: makeId(nowMs, ++this.counter),
@@ -257,6 +259,7 @@ export class CustomAnalysisScenario {
       instruction,
       message_ids: messages.map((m) => m.native_id),
       message_count: messages.length,
+      ...(params.agent ? {agent:params.agent} : {}),
       summary: output.summary,
       ...(input.wantReply && output.suggested_reply !== undefined ? { suggested_reply: output.suggested_reply } : {}),
       created_at_ms: nowMs,
@@ -313,9 +316,9 @@ export class CustomAnalysisScenario {
     return [...(page.items ?? [])].sort((a, b) => a.timestamp_ms - b.timestamp_ms).slice(-count);
   }
 
-  private async configuredAnalyzer(): Promise<AgentAdapter | undefined> {
+  private async configuredAnalyzer(id = this.analyzerAgentId): Promise<AgentAdapter | undefined> {
     if (!this.agentPool) return undefined;
-    const adapter = this.agentPool.getAdapter(this.analyzerAgentId);
+    const adapter = this.agentPool.getAdapter(id);
     if (!adapter) return undefined;
     try {
       if (!(await adapter.isAvailable())) return undefined;
@@ -325,23 +328,24 @@ export class CustomAnalysisScenario {
     return adapter;
   }
 
-  private async runAnalyzer(input: CustomAnalysisInput): Promise<CustomAnalysisOutput> {
-    if (this.analyzer) {
+  private async runAnalyzer(input: CustomAnalysisInput, agent?: string): Promise<CustomAnalysisOutput> {
+    if (!agent && this.analyzer) {
       const out = await this.analyzer(input);
       if (out && typeof out.summary === "string" && out.summary.trim() !== "") return out;
     }
-    const adapter = await this.configuredAnalyzer();
+    const adapter = await this.configuredAnalyzer(agent);
     if (adapter && this.agentPool) {
       try {
         const res = await this.agentPool.run(
-          this.analyzerAgentId,
+          agent || this.analyzerAgentId,
           {
             prompt: buildAnalyzerPrompt(input),
             system: "You are a context analyst. Reply with JSON only.",
             metadata: { scenario: "custom-analysis" },
           },
-          { timeoutMs: 20_000, metadata: { scenario: "custom-analysis" } },
+          { timeoutMs: agent ? 120_000 : 20_000, metadata: { scenario: "custom-analysis" } },
         );
+        if (res.status !== "completed") throw Error("agent_failed");
         const parsed = parseAnalyzerOutput(res.output ?? "");
         if (parsed) {
           if (input.wantReply && parsed.suggested_reply === undefined) {
@@ -355,6 +359,7 @@ export class CustomAnalysisScenario {
         /* fall through to deterministic analysis */
       }
     }
+    if (agent) throw new CustomAnalysisValidationError("Agent 未返回有效的分析结果");
     return buildDeterministicCustomAnalysis(input);
   }
 

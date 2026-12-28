@@ -23,6 +23,11 @@ export interface AmaMrPanelProps {
 }
 
 interface RuleDraft {
+  steps?: AmaRule["steps"];
+  model?: string;
+  timeout_seconds?: number;
+  reply_prefix?: string;
+  reply_suffix?: string;
   id: string;
   name: string;
   trigger_prefix: string;
@@ -140,6 +145,11 @@ export function AmaMrPanel({ history, refreshTick, onToast }: AmaMrPanelProps) {
     if (editing && !existing) { setError("规则已被移除，请重新选择。"); return; }
     const rule: AmaRule = {
       ...existing,
+      steps: draft.mode === "reply" ? draft.steps : undefined,
+      model: draft.model,
+      timeout_seconds: draft.timeout_seconds,
+      reply_prefix: draft.reply_prefix,
+      reply_suffix: draft.reply_suffix,
       id,
       name,
       enabled: existing?.enabled ?? true,
@@ -260,7 +270,7 @@ export function AmaMrPanel({ history, refreshTick, onToast }: AmaMrPanelProps) {
                   <label>
                     <input type="checkbox" checked={rule.enabled} disabled={busy} onChange={() => void toggleRule(rule)}
                       aria-label={`${copy.amaEnableAria} ${rule.id}`} data-testid={`ama-rule-toggle-${rule.id}`} />
-                    {rule.harness}
+                    {[rule.harness, ...(rule.steps ?? []).map(s => s.harness)].join(" → ")}
                   </label>
                   <button className="workbench-action" disabled={busy} onClick={() => void removeRule(rule.id)}
                     data-testid={`ama-rule-remove-${rule.id}`}>{copy.amaRemove}</button>
@@ -350,6 +360,36 @@ export function AmaMrPanel({ history, refreshTick, onToast }: AmaMrPanelProps) {
                   <textarea rows={4} className="workbench-input" maxLength={8000} value={draft.system_prompt ?? ""}
                     onChange={e => setDraft({ ...draft, system_prompt: e.target.value })} />
                 </label>}
+                {draft.mode === "reply" && <section className="agent-flow">
+                  <h3>多 Agent 调度</h3>
+                  <div className="workbench-actions">
+                    {harnesses.map(h => <button type="button" key={h.id} className="workbench-action"
+                      disabled={!h.available} aria-pressed={draft.harness === h.id}
+                      onClick={() => setDraft({...draft,harness:h.id,model:""})}>{h.label}{!h.available && " · 不可用"}</button>)}
+                  </div>
+                  <label className="settings-field">首步模型<input className="workbench-input" placeholder="使用引擎默认模型" value={draft.model ?? ""}
+                    onChange={e => setDraft({...draft, model:e.target.value})}/></label>
+                  <p className="settings-helper">依次执行。每一步都能看到原问题和上一步的结果，只提交最后一步的答案。任一步失败即停止。</p>
+                  {(draft.steps ?? []).map((step,i,steps) => {
+                    const update = (patch: Partial<typeof step>) => setDraft({...draft,steps:steps.map((s,j) => i===j ? {...s,...patch} : s)});
+                    return <div className="agent-step" key={i}>
+                      <div className="workbench-actions">
+                        <strong>第 {i+2} 步</strong>
+                        <select className="workbench-input" aria-label={"第"+(i+2)+"步引擎"} value={step.harness}
+                          onChange={e => update({harness:e.target.value, model:""})}>
+                          {[...new Set([step.harness,...harnesses.filter(h=>h.available).map(h=>h.id)])].map(id=><option key={id}>{id}</option>)}
+                        </select>
+                        <input className="workbench-input" aria-label={"第"+(i+2)+"步模型"} value={step.model ?? ""} placeholder="默认模型"
+                          onChange={e=>update({model:e.target.value})}/>
+                        <button className="workbench-action" disabled={!i} onClick={()=>{const next=[...steps]; next.splice(i,1); next.splice(i-1,0,step); setDraft({...draft,steps:next});}}>上移</button>
+                        <button className="workbench-action" onClick={()=>setDraft({...draft,steps:steps.filter((_,j)=>i!==j)})}>移除</button>
+                      </div>
+                      <textarea className="workbench-input" aria-label={"第"+(i+2)+"步指令"} rows={2} maxLength={4000} value={step.prompt} onChange={e=>update({prompt:e.target.value})}/>
+                    </div>;
+                  })}
+                  <button className="workbench-action" disabled={(draft.steps?.length ?? 0)>=7}
+                    onClick={()=>setDraft({...draft,steps:[...draft.steps ?? [],{harness:draft.harness,prompt:"核查上一步的结论，整理为最终答复。"}]})}>+ 添加 Agent 步骤</button>
+                </section>}
                 <details className="ama-advanced">
                   <summary>触发权限与执行参数</summary>
                   <p className="settings-helper">仅识别本人的指令。未选会话时适用于全部会话，取消最后一个勾选会扩大范围。</p>
@@ -364,7 +404,11 @@ export function AmaMrPanel({ history, refreshTick, onToast }: AmaMrPanelProps) {
                       </label>)}
                   </div>
                   <div className="wb-form-row">
-                    <label className="settings-field">上下文消息数<input type="number" min={1} max={60} className="workbench-input"
+                    <label className="settings-field">每步超时（秒）<input type="number" className="workbench-input" min={1} max={600} value={draft.timeout_seconds ?? 60}
+                      onChange={e=>setDraft({...draft,timeout_seconds:Number(e.target.value)})}/></label>
+                    <label className="settings-field">回复前缀<input className="workbench-input" value={draft.reply_prefix ?? ""} onChange={e=>setDraft({...draft,reply_prefix:e.target.value})}/></label>
+                    <label className="settings-field">回复后缀<input className="workbench-input" value={draft.reply_suffix ?? ""} onChange={e=>setDraft({...draft,reply_suffix:e.target.value})}/></label>
+                    <label className="settings-field">上下文消息数<input type="number" min={0} max={60} className="workbench-input"
                       value={draft.context_messages ?? 20} onChange={e => setDraft({...draft,context_messages:Number(e.target.value)})}/></label>
                     <label className="settings-field">回复字数上限<input type="number" min={1} max={8000} className="workbench-input"
                       value={draft.max_chars ?? 3000} onChange={e => setDraft({...draft,max_chars:Number(e.target.value)})}/></label>

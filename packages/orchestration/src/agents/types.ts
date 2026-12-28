@@ -18,6 +18,7 @@ export interface AgentDescriptor {
 }
 
 export interface AgentTask {
+  model?: string;
   /** Optional task id used for tracking; generated when omitted. */
   id?: string;
   /** Prompt delivered to the agent (stdin or arg template). */

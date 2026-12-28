@@ -310,7 +310,7 @@ export class ContextdClient {
   }
 
   /** `read.events.pull` — returns events with `seq > after_seq`. */
-  async pullEvents(params: { after_cursor?: string | null; limit?: number } = {}): Promise<ContextEvent[]> {
+  async pullEvents(params: { since_ms?: number; until_ms?: number; after_cursor?: string | null; limit?: number } = {}): Promise<ContextEvent[]> {
     const result = await this.call("read.events.pull", params);
     const parsed = ContextEventSchema.array().parse(result);
     return parsed;
@@ -322,6 +322,7 @@ export class ContextdClient {
   }
 
   async queryMemory(params: {
+    newest?: boolean; until_ms?: number; parent_urn?: string;
     query?: string;
     kinds?: string[];
     since_ms?: number;

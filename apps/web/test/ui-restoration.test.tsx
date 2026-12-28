@@ -713,3 +713,47 @@ it("opens and scrolls locally, persists account settings, and only proposes mark
     await gw.close();
   }
 });
+
+it("keeps a delayed graph response from replacing a newly selected chat and its avatars", async () => {
+  const original = globalThis.fetch;
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const chats = [conv({title:"甲群"}),conv({urn:CONV_W,title:"乙群",source_id:"wechat"})];
+  const seen: string[] = [];
+  globalThis.fetch = async input => {
+    const u = new URL(String(input),"http://localhost");
+    let data: unknown = {items:[]};
+    if (u.pathname === "/api/v1/conversations") data = {items:chats};
+    if (u.pathname === "/api/v1/graph") {
+      const chat = u.searchParams.get("conversation_urn") ?? "all";
+      seen.push(chat);
+      if (chat === CONV_A) await slow;
+      const label = chat === CONV_W ? "正确话题" : "其他话题";
+      data = {updatedAtMs:42,nodes:[
+        {id:"topic:demo",kind:"topic",label,weight:4,sourceIds:["demo"]},
+        {id:"person:one",kind:"person",label:"成员",weight:4,avatar:"img_a",sourceIds:["demo"]},
+      ],edges:[{from:"person:one",to:"topic:demo",kind:"mentions",weight:4}]};
+    }
+    return new Response(JSON.stringify({ok:true,data}));
+  };
+  try {
+    render(<GraphView onToast={()=>{}} refreshTick={0}/>);
+    fireEvent.click(await screen.findByText("甲群"));
+    fireEvent.click(screen.getByText("乙群"));
+    await waitFor(()=>expect(screen.getByTestId("graph-topic-item-demo").textContent).toContain("正确话题"));
+    await act(async()=>{ release(); await slow; });
+    expect(seen).toContain(CONV_A);
+    expect(seen).toContain(CONV_W);
+    expect(screen.getByTestId("graph-topic-item-demo").textContent).toContain("正确话题");
+    expect(document.querySelector("svg image")?.getAttribute("href")).toBe("/api/v1/avatar?key=img_a");
+    expect(screen.getByTestId("graph-person-item-one").querySelector("img")?.getAttribute("src")).toBe("/api/v1/avatar?key=img_a");
+  } finally { release(); globalThis.fetch=original; }
+});
+
+it("splits legacy mixed-conversation summaries without carrying over the other topic", async () => {
+  const {splitDigest} = await import("../src/components/Workbench");
+  const rows = splitDigest({urn:"op://memory-local/item/test",source_id:"memory-local",kind:"memory",timestamp_ms:10,
+    title:"mixed",tags:["curator","kind:summary","secret"],parent_urn:CONV_A,text:"["+CONV_A+"]\n- alpha\n["+CONV_W+"]\n- beta"});
+  expect(rows.map(m=>[m.parent_urn,m.text])).toEqual([[CONV_A,"- alpha"],[CONV_W,"- beta"]]);
+  expect(rows[1]?.tags).not.toContain("secret");
+});

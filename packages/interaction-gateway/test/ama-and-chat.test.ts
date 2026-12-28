@@ -540,3 +540,33 @@ it("scopes HTTP drafts to an anchor and verifies topic membership before opening
     }}]);
   } finally {await closeAll(ctx);}
 });
+
+it("runs clustering only for explicit authorized requests and only supplies scoped rows", async () => {
+  const ctx = await setup();
+  const seen: string[] = [];
+  try {
+    const a = {...makeMessage("source-a","c1","one"), text:"alpha rollout",timestamp_ms:500};
+    ctx.env.fake.state.messages.set("c1", [a,{...a,conversation_urn:"op://source-a/conversation/c2",text:"excluded"},
+      {...a,urn:"op://source-a/message/old",timestamp_ms:1,text:"older"}]);
+    ctx.orchestrator.agentPool.register({
+      id:"test-cluster",kind:"http",descriptor:{id:"test-cluster",label:"test",kind:"http",implemented:true},
+      async isAvailable(){return true;},
+      async run(task) {
+        seen.push(task.prompt);
+        return {runId:"test",agentId:"test-cluster",status:"completed",elapsedMs:1,outputBytes:50,
+          output:'{"topics":[{"title":"项目进展","messages":[0]}]}'};
+      },
+    });
+    const scope = "?conversation_urn="+encodeURIComponent(CONV)+"&since_ms=100&until_ms=800";
+    const graph = await apiFetch(ctx.env.url,"/api/v1/graph"+scope,{headers:bearer(ctx.apiKeys.read)});
+    expect(graph.body).toMatchObject({data:{messageCount:1}});
+    const analyze = (key:string) => apiFetch(ctx.env.url,"/api/v1/graph/analyze"+scope,
+      {method:"POST",headers:bearer(key),body:{agent:"test-cluster"}});
+    expect((await analyze(ctx.apiKeys.read)).status).toBe(403);
+    expect(seen).toHaveLength(0);
+    expect((await analyze(ctx.apiKeys.readPropose)).body).toMatchObject({data:{assigned:1,agent:"test-cluster"}});
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain("alpha rollout");
+    expect(seen[0]).not.toMatch(/excluded|older/);
+  } finally { await closeAll(ctx); }
+});

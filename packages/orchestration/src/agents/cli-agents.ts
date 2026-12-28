@@ -39,7 +39,7 @@ export const BUILTIN_CLI_SPECS: Record<"codex" | "claude" | "orca" | "agy" | "ds
     config: {
       id: "codex",
       command: "codex",
-      args: ["exec"],
+      args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check"],
       argsTemplate: ["-"],
       stdinPrompt: true,
     },

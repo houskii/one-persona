@@ -702,6 +702,13 @@ async fn read_events_pull(
     state: &Arc<ContextdState>,
     params: Value,
 ) -> Result<Value, RequestError> {
+    let start = params.get("since_ms").and_then(Value::as_u64).unwrap_or(0);
+    let end = params.get("until_ms").and_then(Value::as_u64).unwrap_or(i64::MAX as u64);
+    let mut params = params;
+    if let Some(fields) = params.as_object_mut() {
+        fields.remove("since_ms");
+        fields.remove("until_ms");
+    }
     let request: ReadEventsPullRequest = serde_json::from_value(params)
         .map_err(|e| RequestError::invalid_params(e.to_string()))?;
     request.validate().map_err(RequestError::invalid_params)?;
@@ -717,7 +724,7 @@ async fn read_events_pull(
     };
     let events: Vec<ContextEvent> = state
         .store
-        .pull_events(after_seq, request.limit)
+        .events_between(after_seq, request.limit, start, end)
         .map_err(map_storage)?;
     Ok(serde_json::to_value(events).map_err(|e| RequestError::internal(e.to_string()))?)
 }
@@ -752,6 +759,13 @@ async fn memory_query(
     let since_ms = params.get("since_ms").and_then(|v| v.as_u64());
     let cursor = params.get("cursor").and_then(|v| v.as_str());
     let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
+    if params.get("newest").and_then(Value::as_bool) == Some(true) && query.is_empty() && kinds.is_none() {
+        let until = params.get("until_ms").and_then(Value::as_u64).unwrap_or(i64::MAX as u64);
+        let parent = params.get("parent_urn").and_then(Value::as_str);
+        let page = state.store.recent_memories(since_ms.unwrap_or(0), until, parent, cursor, limit)
+            .map_err(map_storage)?;
+        return serde_json::to_value(page).map_err(|e| RequestError::internal(e.to_string()));
+    }
     let page = state
         .store
         .query_memories(query, kinds.as_deref(), since_ms, cursor, limit)

@@ -42,6 +42,7 @@ import { extractTopicsFromTexts } from "./curator.js";
 export type AnalysisKind = "backfill" | "merged";
 
 export interface AnalysisRecord {
+  agent?: string;
   id: string;
   kind: AnalysisKind;
   conversation_urn: string;
@@ -58,6 +59,7 @@ export interface AnalysisRecord {
 export type BackfillJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export interface BackfillJob {
+  agent?: string;
   id: string;
   conversation_urn: string;
   source_id: string;
@@ -81,6 +83,7 @@ export interface BackfillJob {
 }
 
 export interface BackfillStartParams {
+  agent?: string;
   conversation_urn: string;
   source_id?: string;
   start_ms: number;
@@ -504,6 +507,7 @@ export class BackfillScenario {
       source_id: params.source_id ?? "",
       start_ms: startMs,
       end_ms: endMs,
+      ...(params.agent ? {agent:params.agent} : {}),
       skip_analyzed: skipAnalyzed,
       batch_size: batchSize,
       max_messages: maxMessages,
@@ -780,9 +784,9 @@ export class BackfillScenario {
   // Summarization
   // -------------------------------------------------------------------------
 
-  private async configuredAnalyzer(): Promise<AgentAdapter | undefined> {
+  private async configuredAnalyzer(id = this.analyzerAgentId): Promise<AgentAdapter | undefined> {
     if (!this.agentPool) return undefined;
-    const adapter = this.agentPool.getAdapter(this.analyzerAgentId);
+    const adapter = this.agentPool.getAdapter(id);
     if (!adapter) return undefined;
     try {
       if (!(await adapter.isAvailable())) return undefined;
@@ -793,30 +797,33 @@ export class BackfillScenario {
   }
 
   private async summarize(input: BackfillSummaryInput, job: BackfillJob): Promise<BackfillSummary> {
-    if (this.summarizer) {
+    const agent = job.agent;
+    if (!agent && this.summarizer) {
       const out = await this.summarizer(input);
       if (out && typeof out.summary === "string" && out.summary.trim() !== "") {
         return { summary: out.summary, topics: out.topics ?? [], method: out.method ?? "summarizer" };
       }
     }
-    const adapter = await this.configuredAnalyzer();
+    const adapter = await this.configuredAnalyzer(agent);
     if (adapter && this.agentPool) {
       try {
         const res = await this.agentPool.run(
-          this.analyzerAgentId,
+          agent || this.analyzerAgentId,
           {
             prompt: buildAnalyzerPrompt(input),
             system: "You are a context analyst. Reply with JSON only.",
             metadata: { scenario: "backfill", jobId: job.id },
           },
-          { timeoutMs: 20_000, metadata: { scenario: "backfill", jobId: job.id } },
+          { timeoutMs: agent ? 120_000 : 20_000, metadata: { scenario: "backfill", jobId: job.id } },
         );
+        if (res.status !== "completed") throw Error("agent_failed");
         const parsed = parseAnalyzerSummary(res.output ?? "");
         if (parsed) return parsed;
       } catch {
         /* fall through to deterministic digest */
       }
     }
+    if (agent) throw Error("Agent 未返回有效的分析结果");
     return buildDeterministicSummary(input);
   }
 
@@ -846,6 +853,7 @@ export class BackfillScenario {
     const record: AnalysisRecord = {
       id: makeId("an", nowMs, ++this.counter),
       kind: "backfill",
+      ...(job.agent ? {agent:job.agent} : {}),
       conversation_urn: job.conversation_urn,
       source_id: job.source_id || batch[0]?.source_id || "memory-local",
       day,

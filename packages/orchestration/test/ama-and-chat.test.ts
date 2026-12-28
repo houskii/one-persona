@@ -912,3 +912,28 @@ it("keeps the release thread separate from dinner for drafts, sessions and AMA p
   }}]);
   await engine.stop();
 });
+
+it("chains the configured agents and only proposes the final answer", async () => {
+  const gateway = new InMemoryGateway();
+  const first = new EchoAgent("writer");
+  const second = new EchoAgent("editor");
+  const pool = new AgentPool({adapters:[first,second], registerBuiltinCli:false});
+  const rule = makeRule({harness:first.id,context_messages:0,post_reply:true,
+    steps:[{harness:second.id,prompt:"review"}],reply_suffix:" · final"});
+  const engine = new AmaEngine({gateway,stateDir:tempDir("chain-"),agentPool:pool,rules:[rule]});
+  const invoke = () => engine.executeTrigger({conversation_urn:CONV,source_id:"demo",message:"/ama hello",query:"hello"});
+  try {
+    const result = await invoke();
+    expect(result.status).toBe("completed");
+    expect(second.prompts[0]).toContain("ANSWER:");
+    expect(result.reply).toMatch(/ · final$/);
+    expect(gateway.actionRequests).toHaveLength(1);
+    expect(gateway.actionRequests[0]?.args?.text).toBe(result.reply);
+    pool.unregister(second.id);
+    expect((await invoke()).status).toBe("failed");
+    expect(gateway.actionRequests).toHaveLength(1);
+  } finally {
+    await engine.stop();
+    await pool.shutdown();
+  }
+});

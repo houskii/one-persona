@@ -43,8 +43,9 @@ export interface AnalysisPanelProps {
   refreshTick?: number;
 }
 
-type RangeKey = "24h" | "7d" | "30d";
-const RANGE_MS: Record<RangeKey, number> = {
+type RangeKey = "24h" | "7d" | "30d" | "today" | "yesterday" | "3d" | "custom";
+const RANGE_MS = {
+  "3d": 3 * 86400000,
   "24h": 24 * 60 * 60 * 1000,
   "7d": 7 * 24 * 60 * 60 * 1000,
   "30d": 30 * 24 * 60 * 60 * 1000,
@@ -87,6 +88,9 @@ export function AnalysisPanel(props: AnalysisPanelProps) {
 
 function ConversationAnalysis({ conversations, conversationUrn, onSelection, onToast, backfillFrames, refreshTick = 0 }:
   AnalysisPanelProps & { conversationUrn: string; onSelection: (urn: string) => void }) {
+  const today = new Date().toLocaleDateString("sv-SE");
+  const [startDate,setStartDate] = useState(today);
+  const [endDate,setEndDate] = useState(today);
   const [range, setRange] = useState<RangeKey>("7d");
   const [skipAnalyzed, setSkipAnalyzed] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -197,6 +201,11 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
     return () => { stopped = true; clearInterval(poll); };
   }, [conversationUrn, job?.id, job?.status, loadSaved]);
 
+  const [agent,setAgent] = useState("");
+  const [engines,setEngines] = useState<string[]>([]);
+  useEffect(() => {
+    void api.amaHarnesses().then(res => setEngines(res.items.filter(h => h.available).map(h=>h.id))).catch(()=>{});
+  }, []);
   const startBackfill = async () => {
     if (!conversationUrn) {
       onToast(copy.analysisSelectConversation);
@@ -205,11 +214,19 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
     setStarting(true);
     try {
       const now = Date.now();
+      const midnight = new Date(today + "T00:00:00");
+      const until = new Date(endDate + "T00:00:00");
+      until.setDate(until.getDate()+1);
+      const end = range==="custom" ? Math.min(now,until.getTime()-1) : range==="yesterday" ? midnight.getTime()-1 : now;
+      const start = range==="custom" ? new Date(startDate + "T00:00:00").getTime() :
+        range==="today" ? midnight.getTime() : range==="yesterday" ? midnight.setDate(midnight.getDate()-1) : now - RANGE_MS[range];
+      if (!(start < end)) { onToast("请选择有效的起止日期"); return; }
       const started = await api.startBackfill({
         conversation_urn: conversationUrn,
+        ...(agent ? {agent} : {}),
         ...(selectedConversation?.source_id ? { source_id: selectedConversation.source_id } : {}),
-        start_ms: now - RANGE_MS[range],
-        end_ms: now,
+        start_ms: start,
+        end_ms: end,
         skip_analyzed: skipAnalyzed,
       });
       setJob(started);
@@ -246,6 +263,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
     try {
       const record = await api.runCustomAnalysis({
         conversation_urn: conversationUrn,
+        ...(agent ? {agent} : {}),
         ...(selectedConversation?.source_id ? { source_id: selectedConversation.source_id } : {}),
         instruction: trimmed,
         count,
@@ -302,7 +320,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
         <h2>{copy.analysisTitle}</h2>
         <button
           type="button"
-          className="wb-btn sm ghost"
+          className="workbench-action wb-btn sm ghost"
           onClick={() => void loadSaved()}
           disabled={loading}
           data-testid="analysis-refresh"
@@ -316,7 +334,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
           <label className="wb-analysis-field">
             <span>{copy.analysisConversation}</span>
             <select
-              className="wb-select"
+              className="workbench-input wb-select"
               value={conversationUrn}
               onChange={(e) => onSelection(e.target.value)}
               aria-label={copy.analysisConversationAria}
@@ -331,19 +349,40 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
             </select>
           </label>
           <label className="wb-analysis-field">
+            <span>分析策略 · 补分析与自定义分析</span>
+            <select className="workbench-input wb-select" aria-label="分析引擎" value={agent} onChange={e=>setAgent(e.target.value)}>
+              <option value="">默认分析策略</option>
+              {engines.map(id=><option value={id} key={id}>Agent · {id}</option>)}
+            </select>
+          </label>
+          <label className="wb-analysis-field">
             <span>{copy.analysisTimeRange}</span>
             <select
-              className="wb-select"
+              className="workbench-input wb-select"
               value={range}
               onChange={(e) => setRange(e.target.value as RangeKey)}
               aria-label={copy.analysisTimeRangeAria}
               data-testid="backfill-range"
             >
+              <option value="today">今天</option>
+              <option value="yesterday">昨天</option>
+              <option value="3d">近 3 天</option>
+              <option value="custom">自定义日期</option>
               <option value="24h">{copy.analysisLast24h}</option>
               <option value="7d">{copy.analysisLast7d}</option>
               <option value="30d">{copy.analysisLast30d}</option>
             </select>
           </label>
+        </div>
+        <div className="backfill-row">
+          <div className="backfill-presets" role="group" aria-label="补分析时间范围">
+            {(["today","yesterday","3d","7d","custom"] as const).map((r,i) => <button key={r} aria-pressed={range===r}
+              onClick={()=>setRange(r)}>{["今天","昨天","近 3 天","近 7 天","自定义"][i]}</button>)}
+          </div>
+          {range==="custom" && <span className="backfill-dates">
+            <input type="date" value={startDate} max={endDate} aria-label="开始日期" onChange={e=>setStartDate(e.target.value)}/>
+            至 <input type="date" value={endDate} min={startDate} max={today} aria-label="结束日期" onChange={e=>setEndDate(e.target.value)}/>
+          </span>}
         </div>
         <label className="wb-analysis-toggle">
           <input
@@ -357,7 +396,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
         <div className="wb-analysis-actions">
           <button
             type="button"
-            className="wb-btn sm primary"
+            className="workbench-action wb-btn sm primary"
             onClick={() => void startBackfill()}
             disabled={starting || !conversationUrn || jobActive}
             data-testid="backfill-start"
@@ -367,7 +406,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
           {jobActive ? (
             <button
               type="button"
-              className="wb-btn sm danger"
+              className="workbench-action wb-btn sm danger"
               onClick={() => void cancelBackfill()}
               data-testid="backfill-cancel"
             >
@@ -379,7 +418,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
         {job ? (
           <div className="wb-analysis-progress" data-testid="backfill-progress">
             <div className="wb-analysis-progress-head">
-              <span className={`wb-tag ${statusTone(job.status)}`} data-testid="backfill-status">
+              <span className={`tag wb-tag ${statusTone(job.status)}`} data-testid="backfill-status">
                 {job.status}
               </span>
               <span className="wb-analysis-count" data-testid="backfill-batches">
@@ -411,7 +450,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
         <label className="wb-analysis-field">
           <span>{copy.analysisInstruction}</span>
           <textarea
-            className="wb-textarea"
+            className="workbench-input wb-textarea"
             rows={3}
             placeholder={copy.analysisInstructionPlaceholder}
             value={instruction}
@@ -424,7 +463,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
           <label className="wb-analysis-field">
             <span>{copy.analysisMessageCount}</span>
             <select
-              className="wb-select"
+              className="workbench-input wb-select"
               value={count}
               onChange={(e) => setCount(Number(e.target.value))}
               aria-label={copy.analysisMessageCountAria}
@@ -450,7 +489,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
         <div className="wb-analysis-actions">
           <button
             type="button"
-            className="wb-btn sm primary"
+            className="workbench-action wb-btn sm primary"
             onClick={() => void runCustom()}
             disabled={runningCustom || !conversationUrn}
             data-testid="custom-run"
@@ -460,9 +499,9 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
         </div>
 
         {customResult ? (
-          <article className="wb-analysis-card" data-testid="custom-result">
+          <article className="analysis-card wb-analysis-card" data-testid="custom-result">
             <div className="wb-memory-head">
-              <span className="wb-tag signal">{copy.tagCustom}</span>
+              <span className="tag wb-tag signal">{copy.tagCustom}</span>
               <strong>{customResult.instruction}</strong>
             </div>
             <div className="wb-memory-text">
@@ -471,10 +510,10 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
             {customResult.suggested_reply ? (
               <div className="wb-analysis-draft" data-testid="custom-draft">
                 <div className="wb-analysis-draft-head">
-                  <span className="wb-tag warn">{copy.analysisDraftNotSent}</span>
+                  <span className="tag wb-tag warn">{copy.analysisDraftNotSent}</span>
                   <button
                     type="button"
-                    className="wb-btn sm ghost"
+                    className="workbench-action wb-btn sm ghost"
                     onClick={() => void copyDraft(customResult.suggested_reply ?? "")}
                     data-testid="custom-draft-copy"
                   >
@@ -496,15 +535,15 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
           <div className="wb-empty">{copy.analysisEmptySaved}</div>
         ) : null}
         {analyses.map((a) => (
-          <article key={a.id} className="wb-analysis-card" data-testid="analysis-card">
+          <article key={a.id} className="analysis-card wb-analysis-card" data-testid="analysis-card">
             <div className="wb-memory-head">
-              <span className={`wb-tag ${a.kind === "merged" ? "signal" : "ok"}`} data-testid="analysis-kind">
+              <span className={`tag wb-tag ${a.kind === "merged" ? "signal" : "ok"}`} data-testid="analysis-kind">
                 {a.kind}
               </span>
               <strong>{a.day || a.conversation_urn}</strong>
               <button
                 type="button"
-                className="wb-btn sm danger"
+                className="workbench-action wb-btn sm danger"
                 onClick={() => void deleteAnalysis(a.id)}
                 disabled={deletingId === a.id}
                 data-testid="analysis-delete"
@@ -527,13 +566,13 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
           </article>
         ))}
         {customs.map((c) => (
-          <article key={c.id} className="wb-analysis-card" data-testid="custom-analysis-card">
+          <article key={c.id} className="analysis-card wb-analysis-card" data-testid="custom-analysis-card">
             <div className="wb-memory-head">
-              <span className="wb-tag signal">{copy.tagCustom}</span>
+              <span className="tag wb-tag signal">{copy.tagCustom}</span>
               <strong>{c.instruction}</strong>
               <button
                 type="button"
-                className="wb-btn sm danger"
+                className="workbench-action wb-btn sm danger"
                 onClick={() => void deleteCustom(c.id)}
                 disabled={deletingId === c.id}
                 data-testid="custom-delete"
@@ -547,7 +586,7 @@ function ConversationAnalysis({ conversations, conversationUrn, onSelection, onT
             </div>
             {c.suggested_reply ? (
               <div className="wb-analysis-draft">
-                <span className="wb-tag warn">{copy.analysisDraftNotSent}</span>
+                <span className="tag wb-tag warn">{copy.analysisDraftNotSent}</span>
                 <div className="wb-memory-text" data-testid="custom-analysis-draft">{c.suggested_reply}</div>
               </div>
             ) : null}

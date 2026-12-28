@@ -19,6 +19,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { AvatarContent } from "./MessageContent";
 import type { GraphNode, TopicGraph } from "../api/types";
 import { copy, sourceShortLabel } from "../lib/copy";
 
@@ -28,6 +29,7 @@ export interface TopicGraphProps {
   onSelectNode: (node: GraphNode | null) => void;
   onFocusTopic?: (topic: string) => void;
   /** Cap visible topics (default 20, by weight) so the canvas stays airy. */
+  showOverlap?: boolean;
   maxTopics?: number;
   /** Cap visible people (default 36). */
   maxPeople?: number;
@@ -456,6 +458,8 @@ export function buildClusterGraph(graph: TopicGraph, maxTopics = TOPIC_MAX, maxP
 
   // Always build a full person->topics map so cross-source overlap detection is accurate.
   const edges = graph.edges ?? [];
+  const personIds = new Set(personNodes.map(n => n.id));
+  const topicIds = new Set(topicNodes.map(n => n.id));
   const allTopicKey = (id: string) => {
     const node = topicNodes.find((n) => n.id === id);
     return node ? nodeIdOf("topic", node) : id;
@@ -466,10 +470,10 @@ export function buildClusterGraph(graph: TopicGraph, maxTopics = TOPIC_MAX, maxP
     if (kind === "conversation" || kind === "") continue;
     let personId: string | null = null;
     let topicNodeId: string | null = null;
-    if (personNodes.some((p) => p.id === e.from) && topicNodes.some((t) => t.id === e.to)) {
+    if (personIds.has(e.from) && topicIds.has(e.to)) {
       personId = e.from;
       topicNodeId = e.to;
-    } else if (personNodes.some((p) => p.id === e.to) && topicNodes.some((t) => t.id === e.from)) {
+    } else if (personIds.has(e.to) && topicIds.has(e.from)) {
       personId = e.to;
       topicNodeId = e.from;
     }
@@ -477,8 +481,8 @@ export function buildClusterGraph(graph: TopicGraph, maxTopics = TOPIC_MAX, maxP
     const key = allTopicKey(topicNodeId);
     const list = fullPersonTopicMap.get(personId) ?? [];
     const found = list.find((row) => row.topic_id === key);
-    if (found) found.count += 1;
-    else list.push({ topic_id: key, count: 1 });
+    if (found) found.count += e.weight || 1;
+    else list.push({ topic_id: key, count: e.weight || 1 });
     fullPersonTopicMap.set(personId, list);
   }
 
@@ -531,7 +535,7 @@ export function buildClusterGraph(graph: TopicGraph, maxTopics = TOPIC_MAX, maxP
       id: key,
       author: n.label,
       sender_id: n.actorId || key,
-      avatar: undefined,
+      avatar: n.avatar,
       total_messages: Math.max(1, Math.round(n.weight || 1)),
       topics,
       overlap: distinctAll.size > 1,
@@ -582,6 +586,7 @@ export function TopicGraphView({
   selectedNodeId,
   onSelectNode,
   onFocusTopic,
+  showOverlap = true,
   maxTopics = TOPIC_MAX,
   maxPeople = PEOPLE_MAX,
 }: TopicGraphProps) {
@@ -824,7 +829,7 @@ export function TopicGraphView({
               >
                 <span className="cluster-person-label">
                   <span className="cluster-avatar" style={{ backgroundColor: person.color }}>
-                    {initial(person.author)}
+                    <AvatarContent label={person.author} image={person.avatar} />
                   </span>
                   <span>{person.author}</span>
                 </span>
@@ -845,7 +850,7 @@ export function TopicGraphView({
         <h3>
           <span className="cluster-person-label">
             <span className="cluster-avatar" style={{ backgroundColor: person.color }}>
-              {initial(person.author)}
+              <AvatarContent label={person.author} image={person.avatar} />
             </span>
             <span>{person.author}</span>
           </span>
@@ -888,7 +893,7 @@ export function TopicGraphView({
           [
             [copy.graphOverviewTopics, cluster.stats.topic_count],
             [copy.graphOverviewPeople, cluster.stats.people_count],
-            [copy.graphOverviewCrossSource, cluster.stats.overlap_people_count],
+            ["跨话题人物", cluster.stats.overlap_people_count],
             [copy.graphOverviewLinks, cluster.edges.length],
           ] as Array<[string, number | string]>
         ).map(([label, value]) => (
@@ -900,13 +905,13 @@ export function TopicGraphView({
       </div>
       {cluster.stats.total_topic_count > cluster.stats.topic_count ? (
         <p>
-          图中展示 {cluster.stats.topic_count}/{cluster.stats.total_topic_count} 个话题（{cluster.stats.tagged_messages} 条消息），
+          图中展示 {cluster.stats.topic_count}/{cluster.stats.total_topic_count} 个话题（{cluster.stats.tagged_messages} 次话题关联），
           已按权重保留最活跃的话题。
         </p>
       ) : null}
       <h3>{copy.graphInspectorActive}</h3>
       <div className="cluster-list">
-        {layoutResult.topics.slice(0, 8).map((topic) => (
+        {layoutResult.topics.slice().sort((a,b) => b.message_count - a.message_count).slice(0, 8).map((topic) => (
           <button
             key={topic.id}
             type="button"
@@ -924,7 +929,7 @@ export function TopicGraphView({
       </div>
       <h3>{copy.graphInspectorPeople}</h3>
       <div className="cluster-list">
-        {layoutResult.people.slice(0, 8).map((person) => (
+        {layoutResult.people.slice().sort((a,b) => b.total_messages - a.total_messages).slice(0, 8).map((person) => (
           <button
             key={person.id}
             type="button"
@@ -934,7 +939,7 @@ export function TopicGraphView({
           >
             <span className="cluster-person-label">
               <span className="cluster-avatar" style={{ backgroundColor: person.color }}>
-                {initial(person.author)}
+                <AvatarContent label={person.author} image={person.avatar} />
               </span>
               <span>{person.author}</span>
             </span>
@@ -1012,7 +1017,7 @@ export function TopicGraphView({
                   const opacity = edgeActive
                     ? selected
                       ? 0.88
-                      : person.overlap
+                      : showOverlap && person.overlap
                         ? baseEdgeOpacity + 0.12
                         : baseEdgeOpacity
                     : 0.06;
@@ -1128,7 +1133,7 @@ export function TopicGraphView({
                     <circle
                       className="cluster-overlap"
                       r={r + 4.5}
-                      visibility={person.overlap ? "visible" : "hidden"}
+                      visibility={showOverlap && person.overlap ? "visible" : "hidden"}
                     />
                     <circle r={r} fill={person.color} stroke="var(--graph-card)" strokeWidth={2.5} />
                     <text
@@ -1140,6 +1145,10 @@ export function TopicGraphView({
                     >
                       {initial(person.author)}
                     </text>
+                    {person.avatar && /^[a-zA-Z0-9_-]{1,200}$/.test(person.avatar) &&
+                      <image href={"/api/v1/avatar?key=" + encodeURIComponent(person.avatar)}
+                        x={-r} y={-r} width={2*r} height={2*r} clipPath="circle(50%)" preserveAspectRatio="xMidYMid slice"
+                        onError={e => e.currentTarget.setAttribute("visibility","hidden")} />}
                     <rect
                       x={bx - bw / 2}
                       y={by - 8}

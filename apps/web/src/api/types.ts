@@ -235,6 +235,7 @@ export interface ActionResult {
 }
 
 export interface GraphNode {
+  avatar?: string;
   id: string;
   kind: "person" | "topic" | "conversation" | string;
   label: string;
@@ -259,6 +260,12 @@ export interface GraphEdge {
 }
 
 export interface TopicGraph {
+  messageCount?: number;
+  agent?: string;
+  runId?: string;
+  assigned?: number;
+  truncated?: boolean;
+  casualTopics?: string[];
   version?: number;
   updatedAtMs?: number;
   nodes: GraphNode[];
@@ -385,6 +392,7 @@ export interface HealthResponse {
 export type BackfillJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | string;
 
 export interface BackfillJob {
+  agent?: string;
   id: string;
   conversation_urn: string;
   source_id: string;
@@ -440,6 +448,7 @@ export interface CustomAnalysisRecord {
 }
 
 export interface StartBackfillInput {
+  agent?: string;
   conversation_urn: string;
   source_id?: string;
   start_ms: number;
@@ -450,6 +459,7 @@ export interface StartBackfillInput {
 }
 
 export interface RunCustomAnalysisInput {
+  agent?: string;
   conversation_urn: string;
   source_id?: string;
   instruction: string;
@@ -465,6 +475,10 @@ export interface RunCustomAnalysisInput {
 export type AmaRuleMode = "reply" | "mr_status" | "mr_approve";
 
 export interface AmaRule {
+  steps?: Array<{ harness: string; model?: string; prompt: string }>;
+  timeout_seconds?: number;
+  reply_prefix?: string;
+  reply_suffix?: string;
   context_messages?: number;
   max_per_hour?: number;
   id: string;
